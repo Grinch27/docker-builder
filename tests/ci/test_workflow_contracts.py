@@ -19,6 +19,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 TEXT = (ROOT / ".github/workflows/gpt_dev.yml").read_text(encoding="utf-8")
+WARP_WORKFLOW_NAME = "(warp-cli&adguardvpn-cli)test.yml"
 def job_blocks(text):
     body = text.split("\njobs:\n", 1)[1]
     matches = list(re.finditer(r"^  ([a-zA-Z0-9_-]+):\s*$", body, re.MULTILINE))
@@ -37,8 +38,8 @@ def dependencies(block):
 def validate_workflow(root):
     flow = root / ".github/workflows"
     files = {p.name for p in flow.glob("*.y*ml")}
-    expected = {"gpt_dev.yml", "download_artifact.yml"}
-    assert files == expected, f"Expected exactly two workflows, got {sorted(files)}"
+    expected = {"gpt_dev.yml", "download_artifact.yml", WARP_WORKFLOW_NAME}
+    assert files == expected, f"Expected exactly three workflows, got {sorted(files)}"
     for path in flow.glob("*.y*ml"):
         for ref in re.findall(r"uses:\s+\./\.github/workflows/([a-zA-Z0-9_.-]+\.yml)", path.read_text(encoding="utf-8")):
             assert ref in expected, f"Dangling reusable workflow reference: {path.name} -> {ref}"
@@ -77,8 +78,74 @@ def validate_workflow(root):
 
     for key in blocks:
         visit(key)
-    print(f"Unified Job graph: PASS ({len(blocks)} Jobs, 2 workflows total)")
+    validate_warp_adguard_contract(root)
+    print(f"Unified Job graph: PASS ({len(blocks)} core Jobs, 3 workflows total)")
 
+
+
+def validate_warp_adguard_contract(root):
+    flow = root / ".github/workflows" / WARP_WORKFLOW_NAME
+    workflow = flow.read_text(encoding="utf-8")
+    required_secrets = {
+        "CLOUDFLARE_WARP_ORGANIZATION",
+        "CLOUDFLARE_WARP_CLIENT_ID",
+        "CLOUDFLARE_WARP_CLIENT_SECRET",
+        "ADGUARD_USERNAME",
+        "ADGUARD_PASSWORD",
+    }
+    assert "workflow_dispatch:" in workflow, "WARP/AdGuard test must be manually dispatched"
+    assert not re.search(r"^\s+(?:push|pull_request|schedule):", workflow, re.MULTILINE), \
+        "WARP/AdGuard test must not run automatically"
+    assert "permissions:\n  contents: read" in workflow
+    assert set(re.findall(r"\$\{\{\s*secrets\.([A-Z0-9_]+)\s*\}\}", workflow)) == required_secrets
+    assert "actions/checkout@main" in workflow
+    assert "actions/upload-artifact@main" in workflow
+    assert not re.search(r"\b(?:docker\s+(?:login|push)|gh\s+release|git\s+push)\b", workflow)
+    assert "DOCKER_USERNAME" not in workflow and "DOCKER_PASSWORD" not in workflow
+
+    compose_path = root / "tests/integration/warp-adguard/compose.yml"
+    compose = compose_path.read_text(encoding="utf-8")
+    service_text = compose.split("services:\n", 1)[1].split("\nsecrets:\n", 1)[0]
+    assert re.findall(r"^  ([a-z0-9_-]+):\s*$", service_text, re.MULTILINE) == ["warp", "adguard"]
+    assert "network_mode: service:warp" in compose
+    assert "/dev/net/tun:/dev/net/tun" in compose
+    assert "NET_ADMIN" in compose and "NET_RAW" in compose
+    assert "3proxy" not in compose
+    assert "grinch27/curl" not in compose
+    assert "warp-cli_net" not in compose
+    assert not re.search(r"^\s*dns:", compose, re.MULTILINE)
+    for name in ("warp_organization", "warp_client_id", "warp_client_secret",
+                 "adguard_username", "adguard_password"):
+        assert name in compose
+    assert "WARP_SECRET_DIR" in compose
+
+    entrypoint = (root / "tests/integration/warp-adguard/entrypoint.sh").read_text(encoding="utf-8")
+    test_script = (root / "scripts/ci/test_warp_adguard.sh").read_text(encoding="utf-8")
+    for old in ("login_random", "CF_Access_Client_Id:", "CF_Access_Client_Secret:"):
+        assert old not in entrypoint
+    assert 'adguardvpn-cli login -u "$username" -p "$password"' in entrypoint
+    assert "set-bound-if-override CloudflareWARP" in entrypoint
+    assert "set-dns " not in entrypoint
+    assert "socks5h://127.0.0.1:14664" in test_script
+    assert "nsenter" in test_script and "warp=on" in test_script
+    assert "docker compose logs" not in test_script
+    for source, shell in ((entrypoint, "sh"), (test_script, "bash")):
+        result = subprocess.run([shell, "-n"], input=source, text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+
+
+def write_warp_test_fixtures(root):
+    relative_paths = (
+        ".github/workflows/" + WARP_WORKFLOW_NAME,
+        "tests/integration/warp-adguard/compose.yml",
+        "tests/integration/warp-adguard/entrypoint.sh",
+        "scripts/ci/test_warp_adguard.sh",
+    )
+    for relative in relative_paths:
+        source = ROOT / relative
+        destination = root / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
 
 
 def script_for(job, name):
@@ -102,6 +169,7 @@ class WorkflowContractTests(unittest.TestCase):
                 flow.mkdir(parents=True)
                 (flow/'gpt_dev.yml').write_text(source)
                 (flow/'download_artifact.yml').write_text('jobs:\n  pull-image:\n')
+                write_warp_test_fixtures(root)
                 with self.assertRaises(AssertionError):
                     validate_workflow(root)
 
@@ -112,8 +180,12 @@ class WorkflowContractTests(unittest.TestCase):
             flow.mkdir(parents=True)
             (flow/'gpt_dev.yml').write_text(TEXT)
             (flow/'download_artifact.yml').write_text('jobs:\n  pull-image:\n    uses: ./.github/workflows/retired.yml\n')
+            write_warp_test_fixtures(root)
             with self.assertRaisesRegex(AssertionError,'Dangling reusable'):
                 validate_workflow(root)
+
+    def test_warp_adguard_workflow_isolated_and_secret_only(self):
+        validate_warp_adguard_contract(ROOT)
 
     def test_only_targets_is_public_and_other_builders_are_absent(self):
         inputs=TEXT.split('  workflow_dispatch:\n    inputs:\n',1)[1].split('\npermissions:',1)[0]

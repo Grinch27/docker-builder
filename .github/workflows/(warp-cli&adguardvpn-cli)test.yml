@@ -1,0 +1,132 @@
+name: "(warp-cli&adguardvpn-cli)test"
+
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@main
+
+      - name: Check runner capabilities
+        run: |
+          set -euo pipefail
+          command -v docker >/dev/null
+          command -v curl >/dev/null
+          command -v nsenter >/dev/null
+          command -v getent >/dev/null
+          command -v sudo >/dev/null
+          docker info >/dev/null
+          docker buildx version
+          docker compose version
+          test -c /dev/net/tun || {
+            echo "::error::GitHub Runner does not expose /dev/net/tun"
+            exit 1
+          }
+
+      - name: Build Cloudflare WARP image
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/amd64 \
+            --pull \
+            --load \
+            --file application/cloudflare-warp/latest.Dockerfile \
+            --build-arg base_image=ubuntu:devel \
+            --tag local/cloudflare-warp:test \
+            application/cloudflare-warp
+
+      - name: Build AdGuard VPN CLI image
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/amd64 \
+            --pull \
+            --load \
+            --file application/adguardvpn-cli/release.Dockerfile \
+            --build-arg base_image=alpine:latest \
+            --build-arg build_arg=update_channel=release \
+            --tag local/adguardvpn-cli:test \
+            application/adguardvpn-cli
+
+      - name: Prepare runtime secret files
+        env:
+          CLOUDFLARE_WARP_ORGANIZATION: ${{ secrets.CLOUDFLARE_WARP_ORGANIZATION }}
+          CLOUDFLARE_WARP_CLIENT_ID: ${{ secrets.CLOUDFLARE_WARP_CLIENT_ID }}
+          CLOUDFLARE_WARP_CLIENT_SECRET: ${{ secrets.CLOUDFLARE_WARP_CLIENT_SECRET }}
+          ADGUARD_USERNAME: ${{ secrets.ADGUARD_USERNAME }}
+          ADGUARD_PASSWORD: ${{ secrets.ADGUARD_PASSWORD }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+
+          [[ -n "$CLOUDFLARE_WARP_ORGANIZATION" ]] || {
+            echo "::error::Missing repository secret: CLOUDFLARE_WARP_ORGANIZATION"
+            exit 1
+          }
+          [[ -n "$CLOUDFLARE_WARP_CLIENT_ID" ]] || {
+            echo "::error::Missing repository secret: CLOUDFLARE_WARP_CLIENT_ID"
+            exit 1
+          }
+          [[ -n "$CLOUDFLARE_WARP_CLIENT_SECRET" ]] || {
+            echo "::error::Missing repository secret: CLOUDFLARE_WARP_CLIENT_SECRET"
+            exit 1
+          }
+          [[ -n "$ADGUARD_USERNAME" ]] || {
+            echo "::error::Missing repository secret: ADGUARD_USERNAME"
+            exit 1
+          }
+          [[ -n "$ADGUARD_PASSWORD" ]] || {
+            echo "::error::Missing repository secret: ADGUARD_PASSWORD"
+            exit 1
+          }
+
+          secret_dir="$RUNNER_TEMP/warp-adguard-secrets"
+          install -d -m 0700 "$secret_dir"
+          printf '%s' "$CLOUDFLARE_WARP_ORGANIZATION" > "$secret_dir/warp_organization"
+          printf '%s' "$CLOUDFLARE_WARP_CLIENT_ID" > "$secret_dir/warp_client_id"
+          printf '%s' "$CLOUDFLARE_WARP_CLIENT_SECRET" > "$secret_dir/warp_client_secret"
+          printf '%s' "$ADGUARD_USERNAME" > "$secret_dir/adguard_username"
+          printf '%s' "$ADGUARD_PASSWORD" > "$secret_dir/adguard_password"
+          chmod 0600 "$secret_dir/"*
+          printf 'WARP_SECRET_DIR=%s\n' "$secret_dir" >> "$GITHUB_ENV"
+          unset CLOUDFLARE_WARP_ORGANIZATION CLOUDFLARE_WARP_CLIENT_ID
+          unset CLOUDFLARE_WARP_CLIENT_SECRET ADGUARD_USERNAME ADGUARD_PASSWORD
+
+      - name: Run two-container integration test
+        run: bash scripts/ci/test_warp_adguard.sh
+
+      - name: Upload sanitized test result
+        if: always()
+        uses: actions/upload-artifact@main
+        with:
+          name: warp-adguard-cli-test-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/warp-adguard-results/summary.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Remove runtime secrets
+        if: always()
+        run: |
+          set +e
+          docker compose \
+            --project-name warp-adguard-cli-test \
+            --file tests/integration/warp-adguard/compose.yml \
+            down --remove-orphans --volumes >/dev/null 2>&1
+          rm -f "$RUNNER_TEMP/warp-adguard-secrets/warp_organization"
+          rm -f "$RUNNER_TEMP/warp-adguard-secrets/warp_client_id"
+          rm -f "$RUNNER_TEMP/warp-adguard-secrets/warp_client_secret"
+          rm -f "$RUNNER_TEMP/warp-adguard-secrets/adguard_username"
+          rm -f "$RUNNER_TEMP/warp-adguard-secrets/adguard_password"
+          rmdir "$RUNNER_TEMP/warp-adguard-secrets" 2>/dev/null
