@@ -128,7 +128,7 @@ trace_ip="$(getent ahostsv4 "$trace_host" | awk 'NR == 1 {print $1; exit}')"
 direct_trace="$(sudo nsenter --target "$warp_pid" --net -- curl -q \
     --noproxy '*' --resolve "$trace_host:443:$trace_ip" \
     --proto '=https' --connect-timeout 5 --max-time 15 \
-    --silent --show-error "$trace_url") ||
+    --silent --show-error "$trace_url")" ||
     fail 'WARP direct HTTPS probe failed.'
 warp_direct="$(printf '%s\n' "$direct_trace" | awk -F= '$1 == "warp" {print $2; exit}')"
 unset direct_trace
