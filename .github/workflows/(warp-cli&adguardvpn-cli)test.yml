@@ -3,8 +3,32 @@ name: "(warp-cli&adguardvpn-cli)test"
 'on':
   workflow_dispatch:
 
-permissions:
-  contents: read
+run-name: >-
+  WARP & AdGuard VPN -
+  ${{ github.event_name }} -
+  ${{ github.ref_name }}
+
+permissions: write-all
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+  DEBCONF_NONINTERACTIVE_SEEN: "true"
+  APT_LISTCHANGES_FRONTEND: none
+  NEEDRESTART_MODE: a
+  FORCE_UNSAFE_CONFIGURE: "1"
+  TZ: Etc/UTC
+  DISPLAY_TZ: Etc/UTC
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+  # Git
+  GIT_TERMINAL_PROMPT: "0"
+  # Docker/BuildKit
+  DOCKER_BUILDKIT: "1"
+  COMPOSE_DOCKER_CLI_BUILD: "1"
 
 jobs:
   runner-image:
@@ -25,9 +49,6 @@ jobs:
     if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
     steps:
       - name: Checkout source
         uses: actions/checkout@main
