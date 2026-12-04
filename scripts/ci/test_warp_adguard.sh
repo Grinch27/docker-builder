@@ -82,7 +82,11 @@ docker compose version >/dev/null
 [[ -c /dev/net/tun ]] || fail 'GitHub Runner does not expose /dev/net/tun.'
 
 stage=compose-validation
-[[ -n "${WARP_SECRET_DIR:-}" && -d "$WARP_SECRET_DIR" ]] || fail 'Runtime secret directory is missing.'
+[[ -n "${app_warp_cli_organization:-}" ]] || fail 'Required GitHub secret is missing: app_warp_cli_organization.'
+[[ -n "${app_warp_cli_client_id:-}" ]] || fail 'Required GitHub secret is missing: app_warp_cli_client_id.'
+[[ -n "${app_warp_cli_client_secret:-}" ]] || fail 'Required GitHub secret is missing: app_warp_cli_client_secret.'
+[[ -n "${app_adguardvpn_cli_username:-}" ]] || fail 'Required GitHub secret is missing: app_adguardvpn_cli_username.'
+[[ -n "${app_adguardvpn_cli_password:-}" ]] || fail 'Required GitHub secret is missing: app_adguardvpn_cli_password.'
 compose config --quiet
 
 stage=warp-start

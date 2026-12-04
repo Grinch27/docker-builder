@@ -87,17 +87,19 @@ def validate_warp_adguard_contract(root):
     flow = root / ".github/workflows" / WARP_WORKFLOW_NAME
     workflow = flow.read_text(encoding="utf-8")
     required_secrets = {
-        "CLOUDFLARE_WARP_ORGANIZATION",
-        "CLOUDFLARE_WARP_CLIENT_ID",
-        "CLOUDFLARE_WARP_CLIENT_SECRET",
-        "ADGUARD_USERNAME",
-        "ADGUARD_PASSWORD",
+        "app_warp_cli_organization",
+        "app_warp_cli_client_id",
+        "app_warp_cli_client_secret",
+        "app_adguardvpn_cli_username",
+        "app_adguardvpn_cli_password",
     }
     assert "workflow_dispatch:" in workflow, "WARP/AdGuard test must be manually dispatched"
     assert not re.search(r"^\s+(?:push|pull_request|schedule):", workflow, re.MULTILINE), \
         "WARP/AdGuard test must not run automatically"
-    assert "permissions:\n  contents: read" in workflow
-    assert set(re.findall(r"\$\{\{\s*secrets\.([A-Z0-9_]+)\s*\}\}", workflow)) == required_secrets
+    assert "permissions: write-all" in workflow
+    assert set(re.findall(r"\$\{\{\s*secrets\.([a-z0-9_]+)\s*\}\}", workflow)) == required_secrets
+    for removed_step in ("Check runner capabilities", "Prepare runtime secret files", "Remove runtime secrets"):
+        assert removed_step not in workflow, f"Obsolete workflow step remains: {removed_step}"
     assert "actions/checkout@main" in workflow
     assert "actions/upload-artifact@main" in workflow
     assert not re.search(r"\b(?:docker\s+(?:login|push)|gh\s+release|git\s+push)\b", workflow)
@@ -117,7 +119,12 @@ def validate_warp_adguard_contract(root):
     for name in ("warp_organization", "warp_client_id", "warp_client_secret",
                  "adguard_username", "adguard_password"):
         assert name in compose
-    assert "WARP_SECRET_DIR" in compose
+    assert "WARP_SECRET_DIR" not in compose
+    for source in ("app_warp_cli_organization", "app_warp_cli_client_id",
+                   "app_warp_cli_client_secret", "app_adguardvpn_cli_username",
+                   "app_adguardvpn_cli_password"):
+        assert f"environment: {source}" in compose
+    assert "file:" not in compose
 
     entrypoint = (root / "tests/integration/warp-adguard/entrypoint.sh").read_text(encoding="utf-8")
     test_script = (root / "scripts/ci/test_warp_adguard.sh").read_text(encoding="utf-8")
@@ -129,6 +136,9 @@ def validate_warp_adguard_contract(root):
     assert "socks5h://127.0.0.1:14664" in test_script
     assert "nsenter" in test_script and "warp=on" in test_script
     assert "docker compose logs" not in test_script
+    assert "WARP_SECRET_DIR" not in test_script
+    for name in required_secrets:
+        assert f"${{{name}:-}}" in test_script
     for source, shell in ((entrypoint, "sh"), (test_script, "bash")):
         result = subprocess.run([shell, "-n"], input=source, text=True, capture_output=True)
         assert result.returncode == 0, result.stderr

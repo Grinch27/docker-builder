@@ -49,12 +49,12 @@ services:
 
 secrets:
   warp_organization:
-    file: "${WARP_SECRET_DIR:?WARP_SECRET_DIR is required}/warp_organization"
+    environment: app_warp_cli_organization
   warp_client_id:
-    file: "${WARP_SECRET_DIR:?WARP_SECRET_DIR is required}/warp_client_id"
+    environment: app_warp_cli_client_id
   warp_client_secret:
-    file: "${WARP_SECRET_DIR:?WARP_SECRET_DIR is required}/warp_client_secret"
+    environment: app_warp_cli_client_secret
   adguard_username:
-    file: "${WARP_SECRET_DIR:?WARP_SECRET_DIR is required}/adguard_username"
+    environment: app_adguardvpn_cli_username
   adguard_password:
-    file: "${WARP_SECRET_DIR:?WARP_SECRET_DIR is required}/adguard_password"
+    environment: app_adguardvpn_cli_password
