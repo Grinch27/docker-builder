@@ -87,11 +87,11 @@ def validate_warp_adguard_contract(root):
     flow = root / ".github/workflows" / WARP_WORKFLOW_NAME
     workflow = flow.read_text(encoding="utf-8")
     required_secrets = {
-        "app_warp_cli_organization",
-        "app_warp_cli_client_id",
-        "app_warp_cli_client_secret",
-        "app_adguardvpn_cli_username",
-        "app_adguardvpn_cli_password",
+        "APP_WARP_CLI_ORGANIZATION",
+        "APP_WARP_CLI_CLIENT_ID",
+        "APP_WARP_CLI_CLIENT_SECRET",
+        "APP_ADGUARDVPN_CLI_USERNAME",
+        "APP_ADGUARDVPN_CLI_PASSWORD",
     }
     assert "workflow_dispatch:" in workflow, "WARP/AdGuard test must be manually dispatched"
     assert not re.search(r"^\s+(?:push|pull_request|schedule):", workflow, re.MULTILINE), \
@@ -124,9 +124,9 @@ def validate_warp_adguard_contract(root):
                  "adguard_username", "adguard_password"):
         assert name in compose
     assert "WARP_SECRET_DIR" not in compose
-    for source in ("app_warp_cli_organization", "app_warp_cli_client_id",
-                   "app_warp_cli_client_secret", "app_adguardvpn_cli_username",
-                   "app_adguardvpn_cli_password"):
+    for source in ("APP_WARP_CLI_ORGANIZATION", "APP_WARP_CLI_CLIENT_ID",
+                   "APP_WARP_CLI_CLIENT_SECRET", "APP_ADGUARDVPN_CLI_USERNAME",
+                   "APP_ADGUARDVPN_CLI_PASSWORD"):
         assert f"environment: {source}" in compose
     assert "file:" not in compose
     assert compose.count("mode: 0o400") == 5

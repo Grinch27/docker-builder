@@ -80,11 +80,11 @@ jobs:
 
       - name: Run two-container integration test
         env:
-          app_warp_cli_organization: ${{ secrets.app_warp_cli_organization }}
-          app_warp_cli_client_id: ${{ secrets.app_warp_cli_client_id }}
-          app_warp_cli_client_secret: ${{ secrets.app_warp_cli_client_secret }}
-          app_adguardvpn_cli_username: ${{ secrets.app_adguardvpn_cli_username }}
-          app_adguardvpn_cli_password: ${{ secrets.app_adguardvpn_cli_password }}
+          APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
+          APP_WARP_CLI_CLIENT_ID: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
+          APP_WARP_CLI_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
+          APP_ADGUARDVPN_CLI_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
+          APP_ADGUARDVPN_CLI_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
         run: bash scripts/ci/test_warp_adguard.sh
 
       - name: Upload sanitized test result

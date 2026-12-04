@@ -82,11 +82,11 @@ docker compose version >/dev/null
 [[ -c /dev/net/tun ]] || fail 'GitHub Runner does not expose /dev/net/tun.'
 
 stage=compose-validation
-[[ -n "${app_warp_cli_organization:-}" ]] || fail 'Required GitHub secret is missing: app_warp_cli_organization.'
-[[ -n "${app_warp_cli_client_id:-}" ]] || fail 'Required GitHub secret is missing: app_warp_cli_client_id.'
-[[ -n "${app_warp_cli_client_secret:-}" ]] || fail 'Required GitHub secret is missing: app_warp_cli_client_secret.'
-[[ -n "${app_adguardvpn_cli_username:-}" ]] || fail 'Required GitHub secret is missing: app_adguardvpn_cli_username.'
-[[ -n "${app_adguardvpn_cli_password:-}" ]] || fail 'Required GitHub secret is missing: app_adguardvpn_cli_password.'
+[[ -n "${APP_WARP_CLI_ORGANIZATION:-}" ]] || fail 'Required GitHub secret is missing: APP_WARP_CLI_ORGANIZATION.'
+[[ -n "${APP_WARP_CLI_CLIENT_ID:-}" ]] || fail 'Required GitHub secret is missing: APP_WARP_CLI_CLIENT_ID.'
+[[ -n "${APP_WARP_CLI_CLIENT_SECRET:-}" ]] || fail 'Required GitHub secret is missing: APP_WARP_CLI_CLIENT_SECRET.'
+[[ -n "${APP_ADGUARDVPN_CLI_USERNAME:-}" ]] || fail 'Required GitHub secret is missing: APP_ADGUARDVPN_CLI_USERNAME.'
+[[ -n "${APP_ADGUARDVPN_CLI_PASSWORD:-}" ]] || fail 'Required GitHub secret is missing: APP_ADGUARDVPN_CLI_PASSWORD.'
 compose config --quiet
 
 stage=warp-start

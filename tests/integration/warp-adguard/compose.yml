@@ -54,12 +54,12 @@ services:
 
 secrets:
   warp_organization:
-    environment: app_warp_cli_organization
+    environment: APP_WARP_CLI_ORGANIZATION
   warp_client_id:
-    environment: app_warp_cli_client_id
+    environment: APP_WARP_CLI_CLIENT_ID
   warp_client_secret:
-    environment: app_warp_cli_client_secret
+    environment: APP_WARP_CLI_CLIENT_SECRET
   adguard_username:
-    environment: app_adguardvpn_cli_username
+    environment: APP_ADGUARDVPN_CLI_USERNAME
   adguard_password:
-    environment: app_adguardvpn_cli_password
+    environment: APP_ADGUARDVPN_CLI_PASSWORD
