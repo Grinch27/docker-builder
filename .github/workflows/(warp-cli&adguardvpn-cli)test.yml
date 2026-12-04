@@ -18,6 +18,9 @@ jobs:
         uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
 
   test:
+    name: >-
+      ${{ needs.runner-image.outputs.RUNNER_IMAGE }} -
+      Integration Test
     needs: runner-image
     if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
