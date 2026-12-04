@@ -53,7 +53,6 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@main
 
-
       - name: Build Cloudflare WARP image
         run: |
           set -euo pipefail
@@ -79,7 +78,6 @@ jobs:
             --tag local/adguardvpn-cli:test \
             application/adguardvpn-cli
 
-
       - name: Run two-container integration test
         env:
           app_warp_cli_organization: ${{ secrets.app_warp_cli_organization }}
@@ -97,3 +95,17 @@ jobs:
           path: ${{ runner.temp }}/warp-adguard-results/summary.json
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Cleanup integration containers
+        if: always()
+        env:
+          app_warp_cli_organization: ${{ secrets.app_warp_cli_organization }}
+          app_warp_cli_client_id: ${{ secrets.app_warp_cli_client_id }}
+          app_warp_cli_client_secret: ${{ secrets.app_warp_cli_client_secret }}
+          app_adguardvpn_cli_username: ${{ secrets.app_adguardvpn_cli_username }}
+          app_adguardvpn_cli_password: ${{ secrets.app_adguardvpn_cli_password }}
+        run: |
+          docker compose \
+            --project-name warp-adguard-cli-test \
+            --file tests/integration/warp-adguard/compose.yml \
+            down --remove-orphans --volumes >/dev/null 2>&1 || true

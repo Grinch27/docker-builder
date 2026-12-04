@@ -17,9 +17,12 @@ services:
       net.ipv6.conf.all.disable_ipv6: "0"
       net.ipv6.conf.default.disable_ipv6: "0"
     secrets:
-      - warp_organization
-      - warp_client_id
-      - warp_client_secret
+      - source: warp_organization
+        mode: 0o400
+      - source: warp_client_id
+        mode: 0o400
+      - source: warp_client_secret
+        mode: 0o400
     volumes:
       - ./entrypoint.sh:/opt/warp-adguard-test/entrypoint.sh:ro
     entrypoint:
@@ -38,8 +41,10 @@ services:
     security_opt:
       - no-new-privileges:true
     secrets:
-      - adguard_username
-      - adguard_password
+      - source: adguard_username
+        mode: 0o400
+      - source: adguard_password
+        mode: 0o400
     volumes:
       - ./entrypoint.sh:/opt/warp-adguard-test/entrypoint.sh:ro
     entrypoint:

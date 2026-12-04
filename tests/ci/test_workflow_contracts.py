@@ -100,6 +100,8 @@ def validate_warp_adguard_contract(root):
     assert set(re.findall(r"\$\{\{\s*secrets\.([a-z0-9_]+)\s*\}\}", workflow)) == required_secrets
     for removed_step in ("Check runner capabilities", "Prepare runtime secret files", "Remove runtime secrets"):
         assert removed_step not in workflow, f"Obsolete workflow step remains: {removed_step}"
+    assert "Cleanup integration containers" in workflow
+    assert "        if: always()" in workflow
     assert "actions/checkout@main" in workflow
     assert "actions/upload-artifact@main" in workflow
     assert not re.search(r"\b(?:docker\s+(?:login|push)|gh\s+release|git\s+push)\b", workflow)
@@ -125,6 +127,7 @@ def validate_warp_adguard_contract(root):
                    "app_adguardvpn_cli_password"):
         assert f"environment: {source}" in compose
     assert "file:" not in compose
+    assert compose.count("mode: 0o400") == 5
 
     entrypoint = (root / "tests/integration/warp-adguard/entrypoint.sh").read_text(encoding="utf-8")
     test_script = (root / "scripts/ci/test_warp_adguard.sh").read_text(encoding="utf-8")
