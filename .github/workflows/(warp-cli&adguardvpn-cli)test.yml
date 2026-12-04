@@ -7,9 +7,20 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
+  runner-image:
+    name: ubuntu-latest - runner-image
     runs-on: ubuntu-latest
+    outputs:
+      RUNNER_IMAGE: ${{ steps.resolve-runner-image.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Resolve runner-image
+        id: resolve-runner-image
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+
+  test:
+    needs: runner-image
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     timeout-minutes: 45
     defaults:
       run:
