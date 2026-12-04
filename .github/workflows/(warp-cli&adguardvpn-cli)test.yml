@@ -98,12 +98,6 @@ jobs:
 
       - name: Cleanup integration containers
         if: always()
-        env:
-          app_warp_cli_organization: ${{ secrets.app_warp_cli_organization }}
-          app_warp_cli_client_id: ${{ secrets.app_warp_cli_client_id }}
-          app_warp_cli_client_secret: ${{ secrets.app_warp_cli_client_secret }}
-          app_adguardvpn_cli_username: ${{ secrets.app_adguardvpn_cli_username }}
-          app_adguardvpn_cli_password: ${{ secrets.app_adguardvpn_cli_password }}
         run: |
           docker compose \
             --project-name warp-adguard-cli-test \

@@ -98,6 +98,8 @@ def validate_warp_adguard_contract(root):
         "WARP/AdGuard test must not run automatically"
     assert "permissions: write-all" in workflow
     assert set(re.findall(r"\$\{\{\s*secrets\.([a-z0-9_]+)\s*\}\}", workflow)) == required_secrets
+    for name in required_secrets:
+        assert workflow.count("${{ secrets." + name + " }}") == 1, f"Secret should be scoped only to integration test: {name}"
     for removed_step in ("Check runner capabilities", "Prepare runtime secret files", "Remove runtime secrets"):
         assert removed_step not in workflow, f"Obsolete workflow step remains: {removed_step}"
     assert "Cleanup integration containers" in workflow
