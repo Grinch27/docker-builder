@@ -59,11 +59,19 @@ PY
 cleanup() {
     rc=$?
     trap - EXIT
-    if [[ ! -f "$SUMMARY" ]]; then
-        if [[ "$rc" -eq 0 ]]; then result=PASS; else result=FAIL; fi
-        write_summary
+    if ! compose down --remove-orphans --volumes >/dev/null 2>&1; then
+        printf '%s\n' '::warning::Integration container cleanup failed.' >&2
+        if [[ "$rc" -eq 0 ]]; then
+            stage=cleanup
+            rc=1
+        fi
     fi
-    compose down --remove-orphans --volumes >/dev/null 2>&1 || true
+    if [[ "$rc" -eq 0 ]]; then result=PASS; else result=FAIL; fi
+    if write_summary; then
+        printf '%s\n' 'Sanitized result written to RUNNER_TEMP/warp-adguard-results/summary.json'
+    elif [[ "$rc" -eq 0 ]]; then
+        rc=1
+    fi
     exit "$rc"
 }
 trap cleanup EXIT
@@ -187,8 +195,5 @@ printf '%s\n' "$adguard_output" | tr -d '\r' | grep -Eq '^AdGuard Connected$' ||
     fail 'AdGuard VPN left Connected during SOCKS validation.'
 
 stage=complete
-result=PASS
-write_summary
 printf 'WARP=%s AdGuard=%s WARP-direct=%s AdGuard-SOCKS-HTTP=%s TLS=%s elapsed=%ss\n' \
     "$warp_version" "$adguard_version" "$warp_direct" "$http_code" "$tls_result" "$elapsed"
-printf '%s\n' 'Sanitized result written to RUNNER_TEMP/warp-adguard-results/summary.json'
