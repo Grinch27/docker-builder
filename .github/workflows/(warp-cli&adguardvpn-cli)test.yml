@@ -126,10 +126,20 @@ jobs:
           APP_ADGUARDVPN_CLI_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
         run: bash scripts/ci/test_warp_adguard_simple.sh warp-standalone
 
-      - name: Test AdGuard VPN standalone (180s)
-        id: adguard_standalone
+      - name: Prepare AdGuard device-code browser authentication
+        id: adguard_auth_runtime
         if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}
         timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/adguard-auth-venv"
+          "$RUNNER_TEMP/adguard-auth-venv/bin/python" -m pip install --disable-pip-version-check 'selenium>=4.29,<5'
+          printf 'ADGUARD_AUTH_PYTHON=%s\n' "$RUNNER_TEMP/adguard-auth-venv/bin/python" >> "$GITHUB_ENV"
+
+      - name: Test AdGuard VPN standalone (180s)
+        id: adguard_standalone
+        if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' && steps.adguard_auth_runtime.outcome == 'success' }}
+        timeout-minutes: 10
         env: *vpn_secrets
         run: bash scripts/ci/test_warp_adguard_simple.sh adguard-standalone
 
@@ -142,7 +152,7 @@ jobs:
       - name: Test AdGuard VPN with WARP
         id: adguard_with_warp
         if: ${{ !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success' }}
-        timeout-minutes: 9
+        timeout-minutes: 12
         env: *vpn_secrets
         run: bash scripts/ci/test_warp_adguard_simple.sh with-warp
 

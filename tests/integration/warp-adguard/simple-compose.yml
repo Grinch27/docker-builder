@@ -1,4 +1,4 @@
-# Fresh test containers only; runner-local DNSCrypt supplies host and bridge DNS; no published ports or persistent state.
+# Fresh containers; temporary AdGuard auth state is shared only within this run and removed by cleanup.
 # Unknown: default bridge DNS and QUIC behavior require an actual Runner test.
 name: warp-adguard-simple-test
 
@@ -47,17 +47,16 @@ services:
       - /dev/net/tun:/dev/net/tun
     environment:
       WARP_ENABLED: "${WARP_ENABLED:-0}"
-    secrets:
-      - source: adguard_username
-        mode: 0o400
-      - source: adguard_password
-        mode: 0o400
     volumes:
+      - adguard-data:/root/.local/share/adguardvpn-cli
       - ./simple-entrypoint.sh:/opt/warp-adguard-test/entrypoint.sh:ro
     entrypoint:
       - /bin/sh
       - /opt/warp-adguard-test/entrypoint.sh
       - adguard
+
+volumes:
+  adguard-data: {}
 
 secrets:
   warp_organization:
@@ -66,7 +65,3 @@ secrets:
     environment: APP_WARP_CLI_CLIENT_ID
   warp_client_secret:
     environment: APP_WARP_CLI_CLIENT_SECRET
-  adguard_username:
-    environment: APP_ADGUARDVPN_CLI_USERNAME
-  adguard_password:
-    environment: APP_ADGUARDVPN_CLI_PASSWORD

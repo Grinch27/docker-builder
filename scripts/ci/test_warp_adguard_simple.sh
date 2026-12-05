@@ -7,6 +7,8 @@ export LC_ALL=C
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 COMPOSE_FILE="$ROOT/tests/integration/warp-adguard/simple-compose.yml"
+AUTH_SCRIPT="$ROOT/tests/integration/warp-adguard/adguard_device_auth.py"
+AUTH_PYTHON="${ADGUARD_AUTH_PYTHON:-python3}"
 WARP=warp-adguard-simple-warp
 ADGUARD=warp-adguard-simple-adguard
 TRACE_HOST=connectivity.cloudflareclient.com
@@ -24,8 +26,67 @@ running() {
 }
 
 login_result() {
-  docker logs "$ADGUARD" 2>&1 |
-    grep -E '^AdGuard CLI login (succeeded\.|failed \(exit [0-9]+\)\.)$' || true
+  local logs
+  logs="$(docker logs "$ADGUARD" 2>&1 || true)"
+  printf '%s\n' "$logs" |
+    grep -E '^AdGuard CLI (session reused\.|browser login started\.|login succeeded\.|login failed \(exit [0-9]+, category=[a-z-]+\)\.)$' || true
+}
+
+wait_for_adguard_auth_url() {
+  local attempt logs url state
+  for ((attempt=0; attempt<30; attempt++)); do
+    logs="$(docker logs "$ADGUARD" 2>&1 || true)"
+    if [[ "$logs" == *"AdGuard CLI session reused."* || "$logs" == *"AdGuard CLI login succeeded."* ]]; then
+      return 0
+    fi
+    if [[ "$logs" == *"AdGuard CLI login failed"* ]]; then
+      return 1
+    fi
+    url="$(docker exec "$ADGUARD" sh -c 'grep -oE "https://auth\.adguard\.io/device_code\?user_code=[A-Za-z0-9-]+" /run/adguard-login.log 2>/dev/null | head -n 1' 2>/dev/null || true)"
+    if [[ -n "$url" ]]; then
+      printf '%s\n' "$url"
+      return 0
+    fi
+    state="$(docker inspect --format '{{.State.Running}}' "$ADGUARD" 2>/dev/null || true)"
+    [[ "$state" == 'true' ]] || return 1
+    sleep 2
+  done
+  return 1
+}
+
+wait_for_adguard_login() {
+  local attempt logs state
+  for ((attempt=0; attempt<90; attempt++)); do
+    logs="$(docker logs "$ADGUARD" 2>&1 || true)"
+    if [[ "$logs" == *"AdGuard CLI session reused."* || "$logs" == *"AdGuard CLI login succeeded."* ]]; then
+      return 0
+    fi
+    if [[ "$logs" == *"AdGuard CLI login failed"* ]]; then
+      return 1
+    fi
+    state="$(docker inspect --format '{{.State.Running}}' "$ADGUARD" 2>/dev/null || true)"
+    [[ "$state" == 'true' ]] || return 1
+    sleep 2
+  done
+  return 1
+}
+
+authenticate_adguard() {
+  local auth_url
+  auth_url="$(wait_for_adguard_auth_url)" || {
+    login_result
+    printf '%s\n' 'AdGuard device-code URL was not available.' >&2
+    return 1
+  }
+  if [[ -n "$auth_url" ]]; then
+    printf '%s\n' "$auth_url" | "$AUTH_PYTHON" "$AUTH_SCRIPT"
+  fi
+  wait_for_adguard_login || {
+    login_result
+    printf '%s\n' 'AdGuard CLI did not complete device-code login.' >&2
+    return 1
+  }
+  login_result
 }
 
 warp_connected() {
@@ -70,8 +131,8 @@ case ${1:-} in
     ;;
   adguard-standalone)
     ADGUARD_NETWORK_MODE=bridge WARP_ENABLED=0 compose up -d --no-deps adguard
+    authenticate_adguard
     sleep 180
-    login_result
     running "$ADGUARD"
     # Keep this fresh instance for the next ordinary-network step.
     ;;
@@ -88,8 +149,8 @@ case ${1:-} in
     warp_connected
     warp_https
     ADGUARD_NETWORK_MODE="container:$WARP" WARP_ENABLED=1 compose up -d --no-deps adguard
+    authenticate_adguard
     sleep 180
-    login_result
     running "$ADGUARD"
     adguard_connected
     timeout 15s docker exec "$ADGUARD" adguardvpn-cli config show 2>/dev/null |

@@ -52,11 +52,18 @@ start_warp() {
     exec /bin/warp-svc
 }
 
-start_adguard() {
-    username=$(read_single_line /run/secrets/adguard_username)
-    password=$(read_single_line /run/secrets/adguard_password)
+authentication_available() {
+    if ! status_output=$(adguardvpn-cli status 2>&1); then
+        return 1
+    fi
+    if printf '%s\n' "$status_output" | grep -qiE 'not logged in|authentication required|login required|unauthorized|session expired|invalid session'; then
+        return 1
+    fi
+    return 0
+}
 
-    # Fresh container: no state reset, account pool or host-specific DNS.
+start_adguard() {
+    # Keep account state only in the temporary per-run volume; do not log raw CLI output.
     {
         adguardvpn-cli config set-mode socks
         adguardvpn-cli config set-socks-port 14664
@@ -69,17 +76,36 @@ start_adguard() {
         adguardvpn-cli config set-debug-logging off
         adguardvpn-cli config set-show-hints off
         adguardvpn-cli config set-show-notifications off
-        adguardvpn-cli logout || true
     } >/dev/null 2>&1
 
-    if adguardvpn-cli login --username "$username" --password "$password" >/dev/null 2>&1; then
-        unset username password
-        printf '%s\n' 'AdGuard CLI login succeeded.'
+    if authentication_available; then
+        printf '%s\n' 'AdGuard CLI session reused.'
     else
-        rc=$?
-        unset username password
-        printf 'AdGuard CLI login failed (exit %s).\n' "$rc" >&2
-        exit "$rc"
+        login_log=/run/adguard-login.log
+        : > "$login_log"
+        chmod 0600 "$login_log"
+        adguardvpn-cli login > "$login_log" 2>&1 &
+        login_pid=$!
+        printf '%s\n' 'AdGuard CLI browser login started.'
+        if wait "$login_pid"; then
+            rm -f "$login_log"
+            printf '%s\n' 'AdGuard CLI login succeeded.'
+        else
+            rc=$?
+            category=unknown
+            if grep -qiE 'too many requests|rate limit' "$login_log"; then
+                category=rate-limited
+            elif grep -qiE 'certificate|tls' "$login_log"; then
+                category=tls
+            elif grep -qiE 'timed out|connection refused|network' "$login_log"; then
+                category=network
+            elif grep -qiE 'captcha|two.factor|one.time code' "$login_log"; then
+                category=interaction-required
+            fi
+            rm -f "$login_log"
+            printf 'AdGuard CLI login failed (exit %s, category=%s).\n' "$rc" "$category" >&2
+            exit "$rc"
+        fi
     fi
     if [ "${WARP_ENABLED:-0}" = 1 ]; then
         adguardvpn-cli config set-bound-if-override CloudflareWARP >/dev/null 2>&1

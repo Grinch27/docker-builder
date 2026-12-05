@@ -157,13 +157,21 @@ def validate_warp_adguard_contract(root):
     assert "NET_ADMIN" in compose and "NET_RAW" in compose
     assert "3proxy" not in compose and "grinch27/curl" not in compose
     assert not re.search(r"^\s*(?:dns|ports|privileged):", compose, re.MULTILINE)
-    assert "file:" not in compose and compose.count("mode: 0o400") == 5
-    assert set(re.findall(r"^    environment: (APP_[A-Z_]+)$", compose, re.MULTILINE)) == required_secrets
+    warp_secrets = {"APP_WARP_CLI_ORGANIZATION", "APP_WARP_CLI_CLIENT_ID", "APP_WARP_CLI_CLIENT_SECRET"}
+    assert "file:" not in compose and compose.count("mode: 0o400") == 3
+    assert set(re.findall(r"^    environment: (APP_[A-Z_]+)$", compose, re.MULTILINE)) == warp_secrets
+    assert "APP_ADGUARDVPN_CLI_" not in compose
+    assert "adguard-data:/root/.local/share/adguardvpn-cli" in compose
+    assert "volumes:\\n  adguard-data: {}" in compose
 
     entrypoint = (folder / "simple-entrypoint.sh").read_text(encoding="utf-8")
     test_script = (root / "scripts/ci/test_warp_adguard_simple.sh").read_text(encoding="utf-8")
-    assert 'adguardvpn-cli login --username "$username" --password "$password"' in entrypoint
-    assert "adguardvpn-cli logout || true" in entrypoint
+    assert 'adguardvpn-cli login > "$login_log" 2>&1 &' in entrypoint
+    assert "authentication_available" in entrypoint
+    assert "AdGuard CLI browser login started." in entrypoint
+    assert "AdGuard CLI session reused." in entrypoint
+    assert "adguardvpn-cli login --username" not in entrypoint
+    assert "adguardvpn-cli logout" not in entrypoint
     assert "set-protocol quic" in entrypoint
     assert "set-debug-logging off" in entrypoint
     assert "set-bound-if-override CloudflareWARP" in entrypoint
@@ -171,6 +179,15 @@ def validate_warp_adguard_contract(root):
     assert "login_random" not in entrypoint and "set-dns " not in entrypoint
     assert 'ADGUARD_NETWORK_MODE=bridge WARP_ENABLED=0' in test_script
     assert 'ADGUARD_NETWORK_MODE="container:$WARP" WARP_ENABLED=1' in test_script
+    assert "adguard_device_auth.py" in test_script and "authenticate_adguard" in test_script
+    auth_script = (folder / "adguard_device_auth.py").read_text(encoding="utf-8")
+    compile(auth_script, str(folder / "adguard_device_auth.py"), "exec")
+    assert "APP_ADGUARDVPN_CLI_USERNAME" in auth_script
+    assert "APP_ADGUARDVPN_CLI_PASSWORD" in auth_script
+    assert "print(device_url" not in auth_script
+    assert "Prepare AdGuard device-code browser authentication" in workflow
+    assert "selenium>=4.29,<5" in workflow
+    assert "steps.adguard_auth_runtime.outcome == 'success'" in workflow
     assert test_script.count("sleep 180") == 4
     assert "socks5h://127.0.0.1:14664" in test_script
     assert "nsenter" in test_script and "warp=(on|plus)" in test_script
@@ -247,6 +264,7 @@ def write_warp_test_fixtures(root):
         "application/openwrt/test-runtime.sh",
         "tests/integration/warp-adguard/simple-compose.yml",
         "tests/integration/warp-adguard/simple-entrypoint.sh",
+        "tests/integration/warp-adguard/adguard_device_auth.py",
         "scripts/ci/test_warp_adguard_simple.sh",
         "scripts/ci/setup_dnscrypt_runner.sh",
         "scripts/ci/inspect_chrony_runner.sh",
@@ -317,6 +335,35 @@ class WorkflowContractTests(unittest.TestCase):
                 )
                 self.assertEqual(result.stdout.strip(), expected)
                 self.assertEqual(result.stderr, "")
+
+
+    def test_adguard_device_auth_rejects_invalid_url_and_missing_credentials(self):
+        auth_script = ROOT / "tests/integration/warp-adguard/adguard_device_auth.py"
+        environment = os.environ.copy()
+        environment.pop("APP_ADGUARDVPN_CLI_USERNAME", None)
+        environment.pop("APP_ADGUARDVPN_CLI_PASSWORD", None)
+
+        invalid = subprocess.run(
+            [sys.executable, str(auth_script)],
+            input="https://example.com/\\n",
+            text=True,
+            capture_output=True,
+            env=environment,
+        )
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn("invalid-device-url", invalid.stderr)
+        self.assertNotIn("example.com", invalid.stderr)
+
+        missing = subprocess.run(
+            [sys.executable, str(auth_script)],
+            input="https://auth.adguard.io/device_code?user_code=ABCD-1234\\n",
+            text=True,
+            capture_output=True,
+            env=environment,
+        )
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("missing-credentials", missing.stderr)
+        self.assertNotIn("ABCD-1234", missing.stderr)
 
     def test_warp_adguard_workflow_isolated_and_secret_only(self):
         validate_warp_adguard_contract(ROOT)
