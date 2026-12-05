@@ -227,7 +227,7 @@ jobs:
       - name: Connect AdGuard VPN (60s)
         id: adguard_standalone
         if: ${{ !cancelled() && steps.adguard_prepare.outcome == 'success' }}
-        timeout-minutes: 1
+        timeout-minutes: 2
         run: |
           docker run -i \
             --name adguardvpn-cli \
@@ -244,9 +244,14 @@ jobs:
             rm -rf /root/.local/share/adguardvpn-cli
             mkdir -p /root/.local/share/adguardvpn-cli
             cat > /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
-            trap "adguardvpn-cli logout || true" EXIT
             adguardvpn-cli config show
-            adguardvpn-cli connect --location Dallas --no-fork --verbose
+            rc=0
+            timeout -k 5s 60s adguardvpn-cli connect --location Dallas --no-fork --verbose || rc=$?
+            adguardvpn-cli logout || true
+            case "$rc" in
+              0|124|143) ;;
+              *) exit "$rc" ;;
+            esac
           ' < "$RUNNER_TEMP/adguardvpn-cli.conf"
 
       - name: Test AdGuard VPN with WARP
