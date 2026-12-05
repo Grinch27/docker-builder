@@ -20,6 +20,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 TEXT = (ROOT / ".github/workflows/gpt_dev.yml").read_text(encoding="utf-8")
 WARP_WORKFLOW_NAME = "(warp-cli&adguardvpn-cli)test.yml"
+OPENWRT_WORKFLOW_NAME = "(openwrt)test.yml"
 def job_blocks(text):
     body = text.split("\njobs:\n", 1)[1]
     matches = list(re.finditer(r"^  ([a-zA-Z0-9_-]+):\s*$", body, re.MULTILINE))
@@ -38,8 +39,8 @@ def dependencies(block):
 def validate_workflow(root):
     flow = root / ".github/workflows"
     files = {p.name for p in flow.glob("*.y*ml")}
-    expected = {"gpt_dev.yml", "download_artifact.yml", WARP_WORKFLOW_NAME}
-    assert files == expected, f"Expected exactly three workflows, got {sorted(files)}"
+    expected = {"gpt_dev.yml", "download_artifact.yml", WARP_WORKFLOW_NAME, OPENWRT_WORKFLOW_NAME}
+    assert files == expected, f"Expected exactly four workflows, got {sorted(files)}"
     for path in flow.glob("*.y*ml"):
         for ref in re.findall(r"uses:\s+\./\.github/workflows/([a-zA-Z0-9_.-]+\.yml)", path.read_text(encoding="utf-8")):
             assert ref in expected, f"Dangling reusable workflow reference: {path.name} -> {ref}"
@@ -79,7 +80,8 @@ def validate_workflow(root):
     for key in blocks:
         visit(key)
     validate_warp_adguard_contract(root)
-    print(f"Unified Job graph: PASS ({len(blocks)} core Jobs, 3 workflows total)")
+    validate_openwrt_contract(root)
+    print(f"Unified Job graph: PASS ({len(blocks)} core Jobs, 4 workflows total)")
 
 
 
@@ -156,9 +158,30 @@ def validate_warp_adguard_contract(root):
         assert result.returncode == 0, result.stderr
 
 
+def validate_openwrt_contract(root):
+    workflow = (root / ".github/workflows" / OPENWRT_WORKFLOW_NAME).read_text(encoding="utf-8")
+    assert "permissions: contents: read" in workflow
+    assert "workflow_dispatch:" in workflow
+    assert "schedule:" not in workflow
+    assert "secrets." not in workflow
+    assert "--load" in workflow and "local/openwrt:test" in workflow
+    assert "bash application/openwrt/test-runtime.sh" in workflow
+    assert "needs: runner-image" in workflow
+    assert "needs.runner-image.outputs.RUNNER_IMAGE" in workflow
+    script = (root / "application/openwrt/test-runtime.sh").read_text(encoding="utf-8")
+    assert "docker run" in script and "docker exec" in script
+    for source in (workflow, script):
+        assert not re.search(r"\b(?:docker\s+(?:login|push)|gh\s+release|git\s+push)\b", source)
+        assert "--privileged" not in source and "--network host" not in source
+    result = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+
+
 def write_warp_test_fixtures(root):
     relative_paths = (
         ".github/workflows/" + WARP_WORKFLOW_NAME,
+        ".github/workflows/" + OPENWRT_WORKFLOW_NAME,
+        "application/openwrt/test-runtime.sh",
         "tests/integration/warp-adguard/compose.yml",
         "tests/integration/warp-adguard/entrypoint.sh",
         "scripts/ci/test_warp_adguard.sh",

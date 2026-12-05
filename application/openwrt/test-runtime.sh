@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: start the actual image with its default /sbin/init and test services.
 # Unknowns: minimum capabilities, netifd interface ownership, nginx readiness.
-# Optimization: try defaults first, then SYS_ADMIN + NET_ADMIN only if needed.
+# Optimization: test NET_ADMIN alone after default-permission boot succeeded but network setup failed.
 # Risks/verification: isolated Docker bridge; no host network/devices/socket.
 set -euo pipefail
 
@@ -48,12 +48,9 @@ start_openwrt() {
   return 1
 }
 
-if start_openwrt default; then
-  profile=default
-elif start_openwrt extended --cap-add SYS_ADMIN --cap-add NET_ADMIN; then
-  profile=extended
-else
-  echo "::error::Neither startup profile reached OpenWrt readiness"
+profile=net-admin
+if ! start_openwrt "$profile" --cap-add NET_ADMIN; then
+  echo "::error::NET_ADMIN startup did not reach OpenWrt readiness"
   exit 1
 fi
 
@@ -91,8 +88,11 @@ done
 
 check UCI 'uci -q get network.lan.proto'
 check netifd 'pidof netifd >/dev/null; ubus call network.interface dump >/dev/null'
-check dnsmasq 'pidof dnsmasq >/dev/null; nslookup localhost 127.0.0.1'
+check dnsmasq 'pidof dnsmasq; nslookup localhost 127.0.0.1'
 check APK 'apk --version; apk info >/dev/null'
-check LuCI 'pidof rpcd >/dev/null; pidof nginx >/dev/null; if command -v curl >/dev/null; then curl -kfsSL --max-time 15 http://127.0.0.1/cgi-bin/luci/ -o /dev/null; else wget --no-check-certificate -T 15 -q -O /dev/null http://127.0.0.1/cgi-bin/luci/; fi'
+check LuCI 'pidof rpcd; pidof nginx; curl -kfsSL --max-time 15 https://127.0.0.1/cgi-bin/luci/ -o /tmp/luci-test.html; test -s /tmp/luci-test.html; grep -qi luci /tmp/luci-test.html'
+if ((failed)); then
+  docker exec "$container" /bin/sh -c "ip addr; ip route; ubus call network.interface dump; ubus call service list '{\"name\":\"dnsmasq\"}'; logread -e dnsmasq; logread -e netifd; logread -e nginx; ls -l /etc/nginx/conf.d /var/run/*luci*; curl -ksSL --max-time 10 -o /dev/null -w 'LuCI HTTPS status: %{http_code}\\n' https://127.0.0.1/cgi-bin/luci/" || true
+fi
 docker logs --tail 100 "$container"
 exit "$failed"
