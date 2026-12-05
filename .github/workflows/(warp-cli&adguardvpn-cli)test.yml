@@ -169,17 +169,21 @@ jobs:
             --tag local/adguardvpn-cli:release \
             application/adguardvpn-cli
 
-      - name: Prepare AdGuard VPN configuration
+      - name: Prepare and log in to AdGuard VPN
         id: adguard_prepare
         if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}
         timeout-minutes: 10
+        env:
+          ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
+          ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
+          ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
         run: |
           umask 077
           docker run -d \
             --name adguardvpn-cli \
             --platform linux/amd64 \
             --network bridge \
-            --hostname adguardvpn-cli \
+            --mac-address 02:00:00:00:81:19 \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
@@ -204,7 +208,14 @@ jobs:
               adguardvpn-cli --version
             '
 
-          echo "ADGUARD_MAC=$(docker inspect --format '{{(index .NetworkSettings.Networks "bridge").MacAddress}}' adguardvpn-cli)" >> "$GITHUB_ENV"
+          env -u ADGUARD_TOTP tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
+            exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
+          ' \; set-option -w remain-on-exit on
+          sleep 3
+          totp="$(python3 -c "$TOTP_PY")"
+          tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
+          sleep 3
+
           docker stop adguardvpn-cli
           docker cp \
             adguardvpn-cli:/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf \
@@ -216,17 +227,12 @@ jobs:
         id: adguard_standalone
         if: ${{ !cancelled() && steps.adguard_prepare.outcome == 'success' }}
         timeout-minutes: 1
-        env:
-          ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
-          ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-          ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
         run: |
           docker run -d \
             --name adguardvpn-cli \
             --platform linux/amd64 \
             --network bridge \
-            --hostname adguardvpn-cli \
-            --mac-address "$ADGUARD_MAC" \
+            --mac-address 02:00:00:00:81:19 \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
@@ -242,13 +248,6 @@ jobs:
           rm -f "$RUNNER_TEMP/adguardvpn-cli.conf"
 
           docker exec adguardvpn-cli adguardvpn-cli config show
-          env -u ADGUARD_TOTP tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
-            exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
-          ' \; set-option -w remain-on-exit on
-          sleep 3
-          totp="$(python3 -c "$TOTP_PY")"
-          tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
-          sleep 3
 
           docker exec adguardvpn-cli adguardvpn-cli connect --location Dallas --no-fork --verbose
 
