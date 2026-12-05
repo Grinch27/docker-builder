@@ -66,6 +66,7 @@ jobs:
 
       - name: Setup runner-local DNSCrypt Proxy 2
         id: setup_dnscrypt
+        continue-on-error: true
         run: bash scripts/ci/setup_dnscrypt_runner.sh
 
       - name: Inspect native Runner Chrony configuration
@@ -75,6 +76,7 @@ jobs:
 
       - name: Build Cloudflare WARP image
         id: build_warp
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: |
           set -euo pipefail
           docker buildx build \
@@ -88,7 +90,7 @@ jobs:
 
       - name: Build AdGuard VPN CLI image
         id: build_adguard
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup_dnscrypt.outcome == 'success' && steps.inspect_chrony.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: |
           set -euo pipefail
           docker buildx build \
@@ -103,6 +105,7 @@ jobs:
 
       - name: Verify DNSCrypt from Docker bridge
         id: verify_dnscrypt
+        continue-on-error: true
         if: >-
           ${{ !cancelled() &&
               steps.setup_dnscrypt.outcome == 'success' &&
@@ -110,10 +113,10 @@ jobs:
               (steps.build_warp.outcome == 'success' || steps.build_adguard.outcome == 'success') }}
         run: bash scripts/ci/verify_dnscrypt_runner.sh
 
-      # Keep image builds independent; VPN tests require runner and Docker DNS checks.
+      # DNSCrypt/Chrony are optional runner diagnostics, not prerequisites for VPN tests.
       - name: Test WARP standalone (180s)
         id: warp_standalone
-        if: ${{ !cancelled() && steps.build_warp.outcome == 'success' && steps.verify_dnscrypt.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}
         timeout-minutes: 5
         env: &vpn_secrets
           APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
@@ -125,7 +128,7 @@ jobs:
 
       - name: Test AdGuard VPN standalone (180s)
         id: adguard_standalone
-        if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' && steps.verify_dnscrypt.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}
         timeout-minutes: 5
         env: *vpn_secrets
         run: bash scripts/ci/test_warp_adguard_simple.sh adguard-standalone

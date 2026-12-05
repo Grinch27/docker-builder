@@ -125,9 +125,13 @@ def validate_warp_adguard_contract(root):
     assert "needs: runner-image" in workflow
     assert "needs.runner-image.outputs.RUNNER_IMAGE" in workflow
     assert "steps.checkout.outcome == 'success'" in workflow
-    assert "steps.setup_dnscrypt.outcome == 'success'" in workflow
-    assert "steps.inspect_chrony.outcome == 'success'" in workflow
-    assert "steps.verify_dnscrypt.outcome == 'success'" in workflow
+    assert workflow.count("continue-on-error: true") == 2
+    assert workflow.count("steps.setup_dnscrypt.outcome == 'success'") == 1
+    assert workflow.count("steps.inspect_chrony.outcome == 'success'") == 1
+    assert "steps.verify_dnscrypt.outcome" not in workflow
+    assert workflow.count("if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}") == 3
+    assert "if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}" in workflow
+    assert "if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}" in workflow
     assert "steps.build_warp.outcome == 'success'" in workflow
     assert "steps.build_adguard.outcome == 'success'" in workflow
     setup_offset = workflow.index("bash scripts/ci/setup_dnscrypt_runner.sh")
