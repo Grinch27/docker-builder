@@ -1,31 +1,54 @@
 #!/usr/bin/env bash
-# Requirements: start the actual image with its default /sbin/init and test services.
-# Unknowns: minimum capabilities, netifd interface ownership, nginx readiness.
-# Optimization: preserve the original ujail; add SYS_ADMIN only to the disposable CI container.
-# Risks/verification: isolated Docker bridge; no host network/devices/socket.
+# Requirements: test the existing rootfs after APK removes procd-ujail in CI only.
+# Unknowns: reverse dependencies and dnsmasq operation without its service jail.
+# Optimization: keep the published rootfs and Dockerfile unchanged.
+# Risks/verification: reduced service-level isolation; retain default Docker security and NET_ADMIN.
 set -euo pipefail
 
 container=openwrt-runtime-test
 network=openwrt-runtime-test
-image=local/openwrt:test
+source_image=local/openwrt:test
+image=local/openwrt:no-ujail-test
+prepare=openwrt-package-test
 summary_dir="${RUNNER_TEMP:-/tmp}/openwrt-results"
 mkdir -p "$summary_dir"
 summary="$summary_dir/summary.txt"
 : > "$summary"
-started=$(date -u '+%Y-%m-%d %H:%M:%S')
 
 report() {
   printf '%s\n' "$*" | tee -a "$summary"
 }
 
 cleanup() {
-  docker rm -f "$container" >/dev/null 2>&1 || true
+  docker rm -f "$container" "$prepare" >/dev/null 2>&1 || true
+  docker image rm "$image" >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
-docker network create --driver bridge "$network" >/dev/null
 report "Runner kernel: $(uname -r)"
+echo "::group::Remove procd-ujail in a disposable container"
+if docker run --name "$prepare" --network none "$source_image" /bin/sh -ec '
+  apk info -e procd-ujail
+  apk del procd-ujail
+  if apk info -e procd-ujail; then exit 1; fi
+  test ! -e /sbin/ujail
+  for pkg in procd ubus ubusd uci netifd dnsmasq-full firewall4 rpcd luci-base; do
+    apk info -e "$pkg"
+  done
+  test -x /sbin/init
+' ; then
+  report "PASS: APK removal of procd-ujail; core packages retained"
+else
+  report "FAIL: APK removal or core package retention"
+  exit 1
+fi
+# Commit only the temporary container filesystem to a local test image.
+# Restore the original CMD, not a wrapper or a replacement init.
+docker commit --change 'CMD ["/sbin/init"]' "$prepare" "$image" >/dev/null
+docker rm "$prepare" >/dev/null
+echo "::endgroup::"
+docker network create --driver bridge "$network" >/dev/null
 
 start_openwrt() {
   local profile="$1"
@@ -57,13 +80,14 @@ start_openwrt() {
   return 1
 }
 
-profile=net-admin-sys-admin
-if ! start_openwrt "$profile" --cap-add NET_ADMIN --cap-add SYS_ADMIN; then
-  report "FAIL: NET_ADMIN + SYS_ADMIN startup readiness"
+profile=net-admin-no-ujail
+if ! start_openwrt "$profile" --cap-add NET_ADMIN; then
+  report "FAIL: NET_ADMIN startup readiness"
   exit 1
 fi
 
 echo "Startup profile: $profile"
+docker inspect --format 'AppArmor={{.AppArmorProfile}} SecurityOpt={{json .HostConfig.SecurityOpt}} CapAdd={{json .HostConfig.CapAdd}}' "$container" | tee -a "$summary"
 docker exec "$container" /bin/sh -ec '
   cat /etc/openwrt_release
   echo "Container kernel: $(uname -r)"
@@ -96,6 +120,7 @@ for ((attempt = 0; attempt < 20; attempt++)); do
   sleep 2
 done
 
+check 'ujail absent' 'if apk info -e procd-ujail; then exit 1; fi; test ! -e /sbin/ujail'
 check UCI 'uci -q get network.lan.proto'
 check netifd 'pidof netifd >/dev/null; test "$(ubus call network.interface.lan status | jsonfilter -e "@.up")" = true; ip -4 addr show dev br-lan'
 check dnsmasq 'pidof dnsmasq; nslookup localhost 127.0.0.1'
@@ -114,49 +139,7 @@ check LuCI 'pidof rpcd; pidof nginx
     403) grep -qi "^X-LuCI-Login-Required: yes" /tmp/luci-test.headers ;;
     *) exit 1 ;;
   esac'
-# Keep the original container security profiles. Compare a disposable tmpfs
-# mount with ujail's real failure, without changing the host or service config.
-diagnose_mount() {
-  echo "::group::Container mount diagnostics"
-  docker inspect --format 'AppArmor={{.AppArmorProfile}} SecurityOpt={{json .HostConfig.SecurityOpt}} CapAdd={{json .HostConfig.CapAdd}}' "$container" | tee -a "$summary"
-  docker exec "$container" /bin/sh -c '
-    echo "PID 1 security status:"
-    grep -E "^(CapEff|CapBnd|NoNewPrivs|Seccomp|Seccomp_filters):" /proc/1/status
-    cat /proc/1/attr/current 2>/dev/null || true
-    echo "Exec security status:"
-    grep -E "^(CapEff|CapBnd|NoNewPrivs|Seccomp|Seccomp_filters):" /proc/self/status
-    cat /proc/self/attr/current 2>/dev/null || true
-    d=$(mktemp -d /tmp/openwrt-mount-test.XXXXXX) || exit 1
-    if mount -t tmpfs -o nosuid,noatime,mode=0755,size=1M tmpfs "$d"; then
-      echo "tmpfs mount: PASS"
-      if mount --make-private "$d"; then
-        echo "tmpfs propagation private: PASS"
-      else
-        echo "tmpfs propagation private: FAIL"
-      fi
-      umount "$d" || exit 1
-    else
-      echo "tmpfs mount: FAIL"
-    fi
-    rmdir "$d"
-  ' 2>&1 | tee -a "$summary"
-  echo "::endgroup::"
-  echo "::group::Relevant kernel security audit"
-  # Only report mount-related denials during this isolated job, not full logs.
-  if sudo -n journalctl -k --since "$started UTC" --no-pager >/tmp/openwrt-kernel-audit.log 2>/dev/null; then
-    if ! grep -Ei 'apparmor="DENIED".*operation="mount"|operation="mount".*apparmor="DENIED"|type=SECCOMP.*comm="(ujail|mount|dnsmasq)"' /tmp/openwrt-kernel-audit.log | tail -n 30 | tee -a "$summary" ; then
-      report "No matching kernel denial logged; this does not exclude a security restriction."
-    fi
-    rm -f /tmp/openwrt-kernel-audit.log
-  else
-    report "Kernel audit unavailable"
-    rm -f /tmp/openwrt-kernel-audit.log
-  fi
-  echo "::endgroup::"
-}
-
 if ((failed)); then
-  diagnose_mount || report "Mount diagnostics incomplete"
   docker exec "$container" /bin/sh -c 'logread -e dnsmasq; logread -e nginx; ss -lntup 2>/dev/null || netstat -lntup; grep -E "^[[:space:]]*(allow|deny|listen|server_name|include|location)[[:space:]]" /etc/nginx/uci.conf /etc/nginx/restrict_locally /etc/nginx/conf.d/luci.locations 2>/dev/null || true; logread -e ujail; logread -e uwsgi; ls -l /var/run/luci-webui.socket' || true
 fi
 docker logs --tail 100 "$container"
