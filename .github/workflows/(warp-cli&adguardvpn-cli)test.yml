@@ -162,6 +162,7 @@ jobs:
         env:
           ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
           ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
+          ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
         run: |
           docker run -d \
             --name adguardvpn-cli \
@@ -194,40 +195,60 @@ jobs:
               adguardvpn-cli --version
             '
           # timeout 30s docker exec adguardvpn-cli adguardvpn-cli list-locations || true
+          # tmux creates an independent PTY, observes the MFA prompt, sends one generated TOTP plus Enter, and returns the login exit status.
           if ! command -v tmux >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y tmux
           fi
-          tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
+          env -u ADGUARD_TOTP tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
             exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
           ' \; set-option -w remain-on-exit on
           previous=""
+          totp=""
           for second in $(seq 1 120); do
             screen="$(tmux -L adguard-login capture-pane -p -J -t login -S -100)"
+            if [[ -n "$totp" ]]; then
+              screen="${screen//"$totp"/[TOTP]}"
+            fi
             if [[ "$screen" != "$previous" ]]; then
               printf '%s\n' "$screen"
               previous="$screen"
             fi
-            if grep -Eiq 'unusual login|code sent to your email address|email verification' <<< "$screen"; then
-              echo "Email verification required; stopping login diagnostic."
-              exit 1
-            fi
-            if grep -Eiq 'Incorrect 2FA code|MFA code required|(^|[[:space:]])(2FA|MFA|TOTP|authenticator) code[[:space:]]*:' <<< "$screen"; then
-              echo "MFA prompt observed in tmux; automatic TOTP input is disabled in this diagnostic."
-              exit 1
-            fi
             if [[ "$(tmux -L adguard-login display-message -p -t login '#{pane_dead}')" == 1 ]]; then
               rc="$(tmux -L adguard-login display-message -p -t login '#{pane_dead_status}')"
               tmux -L adguard-login kill-server
-              [[ "$rc" == 0 ]] || exit 1
+              echo "AdGuard login exit status: ${rc:-unknown}"
+              [[ "$rc" == 0 ]] || exit "${rc:-1}"
               break
             fi
-            if [[ "$second" == 3 ]]; then
+            if grep -Eiq 'unusual login|code sent to your email address|email verification' <<< "$screen"; then
+              echo "Email verification required; stopping login."
+              exit 1
+            fi
+            if [[ -z "$totp" ]] && grep -Eiq 'Incorrect 2FA code[[:space:]]*:|(^|[[:space:]])(2FA|MFA|TOTP|authenticator) code[[:space:]]*:' <<< "$screen"; then
+              totp="$(python3 - <<'PY'
+          import base64
+          import hmac
+          import os
+          import struct
+          import time
+
+          secret = "".join(os.environ["ADGUARD_TOTP"].split()).upper()
+          if not secret:
+              raise ValueError("Missing TOTP secret")
+          key = base64.b32decode(secret + "=" * (-len(secret) % 8))
+          digest = hmac.digest(key, struct.pack(">Q", int(time.time()) // 30), "sha1")
+          offset = digest[-1] & 15
+          value = struct.unpack(">I", digest[offset:offset + 4])[0]
+          print(f"{(value & 0x7fffffff) % 1000000:06d}")
+          PY
+              )"
+              tmux -L adguard-login send-keys -t login -l -- "$totp"
               tmux -L adguard-login send-keys -t login Enter
-              echo "Sent one Enter key to tmux terminal."
+              echo "TOTP submitted to tmux terminal."
             fi
             if [[ "$second" == 120 ]]; then
-              echo "Login timed out without an MFA prompt."
+              echo "AdGuard login timed out."
               exit 1
             fi
             sleep 1
@@ -281,6 +302,7 @@ jobs:
           CF_Access_Client_Secret: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
           ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
           ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
+          ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
         run: |
           WARP=warp-cli
           ADGUARD=adguardvpn-cli
@@ -402,40 +424,60 @@ jobs:
               adguardvpn-cli --version
             '
           # timeout 30s docker exec adguardvpn-cli adguardvpn-cli list-locations || true
+          # tmux creates an independent PTY, observes the MFA prompt, sends one generated TOTP plus Enter, and returns the login exit status.
           if ! command -v tmux >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y tmux
           fi
-          tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
+          env -u ADGUARD_TOTP tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
             exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
           ' \; set-option -w remain-on-exit on
           previous=""
+          totp=""
           for second in $(seq 1 120); do
             screen="$(tmux -L adguard-login capture-pane -p -J -t login -S -100)"
+            if [[ -n "$totp" ]]; then
+              screen="${screen//"$totp"/[TOTP]}"
+            fi
             if [[ "$screen" != "$previous" ]]; then
               printf '%s\n' "$screen"
               previous="$screen"
             fi
-            if grep -Eiq 'unusual login|code sent to your email address|email verification' <<< "$screen"; then
-              echo "Email verification required; stopping login diagnostic."
-              exit 1
-            fi
-            if grep -Eiq 'Incorrect 2FA code|MFA code required|(^|[[:space:]])(2FA|MFA|TOTP|authenticator) code[[:space:]]*:' <<< "$screen"; then
-              echo "MFA prompt observed in tmux; automatic TOTP input is disabled in this diagnostic."
-              exit 1
-            fi
             if [[ "$(tmux -L adguard-login display-message -p -t login '#{pane_dead}')" == 1 ]]; then
               rc="$(tmux -L adguard-login display-message -p -t login '#{pane_dead_status}')"
               tmux -L adguard-login kill-server
-              [[ "$rc" == 0 ]] || exit 1
+              echo "AdGuard login exit status: ${rc:-unknown}"
+              [[ "$rc" == 0 ]] || exit "${rc:-1}"
               break
             fi
-            if [[ "$second" == 3 ]]; then
+            if grep -Eiq 'unusual login|code sent to your email address|email verification' <<< "$screen"; then
+              echo "Email verification required; stopping login."
+              exit 1
+            fi
+            if [[ -z "$totp" ]] && grep -Eiq 'Incorrect 2FA code[[:space:]]*:|(^|[[:space:]])(2FA|MFA|TOTP|authenticator) code[[:space:]]*:' <<< "$screen"; then
+              totp="$(python3 - <<'PY'
+          import base64
+          import hmac
+          import os
+          import struct
+          import time
+
+          secret = "".join(os.environ["ADGUARD_TOTP"].split()).upper()
+          if not secret:
+              raise ValueError("Missing TOTP secret")
+          key = base64.b32decode(secret + "=" * (-len(secret) % 8))
+          digest = hmac.digest(key, struct.pack(">Q", int(time.time()) // 30), "sha1")
+          offset = digest[-1] & 15
+          value = struct.unpack(">I", digest[offset:offset + 4])[0]
+          print(f"{(value & 0x7fffffff) % 1000000:06d}")
+          PY
+              )"
+              tmux -L adguard-login send-keys -t login -l -- "$totp"
               tmux -L adguard-login send-keys -t login Enter
-              echo "Sent one Enter key to tmux terminal."
+              echo "TOTP submitted to tmux terminal."
             fi
             if [[ "$second" == 120 ]]; then
-              echo "Login timed out without an MFA prompt."
+              echo "AdGuard login timed out."
               exit 1
             fi
             sleep 1
