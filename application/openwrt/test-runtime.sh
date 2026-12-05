@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: start the actual image with its default /sbin/init and test services.
 # Unknowns: minimum capabilities, netifd interface ownership, nginx readiness.
-# Optimization: test NET_ADMIN alone after default-permission boot succeeded but network setup failed.
+# Optimization: preserve the original ujail; add SYS_ADMIN only to the disposable CI container.
 # Risks/verification: isolated Docker bridge; no host network/devices/socket.
 set -euo pipefail
 
@@ -48,9 +48,9 @@ start_openwrt() {
   return 1
 }
 
-profile=net-admin
-if ! start_openwrt "$profile" --cap-add NET_ADMIN; then
-  echo "::error::NET_ADMIN startup did not reach OpenWrt readiness"
+profile=net-admin-sys-admin
+if ! start_openwrt "$profile" --cap-add NET_ADMIN --cap-add SYS_ADMIN; then
+  echo "::error::NET_ADMIN + SYS_ADMIN startup did not reach OpenWrt readiness"
   exit 1
 fi
 
@@ -77,7 +77,7 @@ check() {
 # Give asynchronous services time to finish starting without masking failure.
 for ((attempt = 0; attempt < 20; attempt++)); do
   if docker exec "$container" /bin/sh -ec '
-    pidof dnsmasq >/dev/null
+    nslookup localhost 127.0.0.1 >/dev/null 2>&1
     pidof rpcd >/dev/null
     pidof nginx >/dev/null
   ' >/dev/null 2>&1; then
@@ -92,7 +92,7 @@ check dnsmasq 'pidof dnsmasq; nslookup localhost 127.0.0.1'
 check APK 'apk --version; apk info >/dev/null'
 check LuCI 'pidof rpcd; pidof nginx; lan_ip=$(ubus call network.interface.lan status | jsonfilter -e "@[\"ipv4-address\"][0].address"); test -n "$lan_ip"; echo "LuCI LAN address: $lan_ip"; curl --noproxy "*" --interface "$lan_ip" -kfsSL --max-time 15 "https://$lan_ip/cgi-bin/luci/" -o /tmp/luci-test.html; test -s /tmp/luci-test.html; grep -qi luci /tmp/luci-test.html'
 if ((failed)); then
-  docker exec "$container" /bin/sh -c 'logread -e dnsmasq; logread -e nginx; ss -lntup 2>/dev/null || netstat -lntup; grep -E "^[[:space:]]*(allow|deny|listen|server_name|include)[[:space:]]" /etc/nginx/uci.conf /var/lib/nginx/lan*.conf 2>/dev/null || true' || true
+  docker exec "$container" /bin/sh -c 'logread -e dnsmasq; logread -e nginx; ss -lntup 2>/dev/null || netstat -lntup; grep -E "^[[:space:]]*(allow|deny|listen|server_name|include|location)[[:space:]]" /etc/nginx/uci.conf /etc/nginx/restrict_locally /etc/nginx/conf.d/luci.locations 2>/dev/null || true; logread -e ujail; logread -e uwsgi; ls -l /var/run/luci-webui.socket' || true
 fi
 docker logs --tail 100 "$container"
 exit "$failed"
