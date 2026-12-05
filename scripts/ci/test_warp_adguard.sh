@@ -30,6 +30,19 @@ compose() {
     docker compose --project-name "$PROJECT" --file "$COMPOSE_FILE" "$@"
 }
 
+warp_connected() {
+    local status
+    status="$(compose exec -T warp warp-cli --accept-tos status 2>/dev/null |
+        tr -d '\r' | sed -n 's/^Status update: //p' | tail -n 1)" || return 1
+    [[ "$status" == Connected ]]
+}
+
+adguard_connected() {
+    local status
+    status="$(compose exec -T adguard adguardvpn-cli status 2>/dev/null)" || return 1
+    printf '%s\n' "$status" | tr -d '\r' | grep -x 'AdGuard Connected' >/dev/null
+}
+
 write_summary() {
     python3 - "$SUMMARY" "$result" "$stage" "$warp_version" "$adguard_version" \
         "$warp_direct" "$adguard_status" "$bound_if" "$http_code" "$tls_result" "$elapsed" <<'PY'
@@ -121,9 +134,10 @@ compose exec -T warp warp-cli --accept-tos connect >/dev/null 2>&1 ||
     fail 'warp-cli connect returned a failure.'
 warp_state=unknown
 for _ in $(seq 1 90); do
-    warp_state="$(compose exec -T warp warp-cli --accept-tos status 2>/dev/null |
-        tr -d '\r' | sed -n 's/^Status update: //p' | tail -n 1 || true)"
-    [[ "$warp_state" == Connected ]] && break
+    if warp_connected; then
+        warp_state=Connected
+        break
+    fi
     sleep 1
 done
 [[ "$warp_state" == Connected ]] || fail 'warp-cli did not reach Connected.'
@@ -150,8 +164,7 @@ stage=adguard-start
 compose up -d adguard >/dev/null
 adguard_state=unknown
 for _ in $(seq 1 180); do
-    adguard_output="$(compose exec -T adguard adguardvpn-cli status 2>/dev/null || true)"
-    if printf '%s\n' "$adguard_output" | tr -d '\r' | grep -Eq '^AdGuard Connected$'; then
+    if adguard_connected; then
         adguard_state=Connected
         break
     fi
@@ -187,12 +200,8 @@ unset probe_output
 [[ "$http_code" == 200 && "$tls_result" == 0 ]] ||
     fail 'AdGuard SOCKS HTTPS probe did not return HTTP 200 with valid TLS.'
 
-warp_state="$(compose exec -T warp warp-cli --accept-tos status 2>/dev/null |
-    tr -d '\r' | sed -n 's/^Status update: //p' | tail -n 1 || true)"
-[[ "$warp_state" == Connected ]] || fail 'WARP left Connected during AdGuard validation.'
-adguard_output="$(compose exec -T adguard adguardvpn-cli status 2>/dev/null || true)"
-printf '%s\n' "$adguard_output" | tr -d '\r' | grep -Eq '^AdGuard Connected$' ||
-    fail 'AdGuard VPN left Connected during SOCKS validation.'
+warp_connected || fail 'WARP left Connected or status query failed during AdGuard validation.'
+adguard_connected || fail 'AdGuard VPN left Connected or status query failed during SOCKS validation.'
 
 stage=complete
 printf 'WARP=%s AdGuard=%s WARP-direct=%s AdGuard-SOCKS-HTTP=%s TLS=%s elapsed=%ss\n' \
