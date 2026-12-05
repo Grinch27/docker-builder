@@ -185,7 +185,7 @@ def validate_warp_adguard_contract(root):
     ):
         assert retired not in workflow
     for source, service in zip(standalone, ("warp-cli", "adguardvpn-cli")):
-        assert ("docker run -d" if service == "warp-cli" else "docker run -it") in source
+        assert "docker run -d" in source
         assert "--name " + service in source
         assert "--network bridge" in source
         assert "--cap-drop ALL" in source
@@ -194,7 +194,7 @@ def validate_warp_adguard_contract(root):
         assert "--log-driver local --log-opt max-size=256k --log-opt max-file=2" in source
         assert "60s docker logs --follow --timestamps " + service in source
         assert "docker wait " + service in source
-        for extra in ("docker inspect", "docker exec", "nsenter", "grep -Fx 'AdGuard CLI login succeeded.'"):
+        for extra in ("docker inspect", "nsenter", "grep -Fx 'AdGuard CLI login succeeded.'"):
             assert extra not in source
     assert "--cap-add NET_ADMIN --cap-add NET_RAW" in standalone[0]
     assert "--env ADGUARD_USERNAME --env ADGUARD_PASSWORD" in standalone[1]
@@ -211,12 +211,12 @@ def validate_warp_adguard_contract(root):
     assert "docker rm -fv adguardvpn-cli warp-cli" in cleanup
     for source in (*standalone, combined):
         assert "--entrypoint /bin/sh" in source
-        assert ":test -euxc" in source
+        assert "-euxc" in source
         assert "--privileged" not in source and "--publish" not in source
     def commands(source):
         return [
             textwrap.dedent(command).strip()
-            for command in re.findall(r":test -euxc '(\n.*?)\n\s*'\n", source, re.DOTALL)
+            for command in re.findall(r"(?:\:test|/bin/sh) -euxc '(\n.*?)\n\s*'\n", source, re.DOTALL)
         ]
     warp_command, = commands(standalone[0])
     adguard_command, = commands(standalone[1])
@@ -232,37 +232,31 @@ def validate_warp_adguard_contract(root):
     for retired in ("mktemp", "mdm_tmp", "state_dir", "trap ", "WARP_COMMAND", "ADGUARD_COMMAND"):
         assert retired not in warp_command
     assert "WARP_COMMAND" not in workflow and "ADGUARD_COMMAND" not in workflow
-    assert 'adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"' in adguard_command
     assert "adguardvpn-cli --version" in adguard_command
-    assert "adguardvpn-cli login --help" not in adguard_command
-    assert "Native username/password login is not advertised" not in adguard_command
+    assert "adguardvpn-cli login --help" not in workflow
     for source in (standalone[1], combined):
-        assert 'python3 -c "$ADGUARD_LOGIN_PY" docker run -it --detach-keys=ctrl-p,ctrl-q' in source
+        assert "local/adguardvpn-cli:test -c 'exec sleep infinity'" in source
+        assert 'python3 -c "$ADGUARD_LOGIN_PY" docker exec -it adguardvpn-cli /bin/sh -ec' in source
+        assert 'exec adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"' in source
+        assert "docker exec -d adguardvpn-cli /bin/sh -ec" in source
+        assert "exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2" in source
     python_source = workflow.split("      ADGUARD_LOGIN_PY: |\n", 1)[1].split("\n    steps:", 1)[0]
     python_source = textwrap.dedent(python_source)
     compile(python_source, "<inline AdGuard PTY>", "exec")
-    assert "pty.openpty()" in python_source
+    assert "pty.fork()" in python_source
     assert "generate_totp()" in python_source
     assert 'k != "ADGUARD_TOTP"' in python_source
+    assert "os.waitstatus_to_exitcode(status)" in python_source
+    assert "probe_count" not in python_source
+    assert "detach-keys" not in workflow
     patterns = {}
-    exec(python_source.split("master, slave = pty.openpty()", 1)[0], patterns)
-    login_started = patterns["login_started"]
-    email_challenge = patterns["email_challenge"]
-    ready = patterns["ready"]
-    assert login_started.search(b"+ adguardvpn-cli login --username *** --password ***\n")
-    assert not login_started.search(b"+ adguardvpn-cli logout\n")
-    assert not login_started.search(b"+ exec adguardvpn-cli connect --location Dallas --no-fork --verbose\n")
+    exec(python_source.split("pid, master = pty.fork()", 1)[0], patterns)
     assert patterns["mfa_prompt"].search(b"Incorrect 2FA code: ")
+    assert patterns["mfa_prompt"].search(b"Enter your MFA code: ")
+    assert not patterns["mfa_prompt"].search(b"Verification code: ")
     assert not patterns["mfa_prompt"].search(b"Username/password login is deprecated")
-    assert "probe_at = time.monotonic() + 1" in python_source
-    assert "probe_count >= 30" in python_source
-    assert "probe_at += 1" in python_source
-    assert 'os.write(master, b"\\n")' in python_source
-    assert "not detached and not submitted" in python_source
-    assert email_challenge.search(b"This is an unusual login. To verify it is your account, please enter the code sent to your email address")
-    assert not email_challenge.search(b"Enter your MFA code: ")
-    assert ready.search(b"+ exec adguardvpn-cli connect --location Dallas --no-fork --verbose\n")
-    assert not ready.search(b"+ adguardvpn-cli login --username *** --password ***\n")
+    assert patterns["email_challenge"].search(b"This is an unusual login. To verify it is your account, please enter the code sent to your email address")
+    assert not patterns["email_challenge"].search(b"Enter your MFA code: ")
     assert "ADGUARD_LOGIN_COMPLETE" not in workflow
     assert "WARP_ENABLED" not in workflow
     assert "set-bound-if-override" not in workflow
