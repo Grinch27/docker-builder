@@ -160,7 +160,7 @@ def validate_warp_adguard_contract(root):
 
 def validate_openwrt_contract(root):
     workflow = (root / ".github/workflows" / OPENWRT_WORKFLOW_NAME).read_text(encoding="utf-8")
-    assert "permissions: contents: read" in workflow
+    assert "permissions:\n  contents: read" in workflow
     assert "workflow_dispatch:" in workflow
     assert "schedule:" not in workflow
     assert "secrets." not in workflow
