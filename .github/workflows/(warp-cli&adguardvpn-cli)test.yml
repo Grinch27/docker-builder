@@ -248,7 +248,7 @@ jobs:
       # Compare configuration-file portability without copying login state.
       - name: Export AdGuard VPN configuration
         id: adguard_export_config
-        if: ${{ !cancelled() && steps.adguard_without_warp.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.adguard_standalone.outcome == 'success' }}
         timeout-minutes: 2
         run: |
           umask 077
