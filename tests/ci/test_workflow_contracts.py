@@ -182,7 +182,11 @@ def validate_warp_adguard_contract(root):
     assert "/dev/net/tun:/dev/net/tun" in compose
     assert "NET_ADMIN" in compose and "NET_RAW" in compose
     assert "3proxy" not in compose and "grinch27/curl" not in compose
-    assert not re.search(r"^\s*(?:dns|ports|privileged):", compose, re.MULTILINE)
+    assert not re.search(r"^\s*(?:dns|ports):", compose, re.MULTILINE)
+    assert compose.count("privileged: false") == 2
+    assert compose.count("driver: local") == 2
+    assert compose.count('max-size: "256k"') == 2
+    assert compose.count('max-file: "2"') == 2
     assert "file:" not in compose and compose.count("mode: 0o400") == 5
     assert set(re.findall(r"^    environment: (APP_[A-Z_]+)$", compose, re.MULTILINE)) == required_secrets
     assert "adguard-data:" not in compose
@@ -238,7 +242,11 @@ def validate_warp_adguard_contract(root):
     assert "Runner DNS lookup failed" in test_script
     assert "socks5h://127.0.0.1:14664" in test_script
     assert "nsenter" in test_script and "warp=(on|plus)" in test_script
-    assert "docker compose logs" not in test_script
+    assert 'docker logs --follow --timestamps "$container"' in test_script
+    assert 'filter_logs "$container"' in test_script
+    assert 'authentication-related line omitted' in test_script
+    assert 'mktemp "$state_dir/.mdm.xml.XXXXXX"' in entrypoint
+    assert 'mv "$mdm_tmp" "$state_dir/mdm.xml"' in entrypoint
 
     dnscrypt_setup = inline_run(workflow, "Setup runner-local DNSCrypt Proxy 2")
     chrony_inspect = inline_run(workflow, "Inspect native Runner Chrony configuration")
