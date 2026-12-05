@@ -193,7 +193,8 @@ def validate_warp_adguard_contract(root):
     assert compose.count("driver: local") == 2
     assert compose.count('max-size: "256k"') == 2
     assert compose.count('max-file: "2"') == 2
-    assert "file:" not in compose and compose.count("mode: 0o400") == 5
+    assert not re.search(r"^\s*file:", compose, re.MULTILINE)
+    assert compose.count("mode: 0o400") == 5
     assert set(re.findall(r"^    environment: (APP_[A-Z_]+)$", compose, re.MULTILINE)) == required_secrets
     assert "adguard-data:" not in compose
     assert "- source: adguard_username" in compose
