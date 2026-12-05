@@ -114,59 +114,48 @@ def validate_warp_adguard_contract(root):
     assert "Cleanup integration containers" in workflow
     assert "        if: always()" in workflow
     assert "actions/checkout@main" in workflow
-    assert "actions/upload-artifact@main" in workflow
     assert not re.search(r"\b(?:docker\s+(?:login|push)|gh\s+release|git\s+push)\b", workflow)
     assert "DOCKER_USERNAME" not in workflow and "DOCKER_PASSWORD" not in workflow
+    assert "env: &vpn_secrets" in workflow and workflow.count("env: *vpn_secrets") == 2
+    assert "needs: runner-image" in workflow
+    assert "needs.runner-image.outputs.RUNNER_IMAGE" in workflow
+    assert "steps.checkout.outcome == 'success'" in workflow
+    assert "steps.build_warp.outcome == 'success'" in workflow
+    assert "steps.build_adguard.outcome == 'success'" in workflow
+    assert "steps.adguard_standalone.outcome == 'success'" in workflow
+    assert "steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success'" in workflow
+    assert "test_warp_adguard.sh" not in workflow
+    steps = ("warp-standalone", "adguard-standalone", "without-warp", "with-warp", "cleanup")
+    offsets = [workflow.index("bash scripts/ci/test_warp_adguard_simple.sh " + step) for step in steps]
+    assert offsets == sorted(offsets)
 
-    compose_path = root / "tests/integration/warp-adguard/compose.yml"
-    compose = compose_path.read_text(encoding="utf-8")
-    service_text = compose.split("services:\n", 1)[1].split("\nsecrets:\n", 1)[0]
-    assert re.findall(r"^  ([a-z0-9_-]+):\s*$", service_text, re.MULTILINE) == ["warp", "adguard"]
-    assert "network_mode: service:warp" in compose
+    folder = root / "tests/integration/warp-adguard"
+    compose = (folder / "simple-compose.yml").read_text(encoding="utf-8")
+    services = compose.split("services:\n", 1)[1].split("\nsecrets:\n", 1)[0]
+    assert re.findall(r"^  ([a-z0-9_-]+):\s*$", services, re.MULTILINE) == ["warp", "adguard"]
+    assert 'network_mode: "${ADGUARD_NETWORK_MODE:-bridge}"' in compose
     assert "/dev/net/tun:/dev/net/tun" in compose
     assert "NET_ADMIN" in compose and "NET_RAW" in compose
-    assert "3proxy" not in compose
-    assert "grinch27/curl" not in compose
-    assert "warp-cli_net" not in compose
-    assert not re.search(r"^\s*dns:", compose, re.MULTILINE)
-    for name in ("warp_organization", "warp_client_id", "warp_client_secret",
-                 "adguard_username", "adguard_password"):
-        assert name in compose
-    assert "WARP_SECRET_DIR" not in compose
-    for source in ("APP_WARP_CLI_ORGANIZATION", "APP_WARP_CLI_CLIENT_ID",
-                   "APP_WARP_CLI_CLIENT_SECRET", "APP_ADGUARDVPN_CLI_USERNAME",
-                   "APP_ADGUARDVPN_CLI_PASSWORD"):
-        assert f"environment: {source}" in compose
-    assert "file:" not in compose
-    assert compose.count("mode: 0o400") == 5
+    assert "3proxy" not in compose and "grinch27/curl" not in compose
+    assert not re.search(r"^\s*(?:dns|ports|privileged):", compose, re.MULTILINE)
+    assert "file:" not in compose and compose.count("mode: 0o400") == 5
+    assert set(re.findall(r"^    environment: (APP_[A-Z_]+)$", compose, re.MULTILINE)) == required_secrets
 
-    entrypoint = (root / "tests/integration/warp-adguard/entrypoint.sh").read_text(encoding="utf-8")
-    test_script = (root / "scripts/ci/test_warp_adguard.sh").read_text(encoding="utf-8")
-    for old in ("login_random", "CF_Access_Client_Id:", "CF_Access_Client_Secret:"):
-        assert old not in entrypoint
-    assert 'adguardvpn-cli login -u "$username" -p "$password"' in entrypoint
-    assert 'login_failure_category' in entrypoint
-    assert 'unset login_output username password' in entrypoint
+    entrypoint = (folder / "simple-entrypoint.sh").read_text(encoding="utf-8")
+    test_script = (root / "scripts/ci/test_warp_adguard_simple.sh").read_text(encoding="utf-8")
+    assert 'adguardvpn-cli login --username "$username" --password "$password"' in entrypoint
+    assert "adguardvpn-cli logout || true" in entrypoint
+    assert "set-protocol quic" in entrypoint
+    assert "set-debug-logging off" in entrypoint
     assert "set-bound-if-override CloudflareWARP" in entrypoint
-    assert 'WARP_ENABLED: "0"' in workflow
-    assert compose.count('WARP_ENABLED: "${WARP_ENABLED:-0}"') == 2
-    assert 'if [ "${WARP_ENABLED:-0}" = 0 ]; then' in entrypoint
-    assert "exec sleep infinity" in entrypoint
-    assert 'if [ "${WARP_ENABLED:-0}" = 1 ]; then' in entrypoint
-    assert "warp_direct=disabled" in test_script and "bound_if=disabled" in test_script
-    assert "set-dns " not in entrypoint
+    assert "<key>auto_connect</key><integer>1</integer>" in entrypoint
+    assert "login_random" not in entrypoint and "set-dns " not in entrypoint
+    assert 'ADGUARD_NETWORK_MODE=bridge WARP_ENABLED=0' in test_script
+    assert 'ADGUARD_NETWORK_MODE="container:$WARP" WARP_ENABLED=1' in test_script
+    assert test_script.count("sleep 180") == 4
     assert "socks5h://127.0.0.1:14664" in test_script
-    assert "nsenter" in test_script and "warp=on" in test_script
-    assert "start_logs warp" in test_script and "start_logs adguard" in test_script
-    assert 'require_running warp "$warp_id"' in test_script
-    assert 'require_running adguard "$adguard_id"' in test_script
-    assert "compose_query adguard adguardvpn-cli status" in test_script
-    assert '"logs", "--follow", "--no-color", "--timestamps", service' in test_script
-    assert "timeout-minutes: 5" in workflow
-    assert "timeout --kill-after=12s 270s bash scripts/ci/test_warp_adguard.sh" in workflow
-    assert "WARP_SECRET_DIR" not in test_script
-    for name in required_secrets:
-        assert f"${{{name}:-}}" in test_script
+    assert "nsenter" in test_script and "warp=(on|plus)" in test_script
+    assert "docker compose logs" not in test_script
     for source, shell in ((entrypoint, "sh"), (test_script, "bash")):
         result = subprocess.run([shell, "-n"], input=source, text=True, capture_output=True)
         assert result.returncode == 0, result.stderr
@@ -201,9 +190,9 @@ def write_warp_test_fixtures(root):
         ".github/workflows/" + WARP_WORKFLOW_NAME,
         ".github/workflows/" + OPENWRT_WORKFLOW_NAME,
         "application/openwrt/test-runtime.sh",
-        "tests/integration/warp-adguard/compose.yml",
-        "tests/integration/warp-adguard/entrypoint.sh",
-        "scripts/ci/test_warp_adguard.sh",
+        "tests/integration/warp-adguard/simple-compose.yml",
+        "tests/integration/warp-adguard/simple-entrypoint.sh",
+        "scripts/ci/test_warp_adguard_simple.sh",
     )
     for relative in relative_paths:
         source = ROOT / relative

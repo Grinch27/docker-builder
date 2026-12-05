@@ -34,8 +34,6 @@ env:
   # Docker/BuildKit
   DOCKER_BUILDKIT: "1"
   COMPOSE_DOCKER_CLI_BUILD: "1"
-  # First establish an AdGuard-only connectivity baseline.
-  WARP_ENABLED: "0"
 
 jobs:
   runner-image:
@@ -58,9 +56,11 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout source
+        id: checkout
         uses: actions/checkout@main
 
       - name: Build Cloudflare WARP image
+        id: build_warp
         run: |
           set -euo pipefail
           docker buildx build \
@@ -73,6 +73,8 @@ jobs:
             application/cloudflare-warp
 
       - name: Build AdGuard VPN CLI image
+        id: build_adguard
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: |
           set -euo pipefail
           docker buildx build \
@@ -85,29 +87,40 @@ jobs:
             --tag local/adguardvpn-cli:test \
             application/adguardvpn-cli
 
-      - name: Run two-container integration test (login diagnostics)
+      # Run each successful build independently; only the enhanced test depends on both.
+      - name: Test WARP standalone (180s)
+        id: warp_standalone
+        if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}
         timeout-minutes: 5
-        env:
+        env: &vpn_secrets
           APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
           APP_WARP_CLI_CLIENT_ID: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
           APP_WARP_CLI_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
           APP_ADGUARDVPN_CLI_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
           APP_ADGUARDVPN_CLI_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-        run: exec timeout --kill-after=12s 270s bash scripts/ci/test_warp_adguard.sh
+        run: bash scripts/ci/test_warp_adguard_simple.sh warp-standalone
+
+      - name: Test AdGuard VPN standalone (180s)
+        id: adguard_standalone
+        if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}
+        timeout-minutes: 5
+        env: *vpn_secrets
+        run: bash scripts/ci/test_warp_adguard_simple.sh adguard-standalone
+
+      - name: Test AdGuard VPN without WARP
+        id: adguard_without_warp
+        if: ${{ !cancelled() && steps.adguard_standalone.outcome == 'success' }}
+        timeout-minutes: 2
+        run: bash scripts/ci/test_warp_adguard_simple.sh without-warp
+
+      - name: Test AdGuard VPN with WARP
+        id: adguard_with_warp
+        if: ${{ !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success' }}
+        timeout-minutes: 9
+        env: *vpn_secrets
+        run: bash scripts/ci/test_warp_adguard_simple.sh with-warp
 
       - name: Cleanup integration containers
         if: always()
-        run: |
-          timeout --kill-after=1s 8s docker compose \
-            --project-name warp-adguard-cli-test \
-            --file tests/integration/warp-adguard/compose.yml \
-            down --timeout 3 --remove-orphans --volumes || echo '::warning::Fallback container cleanup failed.'
-
-      - name: Upload sanitized test result
-        if: always()
-        uses: actions/upload-artifact@main
-        with:
-          name: warp-adguard-cli-test-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/warp-adguard-results/summary.json
-          if-no-files-found: ignore
-          retention-days: 7
+        timeout-minutes: 2
+        run: bash scripts/ci/test_warp_adguard_simple.sh cleanup
