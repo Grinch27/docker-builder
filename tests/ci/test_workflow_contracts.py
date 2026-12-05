@@ -195,9 +195,9 @@ def validate_warp_adguard_contract(root):
     assert compose.count('max-file: "2"') == 2
     assert not re.search(r"^\s*secrets:", compose, re.MULTILINE)
     assert "/run/secrets/" not in compose
-    assert 'ADGUARD_USERNAME: "${APP_ADGUARDVPN_CLI_USERNAME:-}"' in compose
+    assert 'ADGUARD_USERNAME: "${ADGUARD_USERNAME:-}"' in compose
     assert 'CF_Access_Client_Secret: "${APP_WARP_CLI_CLIENT_SECRET:-}"' in compose
-    assert 'ADGUARD_PASSWORD: "${APP_ADGUARDVPN_CLI_PASSWORD:-}"' in compose
+    assert 'ADGUARD_PASSWORD: "${ADGUARD_PASSWORD:-}"' in compose
     assert "adguard-data:" not in compose
 
     assert "simple-entrypoint.sh" not in workflow
@@ -222,7 +222,10 @@ def validate_warp_adguard_contract(root):
     assert compose.count("      - -euxc") == 2
     assert 'adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"' in entrypoint
     assert 'exit "$rc"' in entrypoint
-    assert "set +x" in entrypoint and "set -x" in entrypoint
+    assert "set +x" in commands[0] and "set -x" in commands[0]
+    assert "set +x" not in commands[1]
+    assert "ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}" in workflow
+    assert "ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}" in workflow
     assert "set-protocol quic" in entrypoint and "set-debug-logging off" in entrypoint
     assert "set-dns " not in entrypoint
     assert "<key>auto_connect</key><integer>1</integer>" in entrypoint

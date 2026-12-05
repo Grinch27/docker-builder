@@ -154,8 +154,8 @@ jobs:
                 - /dev/net/tun:/dev/net/tun
               environment:
                 WARP_ENABLED: "${WARP_ENABLED:-0}"
-                ADGUARD_USERNAME: "${APP_ADGUARDVPN_CLI_USERNAME:-}"
-                ADGUARD_PASSWORD: "${APP_ADGUARDVPN_CLI_PASSWORD:-}"
+                ADGUARD_USERNAME: "${ADGUARD_USERNAME:-}"
+                ADGUARD_PASSWORD: "${ADGUARD_PASSWORD:-}"
               logging:
                 driver: local
                 options:
@@ -179,7 +179,6 @@ jobs:
                   adguardvpn-cli config set-telemetry off
                   adguardvpn-cli config set-protocol quic
                   adguardvpn-cli config set-debug-logging off
-                  set +x
                   : "$${ADGUARD_USERNAME:?}" "$${ADGUARD_PASSWORD:?}"
                   if adguardvpn-cli login --username "$$ADGUARD_USERNAME" --password "$$ADGUARD_PASSWORD" > /run/adguard-login.log 2>&1; then
                     rm -f /run/adguard-login.log
@@ -191,7 +190,6 @@ jobs:
                     exit "$$rc"
                   fi
                   unset ADGUARD_USERNAME ADGUARD_PASSWORD
-                  set -x
                   if [ "$${WARP_ENABLED:-0}" = 1 ]; then
                     adguardvpn-cli config set-bound-if-override CloudflareWARP
                   fi
@@ -562,8 +560,8 @@ jobs:
           APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
           APP_WARP_CLI_CLIENT_ID: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
           APP_WARP_CLI_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
-          APP_ADGUARDVPN_CLI_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
-          APP_ADGUARDVPN_CLI_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
+          ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
+          ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
         run: |
           docker compose --file "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" up -d --no-deps warp-cli
           if timeout --kill-after=2s 60s docker logs --follow --timestamps warp-cli; then
