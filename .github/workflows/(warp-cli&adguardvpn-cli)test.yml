@@ -193,8 +193,7 @@ jobs:
           docker exec adguardvpn-cli /bin/sh -euxc '
               uname -a
               rm -rf /root/.local/share/adguardvpn-cli
-              adguardvpn-cli help
-              adguardvpn-cli config help
+              adguardvpn-cli --help-all
               adguardvpn-cli config set-mode socks
               adguardvpn-cli config set-socks-port 14664
               adguardvpn-cli config set-socks-host 127.0.0.1
