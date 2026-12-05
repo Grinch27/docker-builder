@@ -221,166 +221,6 @@ jobs:
 
 
 
-          cat > "$RUNNER_TEMP/warp-adguard-test/test.sh" <<'VPN_TEST'
-          #!/usr/bin/env bash
-          # Requirements: one 60-second standalone observation immediately after each build; retain 180-second combined observations.
-          # Reuse status and connectivity reporting for standalone and combined tests; ordinary tests reuse the AdGuard instance.
-          # Unknown: auto-connect and release CLI runtime behavior; actual Runner result is required.
-          # Direct account/password authentication is included in the observation window; no browser fallback.
-          # Risks: no raw auth/config/trace logs; only test containers are removed.
-          set -euo pipefail
-          export LC_ALL=C
-
-          ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-          WARP=warp-cli
-          ADGUARD=adguardvpn-cli
-          TRACE_HOST=connectivity.cloudflareclient.com
-          TRACE_URL="https://$TRACE_HOST/cdn-cgi/trace"
-
-          compose() {
-            docker compose --project-name warp-adguard-simple-test --file "$ROOT/simple-compose.yml" "$@"
-          }
-
-          login_result() {
-            docker logs "$ADGUARD" 2>&1 |
-              grep -E '^AdGuard CLI (version: [[:alnum:]. _+-]+|login succeeded\.|login failed \(exit [0-9]+, category=[a-z-]+\)\.)$' || true
-          }
-
-          warp_connected() {
-            timeout 15s docker exec "$WARP" warp-cli --accept-tos status 2>/dev/null |
-              tr -d '\r' | grep -x 'Status update: Connected'
-          }
-
-          adguard_connected() {
-            timeout 15s docker exec "$ADGUARD" adguardvpn-cli status 2>/dev/null |
-              tr -d '\r' | grep -x 'AdGuard Connected'
-          }
-
-          warp_https() {
-            local pid ip
-            pid="$(docker inspect --format '{{.State.Pid}}' "$WARP")"
-            ip="$(timeout 15s getent ahostsv4 "$TRACE_HOST" | awk 'NR == 1 {print $1}' || true)"
-            if [[ -z "$ip" ]]; then
-              printf 'Runner DNS lookup failed for %s within 15 seconds\n' "$TRACE_HOST" >&2
-              return 1
-            fi
-            sudo nsenter --target "$pid" --net -- curl -q --fail --silent --show-error \
-              --noproxy '*' --resolve "$TRACE_HOST:443:$ip" --connect-timeout 5 \
-              --max-time 20 "$TRACE_URL" | grep -E '^warp=(on|plus)$'
-          }
-
-          adguard_https() {
-            local pid result
-            pid="$(docker inspect --format '{{.State.Pid}}' "$ADGUARD")"
-            result="$(sudo nsenter --target "$pid" --net -- curl -q --fail --silent --show-error \
-              --proxy socks5h://127.0.0.1:14664 --noproxy '' --connect-timeout 5 \
-              --max-time 20 --output /dev/null --write-out '%{http_code} %{ssl_verify_result}' \
-              "$TRACE_URL")"
-            [[ "$result" == '200 0' ]]
-            printf '%s\n' 'AdGuard SOCKS HTTPS: HTTP 200, TLS verified'
-          }
-
-          # Shared bounded live log stream; never emit raw authentication output or secret values.
-          filter_logs() {
-            local container="$1" line value sensitive
-            local -a secrets=(
-              "${APP_WARP_CLI_ORGANIZATION:-}" "${APP_WARP_CLI_CLIENT_ID:-}"
-              "${APP_WARP_CLI_CLIENT_SECRET:-}" "${APP_ADGUARDVPN_CLI_USERNAME:-}"
-              "${APP_ADGUARDVPN_CLI_PASSWORD:-}"
-            )
-            sensitive='auth|token|password|passwd|secret|credential|cookie|private.?key|session.?id'
-            shopt -s nocasematch
-            while IFS= read -r line || [[ -n "$line" ]]; do
-              if [[ "$line" =~ $sensitive ]]; then
-                line='[authentication-related line omitted]'
-              else
-                for value in "${secrets[@]}"; do
-                  if [[ -n "$value" && "$line" == *"$value"* ]]; then
-                    line='[authentication-related line omitted]'
-                    break
-                  fi
-                done
-              fi
-              line="${line//[[:cntrl:]]/ }"
-              printf '[%s] %s\n' "$container" "${line//::/: :}"
-            done
-          }
-
-          observe_container() {
-            local container="$1" duration="$2" state
-            local -a result
-            printf '%s: observing for %ss\n' "$container" "$duration"
-            if timeout --kill-after=2s "${duration}s" docker logs --follow --timestamps "$container" 2>&1 |
-                filter_logs "$container"; then
-              result=("${PIPESTATUS[@]}")
-            else
-              result=("${PIPESTATUS[@]}")
-            fi
-            state="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$container" 2>/dev/null || true)"
-            printf '%s running/exit: %s\n' "$container" "${state:-not-found}"
-            [[ "$state" == 'true 0' && "${result[0]}" == 124 && "${result[1]}" == 0 ]]
-          }
-
-          verify_warp() {
-            observe_container "$WARP" "$1"
-            warp_connected
-            warp_https
-          }
-
-          observe_adguard() {
-            observe_container "$ADGUARD" "$1" || {
-              login_result
-              return 1
-            }
-            login_result
-            docker logs "$ADGUARD" 2>&1 | grep -Fx 'AdGuard CLI login succeeded.' >/dev/null
-          }
-
-          verify_adguard_network() {
-            adguard_connected
-            adguard_https
-            adguard_connected
-          }
-
-          case ${1:-} in
-            warp-standalone)
-              compose up -d --no-deps warp-cli
-              verify_warp 60
-              docker rm -fv "$WARP"
-              ;;
-            adguard-standalone)
-              ADGUARD_NETWORK_MODE=bridge WARP_ENABLED=0 compose up -d --no-deps adguardvpn-cli
-              observe_adguard 60
-              # Keep this fresh instance for the next ordinary-network step.
-              ;;
-            without-warp)
-              verify_adguard_network
-              docker rm -fv "$ADGUARD"
-              ;;
-            with-warp)
-              compose up -d --no-deps warp-cli
-              verify_warp 180
-              ADGUARD_NETWORK_MODE="container:$WARP" WARP_ENABLED=1 compose up -d --no-deps adguardvpn-cli
-              observe_adguard 180
-              timeout 15s docker exec "$ADGUARD" adguardvpn-cli config show 2>/dev/null |
-                grep -Ei '^[[:space:]]*outbound interface override:[[:space:]]*CloudflareWARP[[:space:]]*$' >/dev/null
-              verify_adguard_network
-              warp_connected
-              ;;
-            cleanup)
-              # Remove the namespace consumer before its owner, including anonymous volumes.
-              for container in "$ADGUARD" "$WARP"; do
-                if [[ "$(docker ps -a --filter "name=^/${container}$" --format '{{.Names}}')" == "$container" ]]; then
-                  docker rm -fv "$container"
-                fi
-              done
-              compose down --timeout 3 --remove-orphans --volumes
-              ;;
-            *)
-              exit 2
-              ;;
-          esac
-          VPN_TEST
 
 
       - name: Setup runner-local DNSCrypt Proxy 2
@@ -745,7 +585,42 @@ jobs:
           APP_WARP_CLI_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
           APP_ADGUARDVPN_CLI_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
           APP_ADGUARDVPN_CLI_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-        run: bash "$RUNNER_TEMP/warp-adguard-test/test.sh" warp-standalone
+        run: |
+          filter_logs() {
+            local container="$1" line value sensitive
+            local -a secrets=(
+              "${APP_WARP_CLI_ORGANIZATION:-}" "${APP_WARP_CLI_CLIENT_ID:-}"
+              "${APP_WARP_CLI_CLIENT_SECRET:-}" "${APP_ADGUARDVPN_CLI_USERNAME:-}"
+              "${APP_ADGUARDVPN_CLI_PASSWORD:-}"
+            )
+            sensitive='auth|token|password|passwd|secret|credential|cookie|private.?key|session.?id'
+            shopt -s nocasematch
+            while IFS= read -r line || [[ -n "$line" ]]; do
+              if [[ "$line" =~ $sensitive ]]; then
+                line='[authentication-related line omitted]'
+              else
+                for value in "${secrets[@]}"; do
+                  if [[ -n "$value" && "$line" == *"$value"* ]]; then
+                    line='[authentication-related line omitted]'
+                    break
+                  fi
+                done
+              fi
+              line="${line//[[:cntrl:]]/ }"
+              printf '[%s] %s\n' "$container" "${line//::/: :}"
+            done
+          }
+
+          docker compose --file "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" up -d --no-deps warp-cli
+          # A 60s log timeout is normal; an early container exit retains its native exit code.
+          if timeout --kill-after=2s 60s docker logs --follow --timestamps warp-cli 2>&1 | filter_logs warp-cli; then
+            exit_code="$(timeout 5s docker wait warp-cli)"
+            if [[ "$exit_code" != 0 ]]; then exit "$exit_code"; fi
+          else
+            result=("${PIPESTATUS[@]}")
+            [[ "${result[0]}" == 124 && "${result[1]}" == 0 ]]
+          fi
+          docker rm -fv warp-cli
 
       - name: Build AdGuard VPN CLI image
         id: build_adguard
@@ -770,13 +645,70 @@ jobs:
         if: ${{ !cancelled() && steps.prepare_vpn_runtime.outcome == 'success' && steps.build_adguard.outcome == 'success' }}
         timeout-minutes: 10
         env: *vpn_secrets
-        run: bash "$RUNNER_TEMP/warp-adguard-test/test.sh" adguard-standalone
+        run: |
+          filter_logs() {
+            local container="$1" line value sensitive
+            local -a secrets=(
+              "${APP_WARP_CLI_ORGANIZATION:-}" "${APP_WARP_CLI_CLIENT_ID:-}"
+              "${APP_WARP_CLI_CLIENT_SECRET:-}" "${APP_ADGUARDVPN_CLI_USERNAME:-}"
+              "${APP_ADGUARDVPN_CLI_PASSWORD:-}"
+            )
+            sensitive='auth|token|password|passwd|secret|credential|cookie|private.?key|session.?id'
+            shopt -s nocasematch
+            while IFS= read -r line || [[ -n "$line" ]]; do
+              if [[ "$line" =~ $sensitive ]]; then
+                line='[authentication-related line omitted]'
+              else
+                for value in "${secrets[@]}"; do
+                  if [[ -n "$value" && "$line" == *"$value"* ]]; then
+                    line='[authentication-related line omitted]'
+                    break
+                  fi
+                done
+              fi
+              line="${line//[[:cntrl:]]/ }"
+              printf '[%s] %s\n' "$container" "${line//::/: :}"
+            done
+          }
+
+          ADGUARD_NETWORK_MODE=bridge WARP_ENABLED=0 docker compose --file "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" up -d --no-deps adguardvpn-cli
+          # A 60s log timeout is normal; an early container exit retains its native exit code.
+          if timeout --kill-after=2s 60s docker logs --follow --timestamps adguardvpn-cli 2>&1 | filter_logs adguardvpn-cli; then
+            exit_code="$(timeout 5s docker wait adguardvpn-cli)"
+            if [[ "$exit_code" != 0 ]]; then exit "$exit_code"; fi
+          else
+            result=("${PIPESTATUS[@]}")
+            [[ "${result[0]}" == 124 && "${result[1]}" == 0 ]]
+          fi
 
       - name: Test AdGuard VPN without WARP
         id: adguard_without_warp
         if: ${{ !cancelled() && steps.adguard_standalone.outcome == 'success' }}
         timeout-minutes: 2
-        run: bash "$RUNNER_TEMP/warp-adguard-test/test.sh" without-warp
+        run: |
+          WARP=warp-cli
+          ADGUARD=adguardvpn-cli
+          TRACE_HOST=connectivity.cloudflareclient.com
+          TRACE_URL="https://$TRACE_HOST/cdn-cgi/trace"
+          adguard_connected() {
+            timeout 15s docker exec "$ADGUARD" adguardvpn-cli status 2>/dev/null |
+              tr -d '\r' | grep -x 'AdGuard Connected'
+          }
+          adguard_https() {
+            local pid result
+            pid="$(docker inspect --format '{{.State.Pid}}' "$ADGUARD")"
+            result="$(sudo nsenter --target "$pid" --net -- curl -q --fail --silent --show-error \
+              --proxy socks5h://127.0.0.1:14664 --noproxy '' --connect-timeout 5 \
+              --max-time 20 --output /dev/null --write-out '%{http_code} %{ssl_verify_result}' \
+              "$TRACE_URL")"
+            [[ "$result" == '200 0' ]]
+            printf '%s\n' 'AdGuard SOCKS HTTPS: HTTP 200, TLS verified'
+          }
+
+          adguard_connected
+          adguard_https
+          adguard_connected
+          docker rm -fv "$ADGUARD"
 
       - name: Verify DNSCrypt from Docker bridge
         continue-on-error: true
@@ -842,12 +774,104 @@ jobs:
         if: ${{ !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success' }}
         timeout-minutes: 12
         env: *vpn_secrets
-        run: bash "$RUNNER_TEMP/warp-adguard-test/test.sh" with-warp
+        run: |
+          WARP=warp-cli
+          ADGUARD=adguardvpn-cli
+          TRACE_HOST=connectivity.cloudflareclient.com
+          TRACE_URL="https://$TRACE_HOST/cdn-cgi/trace"
+          filter_logs() {
+            local container="$1" line value sensitive
+            local -a secrets=(
+              "${APP_WARP_CLI_ORGANIZATION:-}" "${APP_WARP_CLI_CLIENT_ID:-}"
+              "${APP_WARP_CLI_CLIENT_SECRET:-}" "${APP_ADGUARDVPN_CLI_USERNAME:-}"
+              "${APP_ADGUARDVPN_CLI_PASSWORD:-}"
+            )
+            sensitive='auth|token|password|passwd|secret|credential|cookie|private.?key|session.?id'
+            shopt -s nocasematch
+            while IFS= read -r line || [[ -n "$line" ]]; do
+              if [[ "$line" =~ $sensitive ]]; then
+                line='[authentication-related line omitted]'
+              else
+                for value in "${secrets[@]}"; do
+                  if [[ -n "$value" && "$line" == *"$value"* ]]; then
+                    line='[authentication-related line omitted]'
+                    break
+                  fi
+                done
+              fi
+              line="${line//[[:cntrl:]]/ }"
+              printf '[%s] %s\n' "$container" "${line//::/: :}"
+            done
+          }
+          observe_container() {
+            local container="$1" duration="$2" state
+            local -a result
+            printf '%s: observing for %ss\n' "$container" "$duration"
+            if timeout --kill-after=2s "${duration}s" docker logs --follow --timestamps "$container" 2>&1 |
+                filter_logs "$container"; then
+              result=("${PIPESTATUS[@]}")
+            else
+              result=("${PIPESTATUS[@]}")
+            fi
+            state="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$container" 2>/dev/null || true)"
+            printf '%s running/exit: %s\n' "$container" "${state:-not-found}"
+            [[ "$state" == 'true 0' && "${result[0]}" == 124 && "${result[1]}" == 0 ]]
+          }
+          login_result() {
+            docker logs "$ADGUARD" 2>&1 |
+              grep -E '^AdGuard CLI (version: [[:alnum:]. _+-]+|login succeeded\.|login failed \(exit [0-9]+, category=[a-z-]+\)\.)$' || true
+          }
+          warp_connected() {
+            timeout 15s docker exec "$WARP" warp-cli --accept-tos status 2>/dev/null |
+              tr -d '\r' | grep -x 'Status update: Connected'
+          }
+          warp_https() {
+            local pid ip
+            pid="$(docker inspect --format '{{.State.Pid}}' "$WARP")"
+            ip="$(timeout 15s getent ahostsv4 "$TRACE_HOST" | awk 'NR == 1 {print $1}' || true)"
+            if [[ -z "$ip" ]]; then
+              printf 'Runner DNS lookup failed for %s within 15 seconds\n' "$TRACE_HOST" >&2
+              return 1
+            fi
+            sudo nsenter --target "$pid" --net -- curl -q --fail --silent --show-error \
+              --noproxy '*' --resolve "$TRACE_HOST:443:$ip" --connect-timeout 5 \
+              --max-time 20 "$TRACE_URL" | grep -E '^warp=(on|plus)$'
+          }
+          adguard_connected() {
+            timeout 15s docker exec "$ADGUARD" adguardvpn-cli status 2>/dev/null |
+              tr -d '\r' | grep -x 'AdGuard Connected'
+          }
+          adguard_https() {
+            local pid result
+            pid="$(docker inspect --format '{{.State.Pid}}' "$ADGUARD")"
+            result="$(sudo nsenter --target "$pid" --net -- curl -q --fail --silent --show-error \
+              --proxy socks5h://127.0.0.1:14664 --noproxy '' --connect-timeout 5 \
+              --max-time 20 --output /dev/null --write-out '%{http_code} %{ssl_verify_result}' \
+              "$TRACE_URL")"
+            [[ "$result" == '200 0' ]]
+            printf '%s\n' 'AdGuard SOCKS HTTPS: HTTP 200, TLS verified'
+          }
+
+          docker compose --file "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" up -d --no-deps warp-cli
+          observe_container "$WARP" 180
+          warp_connected
+          warp_https
+          ADGUARD_NETWORK_MODE="container:$WARP" WARP_ENABLED=1 docker compose --file "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" up -d --no-deps adguardvpn-cli
+          observe_container "$ADGUARD" 180 || { login_result; exit 1; }
+          login_result
+          docker logs "$ADGUARD" 2>&1 | grep -Fx 'AdGuard CLI login succeeded.' >/dev/null
+          timeout 15s docker exec "$ADGUARD" adguardvpn-cli config show 2>/dev/null |
+            grep -Ei '^[[:space:]]*outbound interface override:[[:space:]]*CloudflareWARP[[:space:]]*$' >/dev/null
+          adguard_connected
+          adguard_https
+          adguard_connected
+          warp_connected
 
       - name: Cleanup integration containers
         if: always()
         timeout-minutes: 2
         run: |
-          if [[ -f "$RUNNER_TEMP/warp-adguard-test/test.sh" ]]; then
-            bash "$RUNNER_TEMP/warp-adguard-test/test.sh" cleanup
+          docker rm -fv adguardvpn-cli warp-cli 2>/dev/null || true
+          if [[ -f "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" ]]; then
+            docker compose --file "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" down --timeout 3 --remove-orphans --volumes
           fi

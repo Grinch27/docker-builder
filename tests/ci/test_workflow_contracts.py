@@ -156,10 +156,10 @@ def validate_warp_adguard_contract(root):
     warp_build_offset = workflow.index("Build Cloudflare WARP image")
     adguard_build_offset = workflow.index("Build AdGuard VPN CLI image")
     verify_offset = workflow.index("Verify DNSCrypt from Docker bridge")
-    warp_test_offset = workflow.index('bash "$RUNNER_TEMP/warp-adguard-test/test.sh" warp-standalone')
-    adguard_test_offset = workflow.index('bash "$RUNNER_TEMP/warp-adguard-test/test.sh" adguard-standalone')
-    ordinary_offset = workflow.index('bash "$RUNNER_TEMP/warp-adguard-test/test.sh" without-warp')
-    combined_offset = workflow.index('bash "$RUNNER_TEMP/warp-adguard-test/test.sh" with-warp')
+    warp_test_offset = workflow.index("Test WARP standalone (60s)")
+    adguard_test_offset = workflow.index("Test AdGuard VPN standalone (60s)")
+    ordinary_offset = workflow.index("Test AdGuard VPN without WARP")
+    combined_offset = workflow.index("Test AdGuard VPN with WARP")
     assert setup_offset < chrony_offset < warp_build_offset < warp_test_offset < adguard_build_offset
     assert adguard_build_offset < adguard_test_offset < ordinary_offset < verify_offset < combined_offset
     step_names = re.findall(r"^      - name: (.+)$", workflow, re.MULTILINE)
@@ -171,9 +171,15 @@ def validate_warp_adguard_contract(root):
     assert "steps.adguard_standalone.outcome == 'success'" in workflow
     assert "steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success'" in workflow
     assert "test_warp_adguard.sh" not in workflow
-    steps = ("warp-standalone", "adguard-standalone", "without-warp", "with-warp", "cleanup")
-    offsets = [workflow.index('bash "$RUNNER_TEMP/warp-adguard-test/test.sh" ' + step) for step in steps]
-    assert offsets == sorted(offsets)
+    assert "VPN_TEST" not in workflow
+    assert "/warp-adguard-test/test.sh" not in workflow
+    standalone = (
+        inline_run(workflow, "Test WARP standalone (60s)"),
+        inline_run(workflow, "Test AdGuard VPN standalone (60s)"),
+    )
+    ordinary = inline_run(workflow, "Test AdGuard VPN without WARP")
+    combined = inline_run(workflow, "Test AdGuard VPN with WARP")
+    cleanup = inline_run(workflow, "Cleanup integration containers")
 
     compose = inline_vpn_source(workflow, "VPN_COMPOSE")
     services = compose.split("services:\n", 1)[1].split("\nsecrets:\n", 1)[0]
@@ -211,7 +217,6 @@ def validate_warp_adguard_contract(root):
         )
         assert result.returncode == 0, result.stderr
     entrypoint = "\n".join(textwrap.dedent(command).replace("$$", "$") for command in commands)
-    test_script = inline_vpn_source(workflow, "VPN_TEST")
     assert 'adguardvpn-cli login --username "$(cat /run/secrets/adguard_username)" --password "$(cat /run/secrets/adguard_password)"' in entrypoint
     assert 'exit "$rc"' in entrypoint
     assert "AdGuard CLI login succeeded." in entrypoint
@@ -222,29 +227,26 @@ def validate_warp_adguard_contract(root):
     assert "set-bound-if-override CloudflareWARP" in entrypoint
     assert "<key>auto_connect</key><integer>1</integer>" in entrypoint
     assert "login_random" not in entrypoint and "set-dns " not in entrypoint
-    assert 'ADGUARD_NETWORK_MODE=bridge WARP_ENABLED=0' in test_script
-    assert 'ADGUARD_NETWORK_MODE="container:$WARP" WARP_ENABLED=1' in test_script
-    assert "WARP=warp-cli" in test_script and "ADGUARD=adguardvpn-cli" in test_script
-    assert test_script.count("compose up -d --no-deps warp-cli") == 2
-    assert test_script.count("compose up -d --no-deps adguardvpn-cli") == 2
+    for source, service in zip(standalone, ("warp-cli", "adguardvpn-cli")):
+        assert "up -d --no-deps " + service in source
+        assert "60s docker logs --follow --timestamps " + service in source
+        assert "docker wait " + service in source
+        for extra in ("docker inspect", "docker exec", "nsenter", "grep -Fx 'AdGuard CLI login succeeded.'"):
+            assert extra not in source
+        assert "authentication-related line omitted" in source
+    assert 'ADGUARD_NETWORK_MODE=bridge WARP_ENABLED=0' in standalone[1]
+    assert 'ADGUARD_NETWORK_MODE="container:$WARP" WARP_ENABLED=1' in combined
+    assert 'observe_container "$WARP" 180' in combined
+    assert 'observe_container "$ADGUARD" 180' in combined
+    assert "State.ExitCode" in combined and "State.Running" in combined
+    assert "timeout 15s getent ahostsv4" in combined
+    assert "warp=(on|plus)" in combined
+    for source in (ordinary, combined):
+        assert "socks5h://127.0.0.1:14664" in source
+        assert "nsenter" in source
+    assert "docker rm -fv adguardvpn-cli warp-cli" in cleanup
     for retired in ("VPN_AUTH", "adguard_device_auth.py", "selenium", "ChromeDriver", "device_code", "adguard_auth_runtime"):
         assert retired not in workflow
-    assert "AdGuard CLI login succeeded." in test_script
-    assert test_script.count("observe_container") == 3
-    assert test_script.count("verify_warp 60") == 1
-    assert test_script.count("verify_warp 180") == 1
-    assert test_script.count("observe_adguard 60") == 1
-    assert test_script.count("observe_adguard 180") == 1
-    assert test_script.count("verify_adguard_network") == 3
-    assert "sleep 180" not in test_script
-    assert "State.ExitCode" in test_script and "State.Running" in test_script
-    assert "timeout 15s getent ahostsv4" in test_script
-    assert "Runner DNS lookup failed" in test_script
-    assert "socks5h://127.0.0.1:14664" in test_script
-    assert "nsenter" in test_script and "warp=(on|plus)" in test_script
-    assert 'docker logs --follow --timestamps "$container"' in test_script
-    assert 'filter_logs "$container"' in test_script
-    assert 'authentication-related line omitted' in test_script
     assert 'mktemp "$state_dir/.mdm.xml.XXXXXX"' in entrypoint
     assert 'mv "$mdm_tmp" "$state_dir/mdm.xml"' in entrypoint
 
@@ -279,7 +281,7 @@ def validate_warp_adguard_contract(root):
 
     for source, shell in (
         (inline_run(workflow, "Prepare inline VPN runtime files"), "bash"),
-        (test_script, "bash"),
+        *((source, "bash") for source in (*standalone, ordinary, combined, cleanup)),
         (dnscrypt_setup, "bash"),
         (chrony_inspect, "bash"),
         (dnscrypt_verify, "bash"),
