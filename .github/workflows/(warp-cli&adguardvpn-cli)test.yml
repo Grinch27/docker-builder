@@ -519,7 +519,7 @@ jobs:
             --entrypoint /bin/sh \
             local/adguardvpn-cli:test -euxc "$(cat <<'ADGUARD_COMMAND'
           uname -a
-          adguardvpn-cli --version
+          rm -rf /root/.local/share/adguardvpn-cli
           adguardvpn-cli config set-mode socks
           adguardvpn-cli config set-socks-port 14664
           adguardvpn-cli config set-socks-host 127.0.0.1
@@ -528,16 +528,13 @@ jobs:
           adguardvpn-cli config set-crash-reporting off
           adguardvpn-cli config set-telemetry off
           adguardvpn-cli config set-protocol quic
-          adguardvpn-cli config set-debug-logging off
-          : "${ADGUARD_USERNAME:?}" "${ADGUARD_PASSWORD:?}"
-          if adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD" >/dev/null 2>&1; then
-            printf '%s\n' 'AdGuard CLI login succeeded.'
-          else
-            rc=$?
-            printf 'AdGuard CLI login failed (exit %s).\n' "$rc" >&2
-            exit "$rc"
-          fi
-          unset ADGUARD_USERNAME ADGUARD_PASSWORD
+          # adguardvpn-cli config set-protocol http2
+          adguardvpn-cli config set-debug-logging on
+          adguardvpn-cli config set-show-hints off
+          adguardvpn-cli config set-show-notifications off
+          # adguardvpn-cli config set-dns 127.0.0.1
+          adguardvpn-cli logout || true
+          adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
           if [ "${WARP_ENABLED:-0}" = 1 ]; then
             adguardvpn-cli config set-bound-if-override CloudflareWARP
           fi
@@ -754,7 +751,7 @@ jobs:
             --entrypoint /bin/sh \
             local/adguardvpn-cli:test -euxc "$(cat <<'ADGUARD_COMMAND'
           uname -a
-          adguardvpn-cli --version
+          rm -rf /root/.local/share/adguardvpn-cli
           adguardvpn-cli config set-mode socks
           adguardvpn-cli config set-socks-port 14664
           adguardvpn-cli config set-socks-host 127.0.0.1
@@ -763,16 +760,13 @@ jobs:
           adguardvpn-cli config set-crash-reporting off
           adguardvpn-cli config set-telemetry off
           adguardvpn-cli config set-protocol quic
-          adguardvpn-cli config set-debug-logging off
-          : "${ADGUARD_USERNAME:?}" "${ADGUARD_PASSWORD:?}"
-          if adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD" >/dev/null 2>&1; then
-            printf '%s\n' 'AdGuard CLI login succeeded.'
-          else
-            rc=$?
-            printf 'AdGuard CLI login failed (exit %s).\n' "$rc" >&2
-            exit "$rc"
-          fi
-          unset ADGUARD_USERNAME ADGUARD_PASSWORD
+          # adguardvpn-cli config set-protocol http2
+          adguardvpn-cli config set-debug-logging on
+          adguardvpn-cli config set-show-hints off
+          adguardvpn-cli config set-show-notifications off
+          # adguardvpn-cli config set-dns 127.0.0.1
+          adguardvpn-cli logout || true
+          adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
           if [ "${WARP_ENABLED:-0}" = 1 ]; then
             adguardvpn-cli config set-bound-if-override CloudflareWARP
           fi
@@ -780,7 +774,6 @@ jobs:
           ADGUARD_COMMAND
           )"
           observe_container "$ADGUARD" 180
-          docker logs "$ADGUARD" 2>&1 | grep -Fx 'AdGuard CLI login succeeded.' >/dev/null
           timeout 15s docker exec "$ADGUARD" adguardvpn-cli config show 2>/dev/null |
             grep -Ei '^[[:space:]]*outbound interface override:[[:space:]]*CloudflareWARP[[:space:]]*$' >/dev/null
           adguard_connected

@@ -229,9 +229,15 @@ def validate_warp_adguard_contract(root):
     assert 'mv "$mdm_tmp" "$state_dir/mdm.xml"' in warp_command
     assert 'adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"' in adguard_command
     assert "set +x" not in adguard_command
-    assert 'exit "$rc"' in adguard_command
+    assert "adguardvpn-cli logout || true" in adguard_command
+    assert "rm -rf /root/.local/share/adguardvpn-cli" in adguard_command
     assert "set-protocol quic" in adguard_command
-    assert "set-dns " not in adguard_command
+    assert "set-debug-logging on" in adguard_command
+    assert "set-show-hints off" in adguard_command
+    assert "set-show-notifications off" in adguard_command
+    assert not any(line.strip().startswith("adguardvpn-cli config set-dns ") for line in adguard_command.splitlines())
+    assert "if adguardvpn-cli login" not in adguard_command
+    assert "AdGuard CLI login succeeded." not in workflow
 
     dnscrypt_setup = inline_run(workflow, "Setup runner-local DNSCrypt Proxy 2")
     chrony_inspect = inline_run(workflow, "Inspect native Runner Chrony configuration")
