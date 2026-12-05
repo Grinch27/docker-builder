@@ -90,7 +90,20 @@ check UCI 'uci -q get network.lan.proto'
 check netifd 'pidof netifd >/dev/null; test "$(ubus call network.interface.lan status | jsonfilter -e "@.up")" = true; ip -4 addr show dev br-lan'
 check dnsmasq 'pidof dnsmasq; nslookup localhost 127.0.0.1'
 check APK 'apk --version; apk info >/dev/null'
-check LuCI 'pidof rpcd; pidof nginx; lan_ip=$(ubus call network.interface.lan status | jsonfilter -e "@[\"ipv4-address\"][0].address"); test -n "$lan_ip"; echo "LuCI LAN address: $lan_ip"; curl --noproxy "*" --interface "$lan_ip" -kfsSL --max-time 15 "https://$lan_ip/cgi-bin/luci/" -o /tmp/luci-test.html; test -s /tmp/luci-test.html; grep -qi luci /tmp/luci-test.html'
+# LuCI deliberately returns HTTP 403 with a login-required header before authentication.
+check LuCI 'pidof rpcd; pidof nginx
+  lan_ip=$(ubus call network.interface.lan status | jsonfilter -e "@[\"ipv4-address\"][0].address")
+  test -n "$lan_ip"
+  status=$(curl --noproxy "*" --interface "$lan_ip" -ksSL --max-time 15 -D /tmp/luci-test.headers -o /tmp/luci-test.html -w "%{http_code}" "https://$lan_ip/cgi-bin/luci/")
+  echo "LuCI LAN address: $lan_ip; HTTP $status"
+  test -s /tmp/luci-test.html
+  grep -qi "name=\"luci_username\"" /tmp/luci-test.html
+  grep -qi "name=\"luci_password\"" /tmp/luci-test.html
+  case "$status" in
+    200) ;;
+    403) grep -qi "^X-LuCI-Login-Required: yes" /tmp/luci-test.headers ;;
+    *) exit 1 ;;
+  esac'
 if ((failed)); then
   docker exec "$container" /bin/sh -c 'logread -e dnsmasq; logread -e nginx; ss -lntup 2>/dev/null || netstat -lntup; grep -E "^[[:space:]]*(allow|deny|listen|server_name|include|location)[[:space:]]" /etc/nginx/uci.conf /etc/nginx/restrict_locally /etc/nginx/conf.d/luci.locations 2>/dev/null || true; logread -e ujail; logread -e uwsgi; ls -l /var/run/luci-webui.socket' || true
 fi
