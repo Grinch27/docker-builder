@@ -212,26 +212,20 @@ jobs:
           env -u ADGUARD_TOTP tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
             exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
           ' \; set-option -w remain-on-exit on
+          totp=""
           for ((second=0; second<120; second++)); do
-            if tmux -L adguard-login capture-pane -p -J -t login -S -100 | grep -Fq 'Incorrect 2FA code:'; then
-              tmux -L adguard-login send-keys -t login -l -- "$(python3 -c "$TOTP_PY")"
-              tmux -L adguard-login send-keys -t login Enter
+            [[ "$(tmux -L adguard-login display-message -p -t login '#{pane_dead}')" == 1 ]] && break
+            if [[ -z "$totp" ]] && tmux -L adguard-login capture-pane -p -J -t login -S -100 | grep -F 'Incorrect 2FA code:' >/dev/null; then
+              totp="$(python3 -c "$TOTP_PY")"
+              tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
               echo "TOTP submitted to tmux terminal."
-              break
             fi
             sleep 1
           done
-          for ((second=0; second<120; second++)); do
-            if [[ "$(tmux -L adguard-login display-message -p -t login '#{pane_dead}')" == 1 ]]; then
-              rc="$(tmux -L adguard-login display-message -p -t login '#{pane_dead_status}')"
-              tmux -L adguard-login kill-server
-              echo "AdGuard login exit status: $rc"
-              [[ "$rc" == 0 ]] || exit 1
-              break
-            fi
-            sleep 1
-          done
-          [[ "${rc:-124}" == 0 ]]
+          rc="$(tmux -L adguard-login display-message -p -t login '#{pane_dead_status}')"
+          tmux -L adguard-login kill-server
+          echo "AdGuard login exit status: $rc"
+          [[ "$rc" == 0 ]]
           docker exec -d adguardvpn-cli /bin/sh -ec 'exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2'
           timeout --kill-after=2s 60s docker logs --follow --timestamps adguardvpn-cli || [[ $? == 124 ]]
 
@@ -397,26 +391,20 @@ jobs:
           env -u ADGUARD_TOTP tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
             exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
           ' \; set-option -w remain-on-exit on
+          totp=""
           for ((second=0; second<120; second++)); do
-            if tmux -L adguard-login capture-pane -p -J -t login -S -100 | grep -Fq 'Incorrect 2FA code:'; then
-              tmux -L adguard-login send-keys -t login -l -- "$(python3 -c "$TOTP_PY")"
-              tmux -L adguard-login send-keys -t login Enter
+            [[ "$(tmux -L adguard-login display-message -p -t login '#{pane_dead}')" == 1 ]] && break
+            if [[ -z "$totp" ]] && tmux -L adguard-login capture-pane -p -J -t login -S -100 | grep -F 'Incorrect 2FA code:' >/dev/null; then
+              totp="$(python3 -c "$TOTP_PY")"
+              tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
               echo "TOTP submitted to tmux terminal."
-              break
             fi
             sleep 1
           done
-          for ((second=0; second<120; second++)); do
-            if [[ "$(tmux -L adguard-login display-message -p -t login '#{pane_dead}')" == 1 ]]; then
-              rc="$(tmux -L adguard-login display-message -p -t login '#{pane_dead_status}')"
-              tmux -L adguard-login kill-server
-              echo "AdGuard login exit status: $rc"
-              [[ "$rc" == 0 ]] || exit 1
-              break
-            fi
-            sleep 1
-          done
-          [[ "${rc:-124}" == 0 ]]
+          rc="$(tmux -L adguard-login display-message -p -t login '#{pane_dead_status}')"
+          tmux -L adguard-login kill-server
+          echo "AdGuard login exit status: $rc"
+          [[ "$rc" == 0 ]]
           docker exec -d adguardvpn-cli /bin/sh -ec 'exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2'
           observe_container "$ADGUARD" 180
           adguard_connected
