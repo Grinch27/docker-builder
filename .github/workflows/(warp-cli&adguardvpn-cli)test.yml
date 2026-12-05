@@ -277,13 +277,13 @@ jobs:
 
           adguard_https() {
             local pid result
-            pid="$(docker inspect --format '{{.State.Pid}}' adguardvpn-cli)"
+            pid="$(docker inspect --format '{{.State.Pid}}' adguardvpn-cli)" || return 1
             result="$(sudo nsenter --target "$pid" --net -- curl -q -fsS \
               --proxy socks5h://127.0.0.1:14664 --noproxy '' \
               --connect-timeout 5 --max-time 20 --output /dev/null \
               --write-out '%{http_code} %{ssl_verify_result}' \
-              https://connectivity.cloudflareclient.com/cdn-cgi/trace)"
-            [[ "$result" == '200 0' ]]
+              https://connectivity.cloudflareclient.com/cdn-cgi/trace)" || return 1
+            [[ "$result" == '200 0' ]] || return 1
             printf '%s\n' 'AdGuard SOCKS HTTPS: HTTP 200, TLS verified'
           }
 
@@ -376,7 +376,9 @@ jobs:
           # Explicit binding already passed historical runs; do not consume another session.
           # Research: automatic routing, same-PID recovery, and bounded performance.
           # T2 uses daemon log timestamps; T1/T3/T4 use the runner monotonic clock.
-          # Reuse the automatic-ON process throughout ON -> OFF -> ON -> OFF.
+          # Run 47538689462: cold ON with no override failed before location selection.
+          # Start OFF once and test hot ON/OFF independently; never hide failure by restarting.
+          # Keep WARP namespace diagnostics available even if the AdGuard process exits.
           # Account-side stale sessions are not modified by this test.
           # Unknown: interface choice without binding, reconnect behavior, and production deadlines.
           # Do not restart AdGuard to hide a failed transition or install container packages.
@@ -385,7 +387,7 @@ jobs:
           }
 
           net() {
-            sudo nsenter --target "$adguard_pid" --net -- "$@"
+            sudo nsenter --target "$warp_pid" --net -- "$@"
           }
 
           socks() {
@@ -393,13 +395,13 @@ jobs:
           }
 
           assert_pid() {
-            [[ "$(docker inspect --format '{{.State.Pid}} {{.State.Running}}' adguardvpn-cli)" == "$adguard_pid true" ]]
-            [[ "$(docker inspect --format '{{.State.Pid}} {{.State.Running}}' warp-cli)" == "$warp_pid true" ]]
+            [[ "$(docker inspect --format '{{.State.Pid}} {{.State.Running}}' adguardvpn-cli)" == "$adguard_pid true" ]] &&
+              [[ "$(docker inspect --format '{{.State.Pid}} {{.State.Running}}' warp-cli)" == "$warp_pid true" ]]
           }
 
           snapshot() {
             echo "=== $1: network and resolver ==="
-            assert_pid
+            docker inspect --format '{{.Name}} pid={{.State.Pid}} running={{.State.Running}} exit={{.State.ExitCode}}' warp-cli adguardvpn-cli 2>/dev/null || true
             net ip -brief address
             net ip link show
             net ip rule show
@@ -408,7 +410,7 @@ jobs:
             net ip -6 route show table all
             for container in warp-cli adguardvpn-cli; do
               echo "$container resolv.conf:"
-              docker exec "$container" cat /etc/resolv.conf
+              docker exec "$container" cat /etc/resolv.conf || true
             done
             net ss -tin
             docker logs adguardvpn-cli 2>&1 |
@@ -418,11 +420,11 @@ jobs:
 
           verify_warp_path() {
             local endpoint selected capture capture_pid route
-            selected="$(docker logs adguardvpn-cli 2>&1 | grep 'VPNCORE pinger_handler:.*Using endpoint:' | tail -n 1)"
+            selected="$(docker logs adguardvpn-cli 2>&1 | grep 'VPNCORE pinger_handler:.*Using endpoint:' | tail -n 1)" || return 1
             endpoint="$(printf '%s\n' "$selected" | sed -nE 's/.*address=\[?([^], ]+)\]?:443,.*/\1/p')"
-            [[ -n "$endpoint" ]]
+            [[ -n "$endpoint" ]] || return 1
             echo "Selected AdGuard endpoint: $endpoint"
-            route="$(net ip route get "$endpoint")"
+            route="$(net ip route get "$endpoint")" || return 1
             printf '%s\n' "$route"
             net ss -tn
             # Observe actual AdGuard endpoint packets on the WARP interface.
@@ -440,7 +442,7 @@ jobs:
             local capture_rc=0
             wait "$capture_pid" || capture_rc=$?
             cat "$capture"
-            [[ "$capture_rc" == 0 ]]
+            [[ "$capture_rc" == 0 ]] || return 1
             echo 'AdGuard endpoint traffic observed on CloudflareWARP'
           }
 
@@ -448,15 +450,39 @@ jobs:
           trace_ip="$(timeout 15s getent ahostsv4 connectivity.cloudflareclient.com | awk 'NR == 1 {print $1; exit}')"
           [[ -n "$trace_ip" ]]
 
-          echo 'WARP ON: automatic outbound interface'
+          echo '=== WARP ON: route and interface control ==='
+          net ip -brief address
+          net ip rule show
+          net ip -6 rule show
+          net ip route show table all
+          net ip -6 route show table all
+          docker exec warp-cli cat /etc/resolv.conf
+          # Compare identical TLS destinations, without AdGuard account traffic.
+          for iface in automatic eth0 CloudflareWARP; do
+            echo "Direct HTTPS route control: $iface"
+            args=()
+            if [[ "$iface" != automatic ]]; then args=(--interface "$iface"); fi
+            net curl -q -fsS --noproxy '*' "${args[@]}" \
+              --resolve "connectivity.cloudflareclient.com:443:$trace_ip" \
+              --connect-timeout 2 --max-time 4 \
+              https://connectivity.cloudflareclient.com/cdn-cgi/trace |
+              grep -E '^(warp|colo)=' || echo "Direct probe failed: $iface"
+          done
+          docker exec warp-cli warp-cli --accept-tos disconnect
+          for attempt in {1..30}; do
+            if warp_status Disconnected && warp_https 'warp=off'; then break; fi
+            sleep 1
+          done
+          warp_status Disconnected
+          warp_https 'warp=off'
+          echo 'WARP OFF: automatic outbound interface'
           start_adguard ""
           timeout -k 3s 60s docker logs -ft adguardvpn-cli || [[ $? == 124 ]]
           adguard_pid="$(docker inspect --format '{{.State.Pid}}' adguardvpn-cli)"
+          snapshot 'OFF baseline'
           assert_pid
           adguard_https
-          warp_status Connected
-          snapshot 'ON automatic'
-          verify_warp_path
+
           samples="$RUNNER_TEMP/adguard-hot-switch.tsv"
           : > "$samples"
           sample_https() {
@@ -489,11 +515,12 @@ jobs:
             local t0 t1 t3 t4 deadline wall event
             wall="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
             t0="$(tick)"
-            timeout 10s docker exec warp-cli warp-cli --accept-tos "$operation"
+            timeout 10s docker exec warp-cli warp-cli --accept-tos "$operation" || { echo "$operation: command failed"; return 1; }
             t1="$(tick)"
+            echo "$operation T0_monotonic_ms=$t0 T1_ms=$((t1-t0))"
             deadline=$((t0 + 30000))
             while :; do
-              assert_pid
+              assert_pid || { echo "$operation: PID lost during WARP readiness"; return 1; }
               if timeout 2s docker exec warp-cli warp-cli --accept-tos status |
                 tr -d '\r' | grep -Fx "Status update: $expected" && ready_trace "$trace"; then
                 t3="$(tick)"
@@ -528,7 +555,7 @@ jobs:
             # pre-switch response still in flight. First success is T4.
             deadline=$((t3 + 30000))
             while :; do
-              assert_pid
+              assert_pid || { echo "$operation: PID lost during SOCKS recovery"; return 1; }
               t4="$(awk -F '\t' -v since="$t3" '
                 $1 >= since && $3 == "OK" {if (++n == 1) first=$2; if (n == 3) {print first; exit}}
                 $1 >= since && $3 != "OK" {n=0}
@@ -540,9 +567,12 @@ jobs:
               sleep 0.2
             done
             echo "$operation T4_ms=$((t4-t0)) T4_after_T3_ms=$((t4-t3))"
-            awk -F '\t' -v start="$t0" -v end="$t4" '$1 >= start && $1 <= end' "$samples"
+            awk -F '\t' -v start="$t0" -v end="$t4" '
+              $1 >= start && $1 <= end {print; if ($3 == "FAIL") {if (!fail++) first=$1; last=$2}}
+              END {printf "failed_samples=%d observed_failure_span_ms=%d\n", fail, fail ? last-first : 0}
+            ' "$samples"
             sleep 10
-            assert_pid
+            assert_pid || return 1
             adguard_https
           }
 
@@ -550,20 +580,35 @@ jobs:
           sampler=$!
           trap 'kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true; cat "$samples"' EXIT
           sleep 3
-          echo '=== same-PID ON -> OFF baseline ==='
-          switch_warp disconnect Disconnected 'warp=off'
-          snapshot 'OFF baseline'
+          hot_rc=0
           echo '=== same-PID OFF -> ON ==='
-          switch_warp connect Connected 'warp=(on|plus)'
-          snapshot 'ON hot'
-          verify_warp_path
+          switch_warp connect Connected 'warp=(on|plus)' || hot_rc=1
+          snapshot 'ON hot (including failed transitions)'
+          if [[ "$hot_rc" == 0 ]]; then
+            verify_warp_path || hot_rc=1
+          fi
+          echo "ON phase result=$hot_rc"
           echo '=== same-PID ON -> OFF ==='
-          switch_warp disconnect Disconnected 'warp=off'
-          snapshot 'OFF recovered'
+          # Attempt downgrade even if ON failed, but never restart a dead AdGuard.
+          if assert_pid; then
+            switch_warp disconnect Disconnected 'warp=off' || hot_rc=1
+            snapshot 'OFF recovered or failed'
+          else
+            echo 'Same-PID downgrade impossible: process exited'
+            hot_rc=1
+          fi
           kill "$sampler" 2>/dev/null || true
           wait "$sampler" 2>/dev/null || true
           trap - EXIT
           cat "$samples"
+          if [[ "$hot_rc" != 0 ]]; then
+            echo 'Hot switching failed; performance intentionally skipped'
+            if assert_pid; then
+              docker exec adguardvpn-cli adguardvpn-cli logout || true
+            fi
+            docker rm -fv adguardvpn-cli warp-cli
+            exit 1
+          fi
           assert_pid
 
           # Only after successful automatic routing and hot switching:
