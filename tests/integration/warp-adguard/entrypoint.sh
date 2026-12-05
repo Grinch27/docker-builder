@@ -14,7 +14,7 @@ read_single_line() {
     secret_extra=
     {
         IFS= read -r secret_value || [ -n "$secret_value" ] || return 1
-        if IFS= read -r secret_extra; then
+        if IFS= read -r secret_extra || [ -n "$secret_extra" ]; then
             return 1
         fi
     } < "$secret_file"
