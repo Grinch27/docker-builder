@@ -235,10 +235,12 @@ def validate_warp_adguard_contract(root):
     assert "adguardvpn-cli login --help" not in workflow
     for source in (standalone[1], combined):
         assert "local/adguardvpn-cli:test -c 'exec sleep infinity'" in source
-        locations = "timeout 30s docker exec adguardvpn-cli adguardvpn-cli list-locations || true"
-        login = 'timeout 120s docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"'
-        assert locations in source and login in source
-        assert source.index(locations) < source.index(login)
+        locations = "# timeout 30s docker exec adguardvpn-cli adguardvpn-cli list-locations || true"
+        login = 'docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"'
+        assert locations in source
+        assert all(line.strip().startswith("#") for line in source.splitlines() if "list-locations" in line)
+        assert "timeout 120s script -qefc '" in source
+        assert login in source and "' /dev/null" in source
         assert "docker exec -d adguardvpn-cli /bin/sh -ec" in source
         assert "exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2" in source
     assert "ADGUARD_LOGIN_PY" not in workflow
