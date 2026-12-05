@@ -194,9 +194,44 @@ jobs:
               adguardvpn-cli --version
             '
           # timeout 30s docker exec adguardvpn-cli adguardvpn-cli list-locations || true
-          timeout 120s script -qefc '
-            docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
-          ' /dev/null
+          if ! command -v tmux >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y tmux
+          fi
+          tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
+            exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
+          ' \; set-option -w remain-on-exit on
+          previous=""
+          for second in $(seq 1 120); do
+            screen="$(tmux -L adguard-login capture-pane -p -J -t login -S -100)"
+            if [[ "$screen" != "$previous" ]]; then
+              printf '%s\n' "$screen"
+              previous="$screen"
+            fi
+            if grep -Eiq 'unusual login|code sent to your email address|email verification' <<< "$screen"; then
+              echo "Email verification required; stopping login diagnostic."
+              exit 1
+            fi
+            if grep -Eiq 'Incorrect 2FA code|MFA code required|(^|[[:space:]])(2FA|MFA|TOTP|authenticator) code[[:space:]]*:' <<< "$screen"; then
+              echo "MFA prompt observed in tmux; automatic TOTP input is disabled in this diagnostic."
+              exit 1
+            fi
+            if [[ "$(tmux -L adguard-login display-message -p -t login '#{pane_dead}')" == 1 ]]; then
+              rc="$(tmux -L adguard-login display-message -p -t login '#{pane_dead_status}')"
+              tmux -L adguard-login kill-server
+              [[ "$rc" == 0 ]] || exit 1
+              break
+            fi
+            if [[ "$second" == 3 ]]; then
+              tmux -L adguard-login send-keys -t login Enter
+              echo "Sent one Enter key to tmux terminal."
+            fi
+            if [[ "$second" == 120 ]]; then
+              echo "Login timed out without an MFA prompt."
+              exit 1
+            fi
+            sleep 1
+          done
           docker exec -d adguardvpn-cli /bin/sh -ec '
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2
             '
@@ -367,9 +402,44 @@ jobs:
               adguardvpn-cli --version
             '
           # timeout 30s docker exec adguardvpn-cli adguardvpn-cli list-locations || true
-          timeout 120s script -qefc '
-            docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
-          ' /dev/null
+          if ! command -v tmux >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y tmux
+          fi
+          tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
+            exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
+          ' \; set-option -w remain-on-exit on
+          previous=""
+          for second in $(seq 1 120); do
+            screen="$(tmux -L adguard-login capture-pane -p -J -t login -S -100)"
+            if [[ "$screen" != "$previous" ]]; then
+              printf '%s\n' "$screen"
+              previous="$screen"
+            fi
+            if grep -Eiq 'unusual login|code sent to your email address|email verification' <<< "$screen"; then
+              echo "Email verification required; stopping login diagnostic."
+              exit 1
+            fi
+            if grep -Eiq 'Incorrect 2FA code|MFA code required|(^|[[:space:]])(2FA|MFA|TOTP|authenticator) code[[:space:]]*:' <<< "$screen"; then
+              echo "MFA prompt observed in tmux; automatic TOTP input is disabled in this diagnostic."
+              exit 1
+            fi
+            if [[ "$(tmux -L adguard-login display-message -p -t login '#{pane_dead}')" == 1 ]]; then
+              rc="$(tmux -L adguard-login display-message -p -t login '#{pane_dead_status}')"
+              tmux -L adguard-login kill-server
+              [[ "$rc" == 0 ]] || exit 1
+              break
+            fi
+            if [[ "$second" == 3 ]]; then
+              tmux -L adguard-login send-keys -t login Enter
+              echo "Sent one Enter key to tmux terminal."
+            fi
+            if [[ "$second" == 120 ]]; then
+              echo "Login timed out without an MFA prompt."
+              exit 1
+            fi
+            sleep 1
+          done
           docker exec -d adguardvpn-cli /bin/sh -ec '
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2
             '
@@ -383,4 +453,5 @@ jobs:
         if: always()
         timeout-minutes: 2
         run: |
+          tmux -L adguard-login kill-server 2>/dev/null || true
           docker rm -fv adguardvpn-cli warp-cli 2>/dev/null || true

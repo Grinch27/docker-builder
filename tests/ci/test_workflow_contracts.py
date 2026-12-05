@@ -239,8 +239,10 @@ def validate_warp_adguard_contract(root):
         login = 'docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"'
         assert locations in source
         assert all(line.strip().startswith("#") for line in source.splitlines() if "list-locations" in line)
-        assert "timeout 120s script -qefc '" in source
-        assert login in source and "' /dev/null" in source
+        # Keep the shared contract independent of the experimental terminal driver.
+        assert login in source
+        assert source.index(locations) < source.index(login)
+        assert source.index(login) < source.index("docker exec -d adguardvpn-cli /bin/sh -ec")
         assert "docker exec -d adguardvpn-cli /bin/sh -ec" in source
         assert "exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2" in source
     assert "ADGUARD_LOGIN_PY" not in workflow
