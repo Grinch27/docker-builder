@@ -101,22 +101,11 @@ def validate_warp_adguard_contract(root):
         "APP_WARP_CLI_CLIENT_SECRET",
         "APP_ADGUARDVPN_CLI_USERNAME",
         "APP_ADGUARDVPN_CLI_PASSWORD",
-        "APP_ADGUARDVPN_CLI_TEST_USERNAME",
-        "APP_ADGUARDVPN_CLI_TEST_PASSWORD",
-        "APP_ADGUARDVPN_CLI_TEST_TOTP_SECRET",
+        "APP_ADGUARDVPN_CLI_TOTP",
     }
     expected_triggers = (
         "\n'on':\n"
         "  workflow_dispatch:\n"
-        "    inputs:\n"
-        "      adguard_account:\n"
-        "        description: AdGuard VPN test account\n"
-        "        type: choice\n"
-        "        required: true\n"
-        "        default: default\n"
-        "        options:\n"
-        "          - default\n"
-        "          - test_2fa\n"
         "  push:\n"
         "    branches:\n"
         "      - main\n"
@@ -138,14 +127,13 @@ def validate_warp_adguard_contract(root):
     assert set(re.findall(r"\bAPP_(?:WARP_CLI|ADGUARDVPN_CLI)_[A-Z_]+\b", workflow)) == required_secrets
     for name in required_secrets:
         assert workflow.count(name) == 2, f"Secret should be scoped to relevant integration steps: {name}"
-    assert workflow.count("ADGUARD_ACCOUNT: ${{ inputs.adguard_account || 'default' }}") == 2
-    for field in ("USERNAME", "PASSWORD"):
+    for field in ("USERNAME", "PASSWORD", "TOTP"):
         assert workflow.count(
-            "secrets[inputs.adguard_account == 'test_2fa' && 'APP_ADGUARDVPN_CLI_TEST_"
-            + field + "' || 'APP_ADGUARDVPN_CLI_" + field + "']"
+            "ADGUARD_" + field + ": ${{ secrets.APP_ADGUARDVPN_CLI_" + field + " }}"
         ) == 2
-    assert workflow.count("secrets.APP_ADGUARDVPN_CLI_TEST_TOTP_SECRET") == 2
-    assert "--env ADGUARD_TOTP_SECRET" not in workflow
+    assert "adguard_account" not in workflow
+    assert "ADGUARD_ACCOUNT" not in workflow
+    assert "--env ADGUARD_TOTP" not in workflow
     for removed_step in ("Check runner capabilities", "Prepare runtime secret files", "Remove runtime secrets"):
         assert removed_step not in workflow, f"Obsolete workflow step remains: {removed_step}"
     assert "Cleanup integration containers" in workflow
@@ -207,8 +195,8 @@ def validate_warp_adguard_contract(root):
         for extra in ("docker inspect", "docker exec", "nsenter", "grep -Fx 'AdGuard CLI login succeeded.'"):
             assert extra not in source
     assert "--cap-add NET_ADMIN --cap-add NET_RAW" in standalone[0]
-    assert "--env ADGUARD_ACCOUNT --env ADGUARD_USERNAME --env ADGUARD_PASSWORD" in standalone[1]
-    assert "--env ADGUARD_ACCOUNT --env ADGUARD_USERNAME --env ADGUARD_PASSWORD" in combined
+    assert "--env ADGUARD_USERNAME --env ADGUARD_PASSWORD" in standalone[1]
+    assert "--env ADGUARD_USERNAME --env ADGUARD_PASSWORD" in combined
     assert "--env WARP_ENABLED=0" in standalone[1]
     assert "--network container:warp-cli" in combined
     assert "--env WARP_ENABLED=1" in combined
@@ -247,8 +235,6 @@ def validate_warp_adguard_contract(root):
     assert 'adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"' in adguard_command
     assert "adguardvpn-cli --version" in adguard_command
     assert "adguardvpn-cli login --help" in adguard_command
-    assert '[ "$ADGUARD_ACCOUNT" = test_2fa ]' in adguard_command
-    assert "native CLI TOTP interface is not verified" in adguard_command
     assert "set +x" not in adguard_command
     assert "adguardvpn-cli logout || true" in adguard_command
     assert "rm -rf /root/.local/share/adguardvpn-cli" in adguard_command

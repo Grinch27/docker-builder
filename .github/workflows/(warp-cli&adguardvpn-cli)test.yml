@@ -2,15 +2,6 @@ name: "(warp-cli&adguardvpn-cli)test"
 
 'on':
   workflow_dispatch:
-    inputs:
-      adguard_account:
-        description: AdGuard VPN test account
-        type: choice
-        required: true
-        default: default
-        options:
-          - default
-          - test_2fa
   push:
     branches:
       - main
@@ -168,10 +159,10 @@ jobs:
         if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}
         timeout-minutes: 10
         env:
-          ADGUARD_ACCOUNT: ${{ inputs.adguard_account || 'default' }}
-          ADGUARD_USERNAME: ${{ secrets[inputs.adguard_account == 'test_2fa' && 'APP_ADGUARDVPN_CLI_TEST_USERNAME' || 'APP_ADGUARDVPN_CLI_USERNAME'] }}
-          ADGUARD_PASSWORD: ${{ secrets[inputs.adguard_account == 'test_2fa' && 'APP_ADGUARDVPN_CLI_TEST_PASSWORD' || 'APP_ADGUARDVPN_CLI_PASSWORD'] }}
-          ADGUARD_TOTP_SECRET: ${{ inputs.adguard_account == 'test_2fa' && secrets.APP_ADGUARDVPN_CLI_TEST_TOTP_SECRET || '' }}
+          ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
+          ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
+          # Reserved until a supported native TOTP input is confirmed.
+          ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
         run: |
           docker run -d \
             --name adguardvpn-cli \
@@ -181,7 +172,7 @@ jobs:
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
             --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
-            --env ADGUARD_ACCOUNT --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
+            --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
             --env WARP_ENABLED=0 \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:test -euxc '
@@ -203,17 +194,13 @@ jobs:
               adguardvpn-cli logout || true
               adguardvpn-cli --version
               adguardvpn-cli login --help
-              if [ "$ADGUARD_ACCOUNT" = test_2fa ]; then
-                echo "2FA test account selected; native CLI TOTP interface is not verified." >&2
-                exit 2
-              fi
               if ! adguardvpn-cli login --help | grep -q -- --username ||
                  ! adguardvpn-cli login --help | grep -q -- --password; then
                 echo "Native username/password login is not advertised by this CLI." >&2
                 exit 2
               fi
-              : "${ADGUARD_USERNAME:?Missing selected account username}"
-              : "${ADGUARD_PASSWORD:?Missing selected account password}"
+              : "${ADGUARD_USERNAME:?Missing account username}"
+              : "${ADGUARD_PASSWORD:?Missing account password}"
               adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
               if [ "${WARP_ENABLED:-0}" = 1 ]; then
                 adguardvpn-cli config set-bound-if-override CloudflareWARP
@@ -264,10 +251,10 @@ jobs:
           WARP_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
           CF_Access_Client_Id: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
           CF_Access_Client_Secret: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
-          ADGUARD_ACCOUNT: ${{ inputs.adguard_account || 'default' }}
-          ADGUARD_USERNAME: ${{ secrets[inputs.adguard_account == 'test_2fa' && 'APP_ADGUARDVPN_CLI_TEST_USERNAME' || 'APP_ADGUARDVPN_CLI_USERNAME'] }}
-          ADGUARD_PASSWORD: ${{ secrets[inputs.adguard_account == 'test_2fa' && 'APP_ADGUARDVPN_CLI_TEST_PASSWORD' || 'APP_ADGUARDVPN_CLI_PASSWORD'] }}
-          ADGUARD_TOTP_SECRET: ${{ inputs.adguard_account == 'test_2fa' && secrets.APP_ADGUARDVPN_CLI_TEST_TOTP_SECRET || '' }}
+          ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
+          ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
+          # Reserved until a supported native TOTP input is confirmed.
+          ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
         run: |
           WARP=warp-cli
           ADGUARD=adguardvpn-cli
@@ -366,7 +353,7 @@ jobs:
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
             --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
-            --env ADGUARD_ACCOUNT --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
+            --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
             --env WARP_ENABLED=1 \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:test -euxc '
@@ -388,17 +375,13 @@ jobs:
               adguardvpn-cli logout || true
               adguardvpn-cli --version
               adguardvpn-cli login --help
-              if [ "$ADGUARD_ACCOUNT" = test_2fa ]; then
-                echo "2FA test account selected; native CLI TOTP interface is not verified." >&2
-                exit 2
-              fi
               if ! adguardvpn-cli login --help | grep -q -- --username ||
                  ! adguardvpn-cli login --help | grep -q -- --password; then
                 echo "Native username/password login is not advertised by this CLI." >&2
                 exit 2
               fi
-              : "${ADGUARD_USERNAME:?Missing selected account username}"
-              : "${ADGUARD_PASSWORD:?Missing selected account password}"
+              : "${ADGUARD_USERNAME:?Missing account username}"
+              : "${ADGUARD_PASSWORD:?Missing account password}"
               adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
               if [ "${WARP_ENABLED:-0}" = 1 ]; then
                 adguardvpn-cli config set-bound-if-override CloudflareWARP
