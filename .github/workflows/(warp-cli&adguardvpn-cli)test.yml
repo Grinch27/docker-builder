@@ -85,7 +85,7 @@ jobs:
             --load \
             --file application/cloudflare-warp/latest.Dockerfile \
             --build-arg base_image=ubuntu:devel \
-            --tag local/cloudflare-warp:test \
+            --tag local/cloudflare-warp:latest \
             application/cloudflare-warp
 
       - name: Test WARP standalone (60s)
@@ -112,7 +112,7 @@ jobs:
             --env CF_Access_Client_Id \
             --env CF_Access_Client_Secret \
             --entrypoint /bin/sh \
-            local/cloudflare-warp:test -euxc '
+            local/cloudflare-warp:latest -euxc '
               umask 077
               export LC_ALL=C
               set +x
@@ -382,7 +382,7 @@ jobs:
             --env CF_Access_Client_Id \
             --env CF_Access_Client_Secret \
             --entrypoint /bin/sh \
-            local/cloudflare-warp:test -euxc '
+            local/cloudflare-warp:latest -euxc '
               umask 077
               export LC_ALL=C
               set +x
