@@ -235,6 +235,7 @@ jobs:
             local/adguardvpn-cli:release -c 'exec sleep infinity'
           docker exec -i adguardvpn-cli /bin/sh -ec '
             umask 077
+            rm -rf /root/.local/share/adguardvpn-cli
             mkdir -p /root/.local/share/adguardvpn-cli
             cat > /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
           ' < "$RUNNER_TEMP/adguardvpn-cli.conf"
