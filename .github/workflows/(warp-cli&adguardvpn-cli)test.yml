@@ -208,12 +208,26 @@ jobs:
               # adguardvpn-cli config set-dns 127.0.0.1
               adguardvpn-cli --version
             '
+          env -u ADGUARD_TOTP tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
+            exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
+          ' \; set-option -w remain-on-exit on
+          sleep 3
+          totp="$(python3 -c "$TOTP_PY")"
+          tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
+          sleep 3
+
           docker stop adguardvpn-cli
           docker cp \
             adguardvpn-cli:/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf \
             "$RUNNER_TEMP/adguardvpn-cli.conf"
+          chmod 600 "$RUNNER_TEMP/adguardvpn-cli.conf"
           docker rm -v adguardvpn-cli
 
+      - name: Connect AdGuard VPN (60s)
+        id: adguard_standalone
+        if: ${{ !cancelled() && steps.adguard_prepare.outcome == 'success' }}
+        timeout-minutes: 1
+        run: |
           docker run -d \
             --name adguardvpn-cli \
             --platform linux/amd64 \
@@ -233,19 +247,6 @@ jobs:
           ' < "$RUNNER_TEMP/adguardvpn-cli.conf"
           rm -f "$RUNNER_TEMP/adguardvpn-cli.conf"
 
-          env -u ADGUARD_TOTP tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
-            exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
-          ' \; set-option -w remain-on-exit on
-          sleep 3
-          totp="$(python3 -c "$TOTP_PY")"
-          tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
-          sleep 3
-
-      - name: Connect AdGuard VPN (60s)
-        id: adguard_standalone
-        if: ${{ !cancelled() && steps.adguard_prepare.outcome == 'success' }}
-        timeout-minutes: 1
-        run: |
           docker exec adguardvpn-cli adguardvpn-cli connect --location Dallas --no-fork --verbose
 
       - name: Test AdGuard VPN with WARP
