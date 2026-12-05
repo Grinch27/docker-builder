@@ -417,9 +417,9 @@ jobs:
         if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}
         timeout-minutes: 5
         env: &vpn_secrets
-          APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
-          APP_WARP_CLI_CLIENT_ID: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
-          APP_WARP_CLI_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
+          WARP_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
+          CF_Access_Client_Id: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
+          CF_Access_Client_Secret: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
           ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
           ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
         run: |
@@ -434,45 +434,39 @@ jobs:
             --cap-add NET_ADMIN --cap-add NET_RAW \
             --sysctl net.ipv6.conf.all.disable_ipv6=0 \
             --sysctl net.ipv6.conf.default.disable_ipv6=0 \
-            --env WARP_ORGANIZATION="$APP_WARP_CLI_ORGANIZATION" \
-            --env CF_Access_Client_Id="$APP_WARP_CLI_CLIENT_ID" \
-            --env CF_Access_Client_Secret="$APP_WARP_CLI_CLIENT_SECRET" \
+            --env WARP_ORGANIZATION \
+            --env CF_Access_Client_Id \
+            --env CF_Access_Client_Secret \
             --entrypoint /bin/sh \
-            local/cloudflare-warp:test -euxc "$(cat <<'WARP_COMMAND'
-          umask 077
-          export LC_ALL=C
-          set +x
-          xml_secret() {
-              value=$1
-              [ -n "$value" ] || return 1
-              case "$value" in *[![:print:]]*) return 1 ;; esac
-              printf '%s' "$value" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
-          }
-          organization=$(xml_secret "$WARP_ORGANIZATION")
-          client_id=$(xml_secret "$CF_Access_Client_Id")
-          client_secret=$(xml_secret "$CF_Access_Client_Secret")
-          state_dir=/var/lib/cloudflare-warp
-          mkdir -p "$state_dir"
-          chmod 700 "$state_dir"
-          mdm_tmp=$(mktemp "$state_dir/.mdm.xml.XXXXXX")
-          trap 'rm -f "$mdm_tmp"' EXIT
-          printf '%s\n' \
-            '<dict>' \
-            "<key>organization</key><string>$organization</string>" \
-            "<key>auth_client_id</key><string>$client_id</string>" \
-            "<key>auth_client_secret</key><string>$client_secret</string>" \
-            '<key>auto_connect</key><integer>1</integer>' \
-            '<key>onboarding</key><false/>' \
-            '<key>service_mode</key><string>warp</string>' \
-            '</dict>' > "$mdm_tmp"
-          chmod 600 "$mdm_tmp"
-          mv "$mdm_tmp" "$state_dir/mdm.xml"
-          trap - EXIT
-          unset WARP_ORGANIZATION CF_Access_Client_Id CF_Access_Client_Secret organization client_id client_secret
-          set -x
-          exec /bin/warp-svc
-          WARP_COMMAND
-          )"
+            local/cloudflare-warp:test -euxc '
+              umask 077
+              export LC_ALL=C
+              set +x
+              xml_field() {
+                [ -n "$2" ] || return 1
+                case "$2" in *[![:print:]]*) return 1 ;; esac
+                printf "<key>%s</key><string>" "$1"
+                printf "%s" "$2" | sed -e "s/&/\\&amp;/g" -e "s/</\\&lt;/g" -e "s/>/\\&gt;/g"
+                printf "</string>\n"
+              }
+              mkdir -p /var/lib/cloudflare-warp
+              chmod 700 /var/lib/cloudflare-warp
+              {
+                printf "%s\n" "<dict>"
+                xml_field organization "$WARP_ORGANIZATION"
+                xml_field auth_client_id "$CF_Access_Client_Id"
+                xml_field auth_client_secret "$CF_Access_Client_Secret"
+                printf "%s\n" \
+                  "<key>auto_connect</key><integer>1</integer>" \
+                  "<key>onboarding</key><false/>" \
+                  "<key>service_mode</key><string>warp</string>" \
+                  "</dict>"
+              } > /var/lib/cloudflare-warp/mdm.xml
+              chmod 600 /var/lib/cloudflare-warp/mdm.xml
+              unset WARP_ORGANIZATION CF_Access_Client_Id CF_Access_Client_Secret
+              set -x
+              exec /bin/warp-svc
+            '
           if timeout --kill-after=2s 60s docker logs --follow --timestamps warp-cli; then
             exit_code="$(timeout 5s docker wait warp-cli)"
             [[ "$exit_code" == 0 ]] || exit "$exit_code"
@@ -517,30 +511,29 @@ jobs:
             --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
             --env WARP_ENABLED=0 \
             --entrypoint /bin/sh \
-            local/adguardvpn-cli:test -euxc "$(cat <<'ADGUARD_COMMAND'
-          uname -a
-          rm -rf /root/.local/share/adguardvpn-cli
-          adguardvpn-cli config set-mode socks
-          adguardvpn-cli config set-socks-port 14664
-          adguardvpn-cli config set-socks-host 127.0.0.1
-          adguardvpn-cli config set-tun-routing-mode none
-          adguardvpn-cli config set-change-system-dns off
-          adguardvpn-cli config set-crash-reporting off
-          adguardvpn-cli config set-telemetry off
-          adguardvpn-cli config set-protocol quic
-          # adguardvpn-cli config set-protocol http2
-          adguardvpn-cli config set-debug-logging on
-          adguardvpn-cli config set-show-hints off
-          adguardvpn-cli config set-show-notifications off
-          # adguardvpn-cli config set-dns 127.0.0.1
-          adguardvpn-cli logout || true
-          adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
-          if [ "${WARP_ENABLED:-0}" = 1 ]; then
-            adguardvpn-cli config set-bound-if-override CloudflareWARP
-          fi
-          exec adguardvpn-cli connect --location Dallas --no-fork --verbose
-          ADGUARD_COMMAND
-          )"
+            local/adguardvpn-cli:test -euxc '
+              uname -a
+              rm -rf /root/.local/share/adguardvpn-cli
+              adguardvpn-cli config set-mode socks
+              adguardvpn-cli config set-socks-port 14664
+              adguardvpn-cli config set-socks-host 127.0.0.1
+              adguardvpn-cli config set-tun-routing-mode none
+              adguardvpn-cli config set-change-system-dns off
+              adguardvpn-cli config set-crash-reporting off
+              adguardvpn-cli config set-telemetry off
+              adguardvpn-cli config set-protocol quic
+              # adguardvpn-cli config set-protocol http2
+              adguardvpn-cli config set-debug-logging on
+              adguardvpn-cli config set-show-hints off
+              adguardvpn-cli config set-show-notifications off
+              # adguardvpn-cli config set-dns 127.0.0.1
+              adguardvpn-cli logout || true
+              adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
+              if [ "${WARP_ENABLED:-0}" = 1 ]; then
+                adguardvpn-cli config set-bound-if-override CloudflareWARP
+              fi
+              exec adguardvpn-cli connect --location Dallas --no-fork --verbose
+            '
           if timeout --kill-after=2s 60s docker logs --follow --timestamps adguardvpn-cli; then
             exit_code="$(timeout 5s docker wait adguardvpn-cli)"
             [[ "$exit_code" == 0 ]] || exit "$exit_code"
@@ -696,45 +689,39 @@ jobs:
             --cap-add NET_ADMIN --cap-add NET_RAW \
             --sysctl net.ipv6.conf.all.disable_ipv6=0 \
             --sysctl net.ipv6.conf.default.disable_ipv6=0 \
-            --env WARP_ORGANIZATION="$APP_WARP_CLI_ORGANIZATION" \
-            --env CF_Access_Client_Id="$APP_WARP_CLI_CLIENT_ID" \
-            --env CF_Access_Client_Secret="$APP_WARP_CLI_CLIENT_SECRET" \
+            --env WARP_ORGANIZATION \
+            --env CF_Access_Client_Id \
+            --env CF_Access_Client_Secret \
             --entrypoint /bin/sh \
-            local/cloudflare-warp:test -euxc "$(cat <<'WARP_COMMAND'
-          umask 077
-          export LC_ALL=C
-          set +x
-          xml_secret() {
-              value=$1
-              [ -n "$value" ] || return 1
-              case "$value" in *[![:print:]]*) return 1 ;; esac
-              printf '%s' "$value" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
-          }
-          organization=$(xml_secret "$WARP_ORGANIZATION")
-          client_id=$(xml_secret "$CF_Access_Client_Id")
-          client_secret=$(xml_secret "$CF_Access_Client_Secret")
-          state_dir=/var/lib/cloudflare-warp
-          mkdir -p "$state_dir"
-          chmod 700 "$state_dir"
-          mdm_tmp=$(mktemp "$state_dir/.mdm.xml.XXXXXX")
-          trap 'rm -f "$mdm_tmp"' EXIT
-          printf '%s\n' \
-            '<dict>' \
-            "<key>organization</key><string>$organization</string>" \
-            "<key>auth_client_id</key><string>$client_id</string>" \
-            "<key>auth_client_secret</key><string>$client_secret</string>" \
-            '<key>auto_connect</key><integer>1</integer>' \
-            '<key>onboarding</key><false/>' \
-            '<key>service_mode</key><string>warp</string>' \
-            '</dict>' > "$mdm_tmp"
-          chmod 600 "$mdm_tmp"
-          mv "$mdm_tmp" "$state_dir/mdm.xml"
-          trap - EXIT
-          unset WARP_ORGANIZATION CF_Access_Client_Id CF_Access_Client_Secret organization client_id client_secret
-          set -x
-          exec /bin/warp-svc
-          WARP_COMMAND
-          )"
+            local/cloudflare-warp:test -euxc '
+              umask 077
+              export LC_ALL=C
+              set +x
+              xml_field() {
+                [ -n "$2" ] || return 1
+                case "$2" in *[![:print:]]*) return 1 ;; esac
+                printf "<key>%s</key><string>" "$1"
+                printf "%s" "$2" | sed -e "s/&/\\&amp;/g" -e "s/</\\&lt;/g" -e "s/>/\\&gt;/g"
+                printf "</string>\n"
+              }
+              mkdir -p /var/lib/cloudflare-warp
+              chmod 700 /var/lib/cloudflare-warp
+              {
+                printf "%s\n" "<dict>"
+                xml_field organization "$WARP_ORGANIZATION"
+                xml_field auth_client_id "$CF_Access_Client_Id"
+                xml_field auth_client_secret "$CF_Access_Client_Secret"
+                printf "%s\n" \
+                  "<key>auto_connect</key><integer>1</integer>" \
+                  "<key>onboarding</key><false/>" \
+                  "<key>service_mode</key><string>warp</string>" \
+                  "</dict>"
+              } > /var/lib/cloudflare-warp/mdm.xml
+              chmod 600 /var/lib/cloudflare-warp/mdm.xml
+              unset WARP_ORGANIZATION CF_Access_Client_Id CF_Access_Client_Secret
+              set -x
+              exec /bin/warp-svc
+            '
           observe_container "$WARP" 180
           warp_connected
           warp_https
@@ -749,30 +736,29 @@ jobs:
             --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
             --env WARP_ENABLED=1 \
             --entrypoint /bin/sh \
-            local/adguardvpn-cli:test -euxc "$(cat <<'ADGUARD_COMMAND'
-          uname -a
-          rm -rf /root/.local/share/adguardvpn-cli
-          adguardvpn-cli config set-mode socks
-          adguardvpn-cli config set-socks-port 14664
-          adguardvpn-cli config set-socks-host 127.0.0.1
-          adguardvpn-cli config set-tun-routing-mode none
-          adguardvpn-cli config set-change-system-dns off
-          adguardvpn-cli config set-crash-reporting off
-          adguardvpn-cli config set-telemetry off
-          adguardvpn-cli config set-protocol quic
-          # adguardvpn-cli config set-protocol http2
-          adguardvpn-cli config set-debug-logging on
-          adguardvpn-cli config set-show-hints off
-          adguardvpn-cli config set-show-notifications off
-          # adguardvpn-cli config set-dns 127.0.0.1
-          adguardvpn-cli logout || true
-          adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
-          if [ "${WARP_ENABLED:-0}" = 1 ]; then
-            adguardvpn-cli config set-bound-if-override CloudflareWARP
-          fi
-          exec adguardvpn-cli connect --location Dallas --no-fork --verbose
-          ADGUARD_COMMAND
-          )"
+            local/adguardvpn-cli:test -euxc '
+              uname -a
+              rm -rf /root/.local/share/adguardvpn-cli
+              adguardvpn-cli config set-mode socks
+              adguardvpn-cli config set-socks-port 14664
+              adguardvpn-cli config set-socks-host 127.0.0.1
+              adguardvpn-cli config set-tun-routing-mode none
+              adguardvpn-cli config set-change-system-dns off
+              adguardvpn-cli config set-crash-reporting off
+              adguardvpn-cli config set-telemetry off
+              adguardvpn-cli config set-protocol quic
+              # adguardvpn-cli config set-protocol http2
+              adguardvpn-cli config set-debug-logging on
+              adguardvpn-cli config set-show-hints off
+              adguardvpn-cli config set-show-notifications off
+              # adguardvpn-cli config set-dns 127.0.0.1
+              adguardvpn-cli logout || true
+              adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
+              if [ "${WARP_ENABLED:-0}" = 1 ]; then
+                adguardvpn-cli config set-bound-if-override CloudflareWARP
+              fi
+              exec adguardvpn-cli connect --location Dallas --no-fork --verbose
+            '
           observe_container "$ADGUARD" 180
           timeout 15s docker exec "$ADGUARD" adguardvpn-cli config show 2>/dev/null |
             grep -Ei '^[[:space:]]*outbound interface override:[[:space:]]*CloudflareWARP[[:space:]]*$' >/dev/null

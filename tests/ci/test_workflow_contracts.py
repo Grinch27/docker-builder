@@ -214,19 +214,25 @@ def validate_warp_adguard_contract(root):
         assert "--entrypoint /bin/sh" in source
         assert ":test -euxc" in source
         assert "--privileged" not in source and "--publish" not in source
-    def command(source, marker):
-        return source.split("<<'" + marker + "'\n", 1)[1].split("\n" + marker + "\n", 1)[0]
-    warp_command = command(standalone[0], "WARP_COMMAND")
-    adguard_command = command(standalone[1], "ADGUARD_COMMAND")
-    assert warp_command == command(combined, "WARP_COMMAND")
-    assert adguard_command == command(combined, "ADGUARD_COMMAND")
+    def commands(source):
+        return [
+            textwrap.dedent(command).strip()
+            for command in re.findall(r":test -euxc '(\n.*?)\n\s*'\n", source, re.DOTALL)
+        ]
+    warp_command, = commands(standalone[0])
+    adguard_command, = commands(standalone[1])
+    assert commands(combined) == [warp_command, adguard_command]
     for entrypoint in (warp_command, adguard_command):
         assert "$$" not in entrypoint
         result = subprocess.run(["sh", "-n"], input=entrypoint, text=True, capture_output=True)
         assert result.returncode == 0, result.stderr
     assert '<key>auto_connect</key><integer>1</integer>' in warp_command
-    assert 'mktemp "$state_dir/.mdm.xml.XXXXXX"' in warp_command
-    assert 'mv "$mdm_tmp" "$state_dir/mdm.xml"' in warp_command
+    assert "} > /var/lib/cloudflare-warp/mdm.xml" in warp_command
+    assert 'xml_field organization "$WARP_ORGANIZATION"' in warp_command
+    assert "sed -e" in warp_command
+    for retired in ("mktemp", "mdm_tmp", "state_dir", "trap ", "WARP_COMMAND", "ADGUARD_COMMAND"):
+        assert retired not in warp_command
+    assert "WARP_COMMAND" not in workflow and "ADGUARD_COMMAND" not in workflow
     assert 'adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"' in adguard_command
     assert "set +x" not in adguard_command
     assert "adguardvpn-cli logout || true" in adguard_command
