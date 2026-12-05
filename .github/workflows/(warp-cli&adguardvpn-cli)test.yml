@@ -166,7 +166,7 @@ jobs:
             --file application/adguardvpn-cli/release.Dockerfile \
             --build-arg base_image=alpine:latest \
             --build-arg build_arg=update_channel=release \
-            --tag local/adguardvpn-cli:test \
+            --tag local/adguardvpn-cli:release \
             application/adguardvpn-cli
 
       - name: Prepare AdGuard VPN configuration
@@ -185,7 +185,7 @@ jobs:
             --device /dev/net/tun:/dev/net/tun \
             --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
             --entrypoint /bin/sh \
-            local/adguardvpn-cli:test -c 'exec sleep infinity'
+            local/adguardvpn-cli:release -c 'exec sleep infinity'
           docker exec adguardvpn-cli /bin/sh -euxc '
               uname -a
               rm -rf /root/.local/share/adguardvpn-cli
@@ -204,6 +204,7 @@ jobs:
               adguardvpn-cli --version
             '
 
+          echo "ADGUARD_MAC=$(docker inspect --format '{{(index .NetworkSettings.Networks "bridge").MacAddress}}' adguardvpn-cli)" >> "$GITHUB_ENV"
           docker stop adguardvpn-cli
           docker cp \
             adguardvpn-cli:/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf \
@@ -225,12 +226,13 @@ jobs:
             --platform linux/amd64 \
             --network bridge \
             --hostname adguardvpn-cli \
+            --mac-address "$ADGUARD_MAC" \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
             --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
             --entrypoint /bin/sh \
-            local/adguardvpn-cli:test -c 'exec sleep infinity'
+            local/adguardvpn-cli:release -c 'exec sleep infinity'
           docker exec -i adguardvpn-cli /bin/sh -ec '
             umask 077
             mkdir -p /root/.local/share/adguardvpn-cli
@@ -359,7 +361,7 @@ jobs:
             --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
             --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
             --entrypoint /bin/sh \
-            local/adguardvpn-cli:test -c 'exec sleep infinity'
+            local/adguardvpn-cli:release -c 'exec sleep infinity'
           docker exec adguardvpn-cli /bin/sh -euxc '
               uname -a
               rm -rf /root/.local/share/adguardvpn-cli
