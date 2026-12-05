@@ -75,16 +75,31 @@ PY
     log_pids+=("$!")
 }
 
+require_running() {
+    local service=$1 id=$2 state
+    state="$(timeout --foreground --kill-after=1s 5s docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$id" 2>/dev/null)" ||
+        fail "$service container state query failed."
+    [[ "$state" == running\ * ]] && return 0
+    if [[ "$state" =~ ^(created|restarting|removing|paused|exited|dead)\ ([0-9]+)$ ]]; then
+        fail "$service container is BASH_REMATCH[1] (exit BASH_REMATCH[2])."
+    fi
+    fail "$service container is not running."
+}
+
+compose_query() {
+    timeout --foreground --kill-after=1s 5s docker compose --project-name "$PROJECT" --file "$COMPOSE_FILE" exec -T "$@"
+}
+
 warp_connected() {
     local status
-    status="$(compose exec -T warp warp-cli --accept-tos status 2>/dev/null |
+    status="$(compose_query warp warp-cli --accept-tos status 2>/dev/null |
         tr -d '\r' | sed -n 's/^Status update: //p' | tail -n 1)" || return 1
     [[ "$status" == Connected ]]
 }
 
 adguard_connected() {
     local status
-    status="$(compose exec -T adguard adguardvpn-cli status 2>/dev/null)" || return 1
+    status="$(compose_query adguard adguardvpn-cli status 2>/dev/null)" || return 1
     printf '%s\n' "$status" | tr -d '\r' | grep -x 'AdGuard Connected' >/dev/null
 }
 
@@ -168,8 +183,9 @@ stage=warp-start
 printf 'Stage: %s\n' "$stage"
 compose up -d warp
 start_logs warp
-warp_id="$(compose ps -q warp)"
+warp_id="$(compose ps -a -q warp)"
 [[ -n "$warp_id" ]] || fail 'WARP container was not created.'
+require_running warp "$warp_id"
 warp_pid="$(docker inspect --format '{{.State.Pid}}' "$warp_id")"
 [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]] || fail 'WARP container PID is unavailable.'
 
@@ -177,7 +193,8 @@ stage=warp-registration
 printf 'Stage: %s\n' "$stage"
 registered=false
 for _ in $(seq 1 90); do
-    if compose exec -T warp warp-cli --accept-tos registration show 2>/dev/null |
+    require_running warp "$warp_id"
+    if compose_query warp warp-cli --accept-tos registration show 2>/dev/null |
         tr -d '\r' | grep -Eq '^Device ID: [[:alnum:]][[:alnum:]-]*$'; then
         registered=true
         break
@@ -192,6 +209,7 @@ compose exec -T warp warp-cli --accept-tos connect >/dev/null 2>&1 ||
     fail 'warp-cli connect returned a failure.'
 warp_state=unknown
 for _ in $(seq 1 90); do
+    require_running warp "$warp_id"
     if warp_connected; then
         warp_state=Connected
         break
@@ -223,8 +241,12 @@ stage=adguard-start
 printf 'Stage: %s\n' "$stage"
 compose up -d adguard
 start_logs adguard
+adguard_id="$(compose ps -a -q adguard)"
+[[ -n "$adguard_id" ]] || fail 'AdGuard container was not created.'
 adguard_state=unknown
 for _ in $(seq 1 180); do
+    require_running warp "$warp_id"
+    require_running adguard "$adguard_id"
     if adguard_connected; then
         adguard_state=Connected
         break

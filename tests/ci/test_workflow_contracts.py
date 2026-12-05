@@ -150,6 +150,9 @@ def validate_warp_adguard_contract(root):
     assert "socks5h://127.0.0.1:14664" in test_script
     assert "nsenter" in test_script and "warp=on" in test_script
     assert "start_logs warp" in test_script and "start_logs adguard" in test_script
+    assert 'require_running warp "$warp_id"' in test_script
+    assert 'require_running adguard "$adguard_id"' in test_script
+    assert "compose_query adguard adguardvpn-cli status" in test_script
     assert '"logs", "--follow", "--no-color", "--timestamps", service' in test_script
     assert "timeout-minutes: 5" in workflow
     assert "timeout --kill-after=12s 270s bash scripts/ci/test_warp_adguard.sh" in workflow

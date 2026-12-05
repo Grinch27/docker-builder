@@ -91,7 +91,7 @@ jobs:
           APP_WARP_CLI_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
           APP_ADGUARDVPN_CLI_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
           APP_ADGUARDVPN_CLI_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-        run: timeout --kill-after=12s 270s bash scripts/ci/test_warp_adguard.sh
+        run: exec timeout --kill-after=12s 270s bash scripts/ci/test_warp_adguard.sh
 
       - name: Cleanup integration containers
         if: always()
