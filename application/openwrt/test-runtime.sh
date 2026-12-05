@@ -8,6 +8,15 @@ set -euo pipefail
 container=openwrt-runtime-test
 network=openwrt-runtime-test
 image=local/openwrt:test
+summary_dir="${RUNNER_TEMP:-/tmp}/openwrt-results"
+mkdir -p "$summary_dir"
+summary="$summary_dir/summary.txt"
+: > "$summary"
+started=$(date -u '+%Y-%m-%d %H:%M:%S')
+
+report() {
+  printf '%s\n' "$*" | tee -a "$summary"
+}
 
 cleanup() {
   docker rm -f "$container" >/dev/null 2>&1 || true
@@ -16,7 +25,7 @@ cleanup() {
 trap cleanup EXIT
 
 docker network create --driver bridge "$network" >/dev/null
-echo "Runner kernel: $(uname -r)"
+report "Runner kernel: $(uname -r)"
 
 start_openwrt() {
   local profile="$1"
@@ -34,7 +43,7 @@ start_openwrt() {
         ubus call service list >/dev/null
         ubus call network.interface dump >/dev/null
       ' >/dev/null 2>&1; then
-        echo "PASS: procd PID 1, ubus, service and netifd API ($profile)"
+        report "PASS: procd PID 1, ubus, service and netifd API ($profile)"
         echo "::endgroup::"
         return 0
       fi
@@ -50,7 +59,7 @@ start_openwrt() {
 
 profile=net-admin-sys-admin
 if ! start_openwrt "$profile" --cap-add NET_ADMIN --cap-add SYS_ADMIN; then
-  echo "::error::NET_ADMIN + SYS_ADMIN startup did not reach OpenWrt readiness"
+  report "FAIL: NET_ADMIN + SYS_ADMIN startup readiness"
   exit 1
 fi
 
@@ -67,8 +76,9 @@ check() {
   local name="$1"
   shift
   if docker exec "$container" /bin/sh -ec "$@"; then
-    echo "PASS: $name"
+    report "PASS: $name"
   else
+    report "FAIL: $name"
     echo "::error::FAIL: $name"
     failed=1
   fi
@@ -104,7 +114,49 @@ check LuCI 'pidof rpcd; pidof nginx
     403) grep -qi "^X-LuCI-Login-Required: yes" /tmp/luci-test.headers ;;
     *) exit 1 ;;
   esac'
+# Keep the original container security profiles. Compare a disposable tmpfs
+# mount with ujail's real failure, without changing the host or service config.
+diagnose_mount() {
+  echo "::group::Container mount diagnostics"
+  docker inspect --format 'AppArmor={{.AppArmorProfile}} SecurityOpt={{json .HostConfig.SecurityOpt}} CapAdd={{json .HostConfig.CapAdd}}' "$container" | tee -a "$summary"
+  docker exec "$container" /bin/sh -c '
+    echo "PID 1 security status:"
+    grep -E "^(CapEff|CapBnd|NoNewPrivs|Seccomp|Seccomp_filters):" /proc/1/status
+    cat /proc/1/attr/current 2>/dev/null || true
+    echo "Exec security status:"
+    grep -E "^(CapEff|CapBnd|NoNewPrivs|Seccomp|Seccomp_filters):" /proc/self/status
+    cat /proc/self/attr/current 2>/dev/null || true
+    d=$(mktemp -d /tmp/openwrt-mount-test.XXXXXX) || exit 1
+    if mount -t tmpfs -o nosuid,noatime,mode=0755,size=1M tmpfs "$d"; then
+      echo "tmpfs mount: PASS"
+      if mount --make-private "$d"; then
+        echo "tmpfs propagation private: PASS"
+      else
+        echo "tmpfs propagation private: FAIL"
+      fi
+      umount "$d" || exit 1
+    else
+      echo "tmpfs mount: FAIL"
+    fi
+    rmdir "$d"
+  ' 2>&1 | tee -a "$summary"
+  echo "::endgroup::"
+  echo "::group::Relevant kernel security audit"
+  # Only report mount-related denials during this isolated job, not full logs.
+  if sudo -n journalctl -k --since "$started UTC" --no-pager >/tmp/openwrt-kernel-audit.log 2>/dev/null; then
+    if ! grep -Ei 'apparmor="DENIED".*operation="mount"|operation="mount".*apparmor="DENIED"|type=SECCOMP.*comm="(ujail|mount|dnsmasq)"' /tmp/openwrt-kernel-audit.log | tail -n 30 | tee -a "$summary" ; then
+      report "No matching kernel denial logged; this does not exclude a security restriction."
+    fi
+    rm -f /tmp/openwrt-kernel-audit.log
+  else
+    report "Kernel audit unavailable"
+    rm -f /tmp/openwrt-kernel-audit.log
+  fi
+  echo "::endgroup::"
+}
+
 if ((failed)); then
+  diagnose_mount || report "Mount diagnostics incomplete"
   docker exec "$container" /bin/sh -c 'logread -e dnsmasq; logread -e nginx; ss -lntup 2>/dev/null || netstat -lntup; grep -E "^[[:space:]]*(allow|deny|listen|server_name|include|location)[[:space:]]" /etc/nginx/uci.conf /etc/nginx/restrict_locally /etc/nginx/conf.d/luci.locations 2>/dev/null || true; logread -e ujail; logread -e uwsgi; ls -l /var/run/luci-webui.socket' || true
 fi
 docker logs --tail 100 "$container"

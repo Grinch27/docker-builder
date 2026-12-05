@@ -1,16 +1,22 @@
 # Requirements: build the selected rootfs and run OpenWrt as PID 1 in Docker.
 # Unknowns: host kernel compatibility, startup privileges and service readiness.
-# Optimization: one native amd64 build; reuse the image for both startup profiles.
+# Optimization: one native amd64 build; match the independent VPN integration workflow.
 # Risks/verification: use an isolated bridge, no host devices, socket or publication.
 name: "(openwrt)test"
 
 'on':
   workflow_dispatch:
   push:
-    branches: [main]
+    branches:
+      - main
     paths:
       - 'application/openwrt/**'
       - '.github/workflows/(openwrt)test.yml'
+
+run-name: >-
+  OpenWrt -
+  ${{ github.event_name }} -
+  ${{ github.ref_name }}
 
 permissions:
   contents: read
@@ -18,6 +24,13 @@ permissions:
 defaults:
   run:
     shell: bash
+
+env:
+  TZ: Etc/UTC
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+  GIT_TERMINAL_PROMPT: "0"
+  DOCKER_BUILDKIT: "1"
 
 jobs:
   runner-image:
@@ -31,21 +44,45 @@ jobs:
         uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
 
   test:
-    name: OpenWrt Docker runtime
+    name: >-
+      ${{ needs.runner-image.outputs.RUNNER_IMAGE }} -
+      Integration Test
     needs: runner-image
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    timeout-minutes: 20
     steps:
-      - name: Checkout
+      - name: Checkout source
         uses: actions/checkout@main
         with:
           persist-credentials: false
 
-      - name: Build OpenWrt
+      - name: Build OpenWrt image
         run: |
           set -euo pipefail
-          docker buildx build --platform linux/amd64 --load \
+          docker buildx build \
+            --platform linux/amd64 \
+            --pull \
+            --load \
             --file application/openwrt/main.Dockerfile \
-            --tag local/openwrt:test application/openwrt
+            --build-arg base_image=ubuntu:devel \
+            --tag local/openwrt:test \
+            application/openwrt
 
-      - name: Start OpenWrt and test runtime
+      - name: Run OpenWrt integration test
         run: bash application/openwrt/test-runtime.sh
+
+      - name: Upload sanitized test result
+        if: always()
+        uses: actions/upload-artifact@main
+        with:
+          name: openwrt-test-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/openwrt-results/summary.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Cleanup integration containers
+        if: always()
+        run: |
+          docker rm -f openwrt-runtime-test >/dev/null 2>&1 || true
+          docker network rm openwrt-runtime-test >/dev/null 2>&1 || true

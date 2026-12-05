@@ -168,6 +168,11 @@ def validate_openwrt_contract(root):
     assert "bash application/openwrt/test-runtime.sh" in workflow
     assert "needs: runner-image" in workflow
     assert "needs.runner-image.outputs.RUNNER_IMAGE" in workflow
+    assert "github.repository == 'Grinch27/docker-builder'" in workflow
+    assert "github.ref == 'refs/heads/main'" in workflow
+    assert "actions/upload-artifact@main" in workflow
+    assert "Cleanup integration containers" in workflow
+    assert "        if: always()" in workflow
     script = (root / "application/openwrt/test-runtime.sh").read_text(encoding="utf-8")
     assert "docker run" in script and "docker exec" in script
     for source in (workflow, script):
