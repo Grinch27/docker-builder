@@ -17,6 +17,11 @@ run-name: >-
 
 permissions: write-all
 
+# The test account has a finite simultaneous-connection allowance.
+concurrency:
+  group: warp-adguard-integration
+  cancel-in-progress: false
+
 defaults:
   run:
     shell: bash
@@ -178,7 +183,8 @@ jobs:
             --connect-timeout 5 --max-time 20 --output /dev/null \
             --write-out '%{http_code} %{ssl_verify_result}\n' \
             https://connectivity.cloudflareclient.com/cdn-cgi/trace
-          docker rm -fv adguardvpn-cli
+          docker stop --time 10 adguardvpn-cli
+          docker rm -v adguardvpn-cli
 
       - name: Build Cloudflare WARP image
         id: build_warp
@@ -302,14 +308,6 @@ jobs:
               ' sh "$1"
           }
 
-          test_adguard() {
-            start_adguard "$1"
-            timeout -k 3s 60s docker logs -ft adguardvpn-cli || [[ $? == 124 ]]
-            [[ "$(docker inspect --format '{{.State.Running}}' adguardvpn-cli)" == true ]]
-            adguard_https
-            docker rm -fv adguardvpn-cli
-          }
-
           test -s "$RUNNER_TEMP/adguardvpn-cli.conf"
           docker run -d \
             --name warp-cli \
@@ -369,22 +367,17 @@ jobs:
           warp_status Disconnected
           warp_https 'warp=off'
 
-          echo 'WARP OFF: Connect AdGuard VPN (60s)'
-          test_adguard ""
-          warp_status Disconnected
-
           docker exec warp-cli warp-cli --accept-tos connect
           timeout -k 3s 60s docker logs -ft --tail 0 warp-cli || [[ $? == 124 ]]
           [[ "$(docker inspect --format '{{.State.Running}}' warp-cli)" == true ]]
           warp_status Connected
           warp_https 'warp=(on|plus)'
 
-          echo 'WARP ON: Connect AdGuard VPN (60s)'
-          test_adguard CloudflareWARP
-          warp_status Connected
-
+          # Explicit binding already passed historical runs; do not consume another session.
           # Research: automatic routing, same-PID recovery, and bounded performance.
           # T2 uses daemon log timestamps; T1/T3/T4 use the runner monotonic clock.
+          # Reuse the automatic-ON process throughout ON -> OFF -> ON -> OFF.
+          # Account-side stale sessions are not modified by this test.
           # Unknown: interface choice without binding, reconnect behavior, and production deadlines.
           # Do not restart AdGuard to hide a failed transition or install container packages.
           tick() {
@@ -444,8 +437,10 @@ jobs:
               wait "$capture_pid" || true
               return 1
             fi
-            wait "$capture_pid"
+            local capture_rc=0
+            wait "$capture_pid" || capture_rc=$?
             cat "$capture"
+            [[ "$capture_rc" == 0 ]]
             echo 'AdGuard endpoint traffic observed on CloudflareWARP'
           }
 
@@ -462,23 +457,6 @@ jobs:
           warp_status Connected
           snapshot 'ON automatic'
           verify_warp_path
-          docker rm -fv adguardvpn-cli
-
-          # Establish a fresh OFF baseline once; preserve both PIDs thereafter.
-          docker exec warp-cli warp-cli --accept-tos disconnect
-          for attempt in {1..30}; do
-            if warp_status Disconnected && warp_https 'warp=off'; then break; fi
-            sleep 1
-          done
-          warp_status Disconnected
-          warp_https 'warp=off'
-          start_adguard ""
-          timeout -k 3s 60s docker logs -ft adguardvpn-cli || [[ $? == 124 ]]
-          adguard_pid="$(docker inspect --format '{{.State.Pid}}' adguardvpn-cli)"
-          assert_pid
-          adguard_https
-          snapshot 'OFF baseline'
-
           samples="$RUNNER_TEMP/adguard-hot-switch.tsv"
           : > "$samples"
           sample_https() {
@@ -572,6 +550,9 @@ jobs:
           sampler=$!
           trap 'kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true; cat "$samples"' EXIT
           sleep 3
+          echo '=== same-PID ON -> OFF baseline ==='
+          switch_warp disconnect Disconnected 'warp=off'
+          snapshot 'OFF baseline'
           echo '=== same-PID OFF -> ON ==='
           switch_warp connect Connected 'warp=(on|plus)'
           snapshot 'ON hot'
@@ -633,5 +614,5 @@ jobs:
           snapshot 'ON performance'
           throughput ON
           rm -f "$long_file" "$long_result"
-          docker exec adguardvpn-cli adguardvpn-cli logout || true
+          docker exec adguardvpn-cli adguardvpn-cli logout || echo 'Logout failed; server-side session cleanup unconfirmed'
           docker rm -fv adguardvpn-cli warp-cli
