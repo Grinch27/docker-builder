@@ -1,4 +1,4 @@
-# Fresh test containers only; no host DNS, published ports or persistent state.
+# Fresh test containers only; runner-local DNSCrypt supplies host and bridge DNS; no published ports or persistent state.
 # Unknown: default bridge DNS and QUIC behavior require an actual Runner test.
 name: warp-adguard-simple-test
 

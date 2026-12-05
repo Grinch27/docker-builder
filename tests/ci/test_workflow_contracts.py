@@ -120,8 +120,18 @@ def validate_warp_adguard_contract(root):
     assert "needs: runner-image" in workflow
     assert "needs.runner-image.outputs.RUNNER_IMAGE" in workflow
     assert "steps.checkout.outcome == 'success'" in workflow
+    assert "steps.setup_dnscrypt.outcome == 'success'" in workflow
+    assert "steps.inspect_chrony.outcome == 'success'" in workflow
+    assert "steps.verify_dnscrypt.outcome == 'success'" in workflow
     assert "steps.build_warp.outcome == 'success'" in workflow
     assert "steps.build_adguard.outcome == 'success'" in workflow
+    setup_offset = workflow.index("bash scripts/ci/setup_dnscrypt_runner.sh")
+    chrony_offset = workflow.index("bash scripts/ci/inspect_chrony_runner.sh")
+    warp_build_offset = workflow.index("Build Cloudflare WARP image")
+    adguard_build_offset = workflow.index("Build AdGuard VPN CLI image")
+    verify_offset = workflow.index("bash scripts/ci/verify_dnscrypt_runner.sh")
+    first_test_offset = workflow.index("bash scripts/ci/test_warp_adguard_simple.sh warp-standalone")
+    assert setup_offset < chrony_offset < warp_build_offset < adguard_build_offset < verify_offset < first_test_offset
     assert "steps.adguard_standalone.outcome == 'success'" in workflow
     assert "steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success'" in workflow
     assert "test_warp_adguard.sh" not in workflow
@@ -156,7 +166,38 @@ def validate_warp_adguard_contract(root):
     assert "socks5h://127.0.0.1:14664" in test_script
     assert "nsenter" in test_script and "warp=(on|plus)" in test_script
     assert "docker compose logs" not in test_script
-    for source, shell in ((entrypoint, "sh"), (test_script, "bash")):
+
+    dnscrypt_setup = (root / "scripts/ci/setup_dnscrypt_runner.sh").read_text(encoding="utf-8")
+    chrony_inspect = (root / "scripts/ci/inspect_chrony_runner.sh").read_text(encoding="utf-8")
+    dnscrypt_verify = (root / "scripts/ci/verify_dnscrypt_runner.sh").read_text(encoding="utf-8")
+    assert "dnscrypt-proxy-linux_x86_64-2.1.21.tar.gz" in dnscrypt_setup
+    assert 'server_names = ["google", "google-alt"]' in dnscrypt_setup
+    assert "doh_servers = true" in dnscrypt_setup
+    assert "dnscrypt_servers = false" in dnscrypt_setup
+    assert "ignore_system_dns = true" in dnscrypt_setup
+    assert "resolvectl dns lo 127.0.0.1" in dnscrypt_setup
+    assert 'config["dns"] = [gateway]' in dnscrypt_setup
+    assert "systemctl restart docker.service" in dnscrypt_setup
+    assert "Google-reported ECS prefix" in dnscrypt_setup
+    assert not re.search(r"^\s*edns_client_subnet\s*=", dnscrypt_setup, re.MULTILINE)
+    assert "chronyc tracking" in chrony_inspect
+    assert "chronyc sources -v" in chrony_inspect
+    assert "chronyc sourcestats -v" in chrony_inspect
+    assert "systemctl restart" not in chrony_inspect
+    assert "apt-get install" not in chrony_inspect
+    assert "docker run --rm --network bridge" in dnscrypt_verify
+    assert 'nameserver ${bridge_gateway}' in dnscrypt_verify
+    assert "getent hosts example.com" in dnscrypt_verify
+    for source in (dnscrypt_setup, chrony_inspect, dnscrypt_verify):
+        assert "APP_" not in source
+
+    for source, shell in (
+        (entrypoint, "sh"),
+        (test_script, "bash"),
+        (dnscrypt_setup, "bash"),
+        (chrony_inspect, "bash"),
+        (dnscrypt_verify, "bash"),
+    ):
         result = subprocess.run([shell, "-n"], input=source, text=True, capture_output=True)
         assert result.returncode == 0, result.stderr
 
@@ -193,6 +234,9 @@ def write_warp_test_fixtures(root):
         "tests/integration/warp-adguard/simple-compose.yml",
         "tests/integration/warp-adguard/simple-entrypoint.sh",
         "scripts/ci/test_warp_adguard_simple.sh",
+        "scripts/ci/setup_dnscrypt_runner.sh",
+        "scripts/ci/inspect_chrony_runner.sh",
+        "scripts/ci/verify_dnscrypt_runner.sh",
     )
     for relative in relative_paths:
         source = ROOT / relative
