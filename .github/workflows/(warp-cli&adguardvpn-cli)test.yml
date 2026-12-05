@@ -184,7 +184,6 @@ jobs:
             --platform linux/amd64 \
             --network bridge \
             --hostname adguardvpn-cli \
-            --mac-address 02:42:ac:11:00:64 \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
@@ -233,7 +232,6 @@ jobs:
             --platform linux/amd64 \
             --network bridge \
             --hostname adguardvpn-cli \
-            --mac-address 02:42:ac:11:00:64 \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
