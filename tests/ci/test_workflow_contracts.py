@@ -197,9 +197,7 @@ def validate_warp_adguard_contract(root):
     assert "--cap-add NET_ADMIN --cap-add NET_RAW" in standalone[0]
     assert "--env ADGUARD_USERNAME --env ADGUARD_PASSWORD" in standalone[1]
     assert "--env ADGUARD_USERNAME --env ADGUARD_PASSWORD" in combined
-    assert "--env WARP_ENABLED=0" in standalone[1]
     assert "--network container:warp-cli" in combined
-    assert "--env WARP_ENABLED=1" in combined
     assert 'observe_container "$WARP" 180' in combined
     assert 'observe_container "$ADGUARD" 180' in combined
     assert "State.ExitCode" in combined and "State.Running" in combined
@@ -238,14 +236,30 @@ def validate_warp_adguard_contract(root):
     assert "Native username/password login is not advertised" not in adguard_command
     for source in (standalone[1], combined):
         assert 'python3 -c "$ADGUARD_LOGIN_PY" docker run -it --detach-keys=ctrl-p,ctrl-q' in source
-    assert 'printf "%s\\n" ADGUARD_LOGIN_COMPLETE' in adguard_command
     python_source = workflow.split("      ADGUARD_LOGIN_PY: |\n", 1)[1].split("\n    steps:", 1)[0]
     python_source = textwrap.dedent(python_source)
     compile(python_source, "<inline AdGuard PTY>", "exec")
     assert "pty.openpty()" in python_source
     assert "generate_totp()" in python_source
     assert 'k != "ADGUARD_TOTP"' in python_source
-    assert "ADGUARD_LOGIN_COMPLETE" in python_source
+    patterns = {}
+    exec(python_source.split("master, slave = pty.openpty()", 1)[0], patterns)
+    prompt = patterns["prompt"]
+    email_challenge = patterns["email_challenge"]
+    ready = patterns["ready"]
+    assert prompt.search(b"Enter your MFA code: ")
+    assert prompt.search(b"2FA code: ")
+    assert prompt.search(b"Enter authenticator code: ")
+    assert not prompt.search(b"Incorrect 2FA code: ")
+    assert not prompt.search(b"Verification code: ")
+    assert not prompt.search(b"Enter the code sent to your email address")
+    assert email_challenge.search(b"This is an unusual login. To verify it is your account, please enter the code sent to your email address")
+    assert not email_challenge.search(b"Enter your MFA code: ")
+    assert ready.search(b"+ exec adguardvpn-cli connect --location Dallas --no-fork --verbose\n")
+    assert not ready.search(b"+ adguardvpn-cli login --username *** --password ***\n")
+    assert "ADGUARD_LOGIN_COMPLETE" not in workflow
+    assert "WARP_ENABLED" not in workflow
+    assert "set-bound-if-override" not in workflow
     assert "set +x" not in adguard_command
     assert "adguardvpn-cli logout || true" in adguard_command
     assert "rm -rf /root/.local/share/adguardvpn-cli" in adguard_command

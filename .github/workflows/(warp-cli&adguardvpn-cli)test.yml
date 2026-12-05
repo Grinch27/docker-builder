@@ -60,7 +60,7 @@ jobs:
         # Requirements: authenticate in the original Docker TTY, then detach.
         # Assumptions: Base32 secret, SHA1, six digits, 30-second period.
         # Unknown: exact upstream MFA prompt wording; do not answer unrelated prompts.
-        # Verification: require login success marker, real exit code and subsequent VPN tests.
+        # Verification: require connect xtrace after login, real exit code and subsequent VPN tests.
         import base64
         import errno
         import hmac
@@ -85,14 +85,20 @@ jobs:
             value = struct.unpack(">I", digest[offset:offset + 4])[0]
             return f"{(value & 0x7fffffff) % 1000000:06d}"
 
+        email_challenge = re.compile(
+            rb"(?i)\b(?:unusual login|code sent to your email address|"
+            rb"(?:email|e-mail)\s+(?:verification\s+)?code)\b"
+        )
         prompt = re.compile(
             rb"(?im)(?:^|\n)[ \t]*(?:(?:please\s+)?"
             rb"(?:enter|input|provide|type)\s+(?:(?:your|the)\s+)?"
-            rb"(?:2fa|mfa|totp|verification|authentication|one-time(?: password)?)"
-            rb"(?:\s+(?:verification|authentication))?\s+code[^\n]*"
-            rb"|(?:2fa|mfa|totp|verification|authentication)\s+code[ \t]*:)[ \t]*$"
+            rb"(?:2fa|mfa|totp|authenticator(?: app)?)"
+            rb"(?:\s+(?:verification|authentication))?\s+code[ \t]*[:?]?"
+            rb"|(?:2fa|mfa|totp|authenticator(?: app)?)\s+code[ \t]*:)[ \t]*$"
         )
-        ready = re.compile(rb"(?m)^ADGUARD_LOGIN_COMPLETE[ \t]*$")
+        ready = re.compile(
+            rb"(?m)^\+ +exec adguardvpn-cli connect(?: [^\n]*)?\n"
+        )
         master, slave = pty.openpty()
         tty.setraw(slave)
         process = None
@@ -128,6 +134,8 @@ jobs:
                 output = (output + data)[-8192:]
                 normalized = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output)
                 normalized = normalized.replace(b"\r", b"")
+                if not detached and email_challenge.search(normalized):
+                    raise RuntimeError("AdGuard unusual-login/email verification challenge; TOTP is not applicable")
                 if not submitted and prompt.search(normalized):
                     os.write(master, (generate_totp() + "\n").encode("ascii"))
                     submitted = True
@@ -137,12 +145,16 @@ jobs:
                     detached = True
                     deadline = min(deadline, time.monotonic() + 15)
             else:
-                raise TimeoutError("AdGuard login or Docker detach timed out")
+                if detached:
+                    raise TimeoutError("Docker TTY detach timed out after login")
+                if submitted:
+                    raise TimeoutError("AdGuard login timed out after TOTP submission")
+                raise TimeoutError("AdGuard login timed out without an explicit TOTP prompt")
             rc = process.wait(timeout=5)
             if rc:
                 sys.exit(rc)
             if not detached:
-                raise RuntimeError("AdGuard login did not complete")
+                raise RuntimeError("AdGuard login did not reach connect")
         finally:
             if slave is not None:
                 os.close(slave)
@@ -267,7 +279,6 @@ jobs:
             --device /dev/net/tun:/dev/net/tun \
             --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
             --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
-            --env WARP_ENABLED=0 \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:test -euxc '
               uname -a
@@ -287,13 +298,7 @@ jobs:
               # adguardvpn-cli config set-dns 127.0.0.1
               adguardvpn-cli logout || true
               adguardvpn-cli --version
-              : "${ADGUARD_USERNAME:?Missing account username}"
-              : "${ADGUARD_PASSWORD:?Missing account password}"
               adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
-              if [ "${WARP_ENABLED:-0}" = 1 ]; then
-                adguardvpn-cli config set-bound-if-override CloudflareWARP
-              fi
-              printf "%s\n" ADGUARD_LOGIN_COMPLETE
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose
             '
           if timeout --kill-after=2s 60s docker logs --follow --timestamps adguardvpn-cli; then
@@ -442,7 +447,6 @@ jobs:
             --device /dev/net/tun:/dev/net/tun \
             --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
             --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
-            --env WARP_ENABLED=1 \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:test -euxc '
               uname -a
@@ -462,18 +466,10 @@ jobs:
               # adguardvpn-cli config set-dns 127.0.0.1
               adguardvpn-cli logout || true
               adguardvpn-cli --version
-              : "${ADGUARD_USERNAME:?Missing account username}"
-              : "${ADGUARD_PASSWORD:?Missing account password}"
               adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
-              if [ "${WARP_ENABLED:-0}" = 1 ]; then
-                adguardvpn-cli config set-bound-if-override CloudflareWARP
-              fi
-              printf "%s\n" ADGUARD_LOGIN_COMPLETE
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose
             '
           observe_container "$ADGUARD" 180
-          timeout 15s docker exec "$ADGUARD" adguardvpn-cli config show 2>/dev/null |
-            grep -Ei '^[[:space:]]*outbound interface override:[[:space:]]*CloudflareWARP[[:space:]]*$' >/dev/null
           adguard_connected
           adguard_https
           adguard_connected
