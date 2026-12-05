@@ -189,7 +189,11 @@ def validate_warp_adguard_contract(root):
     assert "Prepare AdGuard device-code browser authentication" in workflow
     assert "selenium>=4.29,<5" in workflow
     assert "steps.adguard_auth_runtime.outcome == 'success'" in workflow
-    assert test_script.count('wait_container_alive "
+    assert test_script.count("wait_container_alive") == 5
+    assert "sleep 180" not in test_script
+    assert "State.ExitCode" in test_script and "State.Running" in test_script
+    assert "timeout 15s getent ahostsv4" in test_script
+    assert "Runner DNS lookup failed" in test_script
     assert "socks5h://127.0.0.1:14664" in test_script
     assert "nsenter" in test_script and "warp=(on|plus)" in test_script
     assert "docker compose logs" not in test_script

@@ -55,7 +55,11 @@ def main():
         "input[placeholder*='email' i]",
     )
     password_selectors = ("input[type='password']", "input[autocomplete='current-password']")
-    otp_selectors = ("input[autocomplete='one-time-code']", "input[name*='otp' i]", "input[id*='otp' i])
+    otp_selectors = (
+        "input[autocomplete='one-time-code']",
+        "input[name*='otp' i]",
+        "input[id*='otp' i]",
+    )
 
     profile = tempfile.TemporaryDirectory(prefix="adguard-auth-")
     driver = None

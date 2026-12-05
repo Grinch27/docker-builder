@@ -115,8 +115,11 @@ adguard_connected() {
 warp_https() {
   local pid ip
   pid="$(docker inspect --format '{{.State.Pid}}' "$WARP")"
-  ip="$(getent ahostsv4 "$TRACE_HOST" | awk 'NR == 1 {print $1}')"
-  [[ -n "$ip" ]]
+  ip="$(timeout 15s getent ahostsv4 "$TRACE_HOST" | awk 'NR == 1 {print $1}' || true)"
+  if [[ -z "$ip" ]]; then
+    printf 'Runner DNS lookup failed for %s within 15 seconds\n' "$TRACE_HOST" >&2
+    return 1
+  fi
   sudo nsenter --target "$pid" --net -- curl -q --fail --silent --show-error \
     --noproxy '*' --resolve "$TRACE_HOST:443:$ip" --connect-timeout 5 \
     --max-time 20 "$TRACE_URL" | grep -E '^warp=(on|plus)$'
