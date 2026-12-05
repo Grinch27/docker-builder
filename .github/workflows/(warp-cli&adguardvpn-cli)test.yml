@@ -59,7 +59,7 @@ jobs:
       ADGUARD_LOGIN_PY: |
         # Requirements: authenticate in the original Docker TTY, then detach.
         # Assumptions: Base32 secret, SHA1, six digits, 30-second period.
-        # Unknown: exact upstream MFA prompt wording; do not answer unrelated prompts.
+        # Experiment: submit one TOTP five seconds after the login xtrace; stop on known email challenges.
         # Verification: require connect xtrace after login, real exit code and subsequent VPN tests.
         import base64
         import errno
@@ -89,12 +89,8 @@ jobs:
             rb"(?i)\b(?:unusual login|code sent to your email address|"
             rb"(?:email|e-mail)\s+(?:verification\s+)?code)\b"
         )
-        prompt = re.compile(
-            rb"(?im)(?:^|\n)[ \t]*(?:(?:please\s+)?"
-            rb"(?:enter|input|provide|type)\s+(?:(?:your|the)\s+)?"
-            rb"(?:2fa|mfa|totp|authenticator(?: app)?)"
-            rb"(?:\s+(?:verification|authentication))?\s+code[ \t]*[:?]?"
-            rb"|(?:2fa|mfa|totp|authenticator(?: app)?)\s+code[ \t]*:)[ \t]*$"
+        login_started = re.compile(
+            rb"(?m)^\+ +adguardvpn-cli login(?: [^\n]*)?\n"
         )
         ready = re.compile(
             rb"(?m)^\+ +exec adguardvpn-cli connect(?: [^\n]*)?\n"
@@ -103,6 +99,7 @@ jobs:
         tty.setraw(slave)
         process = None
         submitted = False
+        submit_at = None
         detached = False
         output = b""
         deadline = time.monotonic() + 150
@@ -117,39 +114,40 @@ jobs:
             os.close(slave)
             slave = None
             while time.monotonic() < deadline:
-                if not select.select([master], [], [], 1)[0]:
-                    if process.poll() is not None:
+                if select.select([master], [], [], 0.2)[0]:
+                    try:
+                        data = os.read(master, 4096)
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            break
+                        raise
+                    if not data:
                         break
-                    continue
-                try:
-                    data = os.read(master, 4096)
-                except OSError as exc:
-                    if exc.errno == errno.EIO:
-                        break
-                    raise
-                if not data:
+                    sys.stdout.buffer.write(data)
+                    sys.stdout.buffer.flush()
+                    output = (output + data)[-8192:]
+                    normalized = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output)
+                    normalized = normalized.replace(b"\r", b"")
+                    if not detached and email_challenge.search(normalized):
+                        raise RuntimeError("AdGuard unusual-login/email verification challenge; TOTP is not applicable")
+                    if not detached and ready.search(normalized):
+                        os.write(master, b"\x10\x11")
+                        detached = True
+                        deadline = min(deadline, time.monotonic() + 15)
+                    if submit_at is None and login_started.search(normalized):
+                        submit_at = time.monotonic() + 5
+                if process.poll() is not None:
                     break
-                sys.stdout.buffer.write(data)
-                sys.stdout.buffer.flush()
-                output = (output + data)[-8192:]
-                normalized = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output)
-                normalized = normalized.replace(b"\r", b"")
-                if not detached and email_challenge.search(normalized):
-                    raise RuntimeError("AdGuard unusual-login/email verification challenge; TOTP is not applicable")
-                if not submitted and prompt.search(normalized):
+                if not detached and not submitted and submit_at is not None and time.monotonic() >= submit_at:
                     os.write(master, (generate_totp() + "\n").encode("ascii"))
                     submitted = True
-                    print("TOTP submitted.", flush=True)
-                if not detached and ready.search(normalized):
-                    os.write(master, b"\x10\x11")
-                    detached = True
-                    deadline = min(deadline, time.monotonic() + 15)
+                    print("TOTP submitted after 5-second login delay.", flush=True)
             else:
                 if detached:
                     raise TimeoutError("Docker TTY detach timed out after login")
                 if submitted:
                     raise TimeoutError("AdGuard login timed out after TOTP submission")
-                raise TimeoutError("AdGuard login timed out without an explicit TOTP prompt")
+                raise TimeoutError("AdGuard login timed out before TOTP submission")
             rc = process.wait(timeout=5)
             if rc:
                 sys.exit(rc)

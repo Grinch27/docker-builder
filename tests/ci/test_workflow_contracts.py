@@ -246,15 +246,14 @@ def validate_warp_adguard_contract(root):
     assert 'k != "ADGUARD_TOTP"' in python_source
     patterns = {}
     exec(python_source.split("master, slave = pty.openpty()", 1)[0], patterns)
-    prompt = patterns["prompt"]
+    login_started = patterns["login_started"]
     email_challenge = patterns["email_challenge"]
     ready = patterns["ready"]
-    assert prompt.search(b"Enter your MFA code: ")
-    assert prompt.search(b"2FA code: ")
-    assert prompt.search(b"Enter authenticator code: ")
-    assert not prompt.search(b"Incorrect 2FA code: ")
-    assert not prompt.search(b"Verification code: ")
-    assert not prompt.search(b"Enter the code sent to your email address")
+    assert login_started.search(b"+ adguardvpn-cli login --username *** --password ***\n")
+    assert not login_started.search(b"+ adguardvpn-cli logout\n")
+    assert not login_started.search(b"+ exec adguardvpn-cli connect --location Dallas --no-fork --verbose\n")
+    assert "submit_at = time.monotonic() + 5" in python_source
+    assert "not detached and not submitted" in python_source
     assert email_challenge.search(b"This is an unusual login. To verify it is your account, please enter the code sent to your email address")
     assert not email_challenge.search(b"Enter your MFA code: ")
     assert ready.search(b"+ exec adguardvpn-cli connect --location Dallas --no-fork --verbose\n")
