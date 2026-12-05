@@ -210,7 +210,7 @@ def validate_warp_adguard_contract(root):
         assert result.returncode == 0, result.stderr
     entrypoint = "\n".join(textwrap.dedent(command).replace("$$", "$") for command in commands)
     test_script = inline_vpn_source(workflow, "VPN_TEST")
-    assert 'if adguardvpn-cli login > "$login_log" 2>&1; then' in entrypoint
+    assert "if adguardvpn-cli login > /run/adguard-login.log 2>&1; then" in entrypoint
     assert "adguardvpn-cli status" in entrypoint
     assert 'exit "$rc"' in entrypoint
     assert "login_pid" not in entrypoint
@@ -241,6 +241,10 @@ def validate_warp_adguard_contract(root):
     assert "webdriver-session-failed" in auth_script
     assert "Prepare AdGuard device-code browser authentication" in workflow
     assert "CHROMEWEBDRIVER" in workflow and "ChromeDriver major versions do not match" in workflow
+    browser_setup = inline_run(workflow, "Prepare AdGuard device-code browser authentication")
+    for variable in ("CHROME_BIN", "CHROMEDRIVER_PATH"):
+        assert f"printf '{variable}=%s\\n'" in browser_setup
+        assert f"printf '{variable}=%s\\\\n'" not in browser_setup
     assert "--dump-dom about:blank" in workflow
     assert "selenium>=4.29,<5" in workflow
     assert "steps.adguard_auth_runtime.outcome == 'success'" in workflow

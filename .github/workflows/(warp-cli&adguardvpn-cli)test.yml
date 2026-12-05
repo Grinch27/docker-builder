@@ -159,22 +159,19 @@ jobs:
                       adguardvpn-cli config set-telemetry off
                       adguardvpn-cli config set-protocol quic
                       adguardvpn-cli config set-debug-logging off
-                      adguardvpn-cli config set-show-hints off
-                      adguardvpn-cli config set-show-notifications off
                   } >/dev/null 2>&1
 
                   if status=$$(adguardvpn-cli status 2>&1) &&
                      ! printf '%s\n' "$$status" | grep -qiE 'not logged in|authentication required|login required|unauthorized|session expired|invalid session'; then
                       printf '%s\n' 'AdGuard CLI session reused.'
                   else
-                      login_log=/run/adguard-login.log
                       printf '%s\n' 'AdGuard CLI browser login started.'
-                      if adguardvpn-cli login > "$$login_log" 2>&1; then
-                          rm -f "$$login_log"
+                      if adguardvpn-cli login > /run/adguard-login.log 2>&1; then
+                          rm -f /run/adguard-login.log
                           printf '%s\n' 'AdGuard CLI login succeeded.'
                       else
                           rc=$$?
-                          rm -f "$$login_log"
+                          rm -f /run/adguard-login.log
                           printf 'AdGuard CLI login failed (exit %s).\n' "$$rc" >&2
                           exit "$$rc"
                       fi
@@ -1028,7 +1025,7 @@ jobs:
             done
           fi
           if [[ -z "$chrome_bin" || ! -x "$chrome_bin" ]]; then
-            printf '%s\\n' 'Chrome browser binary is unavailable on this Runner.' >&2
+            printf '%s\n' 'Chrome browser binary is unavailable on this Runner.' >&2
             exit 1
           fi
           driver_bin="${CHROMEWEBDRIVER:+$CHROMEWEBDRIVER/chromedriver}"
@@ -1036,19 +1033,19 @@ jobs:
             driver_bin="$(command -v chromedriver || true)"
           fi
           if [[ -z "$driver_bin" || ! -x "$driver_bin" ]]; then
-            printf '%s\\n' 'ChromeDriver binary is unavailable on this Runner.' >&2
+            printf '%s\n' 'ChromeDriver binary is unavailable on this Runner.' >&2
             exit 1
           fi
           chrome_version="$("$chrome_bin" --product-version)"
           driver_version="$("$driver_bin" --version | awk '{print $2}')"
           if [[ "${chrome_version%%.*}" != "${driver_version%%.*}" ]]; then
-            printf 'Chrome/ChromeDriver major versions do not match: %s / %s\\n' "$chrome_version" "$driver_version" >&2
+            printf 'Chrome/ChromeDriver major versions do not match: %s / %s\n' "$chrome_version" "$driver_version" >&2
             exit 1
           fi
           "$chrome_bin" --headless=new --no-sandbox --disable-dev-shm-usage --disable-gpu --dump-dom about:blank >/dev/null
-          printf 'CHROME_BIN=%s\\n' "$chrome_bin" >> "$GITHUB_ENV"
-          printf 'CHROMEDRIVER_PATH=%s\\n' "$driver_bin" >> "$GITHUB_ENV"
-          printf 'Chrome browser: %s\\nChromeDriver: %s\\n' "$chrome_version" "$driver_version"
+          printf 'CHROME_BIN=%s\n' "$chrome_bin" >> "$GITHUB_ENV"
+          printf 'CHROMEDRIVER_PATH=%s\n' "$driver_bin" >> "$GITHUB_ENV"
+          printf 'Chrome browser: %s\nChromeDriver: %s\n' "$chrome_version" "$driver_version"
 
       - name: Build AdGuard VPN CLI image
         id: build_adguard
