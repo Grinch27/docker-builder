@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Requirements: validate native init, then isolated LAN/WAN operation.
-# Unknowns: DHCP, nftables and NAT compatibility with the hosted kernel.
-# Optimization: reuse the built image and one peer image.
-# Risks/verification: synthetic UCI settings only; default Docker security and NET_ADMIN.
+# Requirements: validate native init, LAN/WAN forwarding and online APK installation.
+# Unknowns: upstream DNS and rolling snapshot repository availability.
+# Optimization: reuse the accepted dual-bridge topology and one peer image.
+# Risks/verification: LAN remains isolated; test-only WAN egress; no private configuration.
 set -euo pipefail
 
 container=openwrt-runtime-test
@@ -132,7 +132,8 @@ docker rm -f "$container" >/dev/null
 docker network rm "$network" >/dev/null
 docker network create --driver bridge --internal --subnet 192.168.1.0/24 \
   --gateway 192.168.1.254 --ip-range 192.168.1.0/26 "$lan" >/dev/null
-docker network create --driver bridge --internal --subnet 192.168.200.0/24 "$wan" >/dev/null
+docker network create --driver bridge --subnet 192.168.200.0/24 \
+  --gateway 192.168.200.1 "$wan" >/dev/null
 docker pull "$peer"
 report "START: LAN/WAN integration"
 if ! start_openwrt lan-wan --cap-add NET_ADMIN --sysctl net.ipv4.ip_forward=1 \
@@ -281,3 +282,94 @@ docker exec "$container" /bin/sh -ec 'uci delete firewall.ci_block; uci commit f
 check_nat || { report "FAIL: forwarding after rule removal"; exit 1; }
 report "PASS: firewall4 rule removal restores forwarding"
 report "PASS: LAN/WAN integration"
+
+# Extend only the disposable WAN configuration; LAN has no Docker egress.
+report "START: WAN internet and APK integration"
+if ! docker exec "$container" /bin/sh -ec '
+  uci set network.wan.gateway=192.168.200.1
+  uci set network.wan.peerdns=0
+  uci -q delete network.wan.dns || true
+  uci add_list network.wan.dns=1.1.1.1
+  uci add_list network.wan.dns=8.8.8.8
+  uci commit network
+  /etc/init.d/network reload
+'; then
+  report "FAIL: WAN gateway configuration"
+  exit 1
+fi
+ready=0
+for ((attempt = 0; attempt < 20; attempt++)); do
+  if docker exec "$container" /bin/sh -ec '
+    test "$(ubus call network.interface.wan status | jsonfilter -e "@.up")" = true
+    ip -4 route show default | grep -F "via 192.168.200.1 dev eth1"
+  '; then
+    ready=1
+    break
+  fi
+  sleep 2
+done
+if ((ready == 0)); then
+  report "FAIL: WAN default route"
+  docker exec "$container" /bin/sh -c 'ip route; logread -e netifd' || true
+  exit 1
+fi
+report "PASS: WAN default route through Docker bridge gateway"
+# Preserve the image's resolver policy, including any existing DNS proxy.
+ready=0
+for ((attempt = 0; attempt < 5; attempt++)); do
+  if docker exec "$container" /bin/sh -ec 'nslookup downloads.openwrt.org 127.0.0.1'; then
+    ready=1
+    break
+  fi
+  sleep 2
+done
+if ((ready == 0)); then
+  report "FAIL: upstream DNS"
+  docker exec "$container" /bin/sh -c 'cat /tmp/resolv.conf.d/resolv.conf.auto; logread -e dnsmasq; logread -e https-dns-proxy' || true
+  exit 1
+fi
+report "PASS: router upstream DNS"
+if ! docker exec "$container" /bin/sh -ec '
+  curl -4 --noproxy "*" --connect-timeout 10 --max-time 30 -fsSL \
+    -o /dev/null -w "HTTPS status: %{http_code}\\n" https://downloads.openwrt.org/
+'; then
+  report "FAIL: router WAN HTTPS"
+  exit 1
+fi
+report "PASS: router WAN HTTPS"
+if ! docker exec "$client" /bin/sh -ec '
+  nslookup downloads.openwrt.org 192.168.1.1
+  printf "nameserver 192.168.1.1\\n" > /etc/resolv.conf
+'; then
+  report "FAIL: LAN upstream DNS"
+  exit 1
+fi
+report "PASS: LAN upstream DNS via OpenWrt"
+if ! docker exec "$client" python -c '
+import urllib.request
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open("https://downloads.openwrt.org/", timeout=20) as response:
+    print("LAN HTTPS status:", response.status)
+    assert response.status == 200
+'; then
+  report "FAIL: LAN internet via OpenWrt"
+  exit 1
+fi
+report "PASS: LAN internet via OpenWrt"
+# Exercise the configured signed repositories and install one small new package.
+if ! docker exec "$container" /bin/sh -ec '
+  if apk info -e tree; then
+    echo "tree already installed; cannot establish a new installation"
+    exit 1
+  fi
+  apk update
+  apk add tree
+  apk info -e tree
+  tree --version
+'; then
+  report "FAIL: online APK update or installation"
+  exit 1
+fi
+report "PASS: online APK update and tree installation"
+report "PASS: WAN internet and APK integration"
