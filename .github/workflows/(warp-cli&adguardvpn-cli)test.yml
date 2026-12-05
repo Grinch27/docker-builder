@@ -221,6 +221,7 @@ jobs:
 
           import os
           import re
+          import shutil
           import sys
           import tempfile
           from urllib.parse import parse_qs, urlparse
@@ -261,6 +262,15 @@ jobs:
                   print("AdGuard browser authentication failed: selenium-unavailable", file=sys.stderr)
                   return 2
 
+              chrome_binary = os.environ.get("CHROME_BIN") or shutil.which("google-chrome")
+              chromedriver_path = os.environ.get("CHROMEDRIVER_PATH") or shutil.which("chromedriver")
+              if not chrome_binary or not os.path.isfile(chrome_binary):
+                  print("AdGuard browser authentication failed: chrome-binary-not-found", file=sys.stderr)
+                  return 2
+              if not chromedriver_path or not os.path.isfile(chromedriver_path):
+                  print("AdGuard browser authentication failed: chromedriver-not-found", file=sys.stderr)
+                  return 2
+
               email_selectors = (
                   "input[type='email']",
                   "input[autocomplete='username']",
@@ -289,7 +299,9 @@ jobs:
                   ):
                       options.add_argument(argument)
                   options.add_argument(f"--user-data-dir={profile.name}")
-                  driver = webdriver.Chrome(service=Service(log_output=os.devnull), options=options)
+                  options.binary_location = chrome_binary
+                  service = Service(executable_path=chromedriver_path, log_output=os.devnull)
+                  driver = webdriver.Chrome(service=service, options=options)
                   driver.set_page_load_timeout(60)
                   driver.get(device_url)
                   wait = WebDriverWait(driver, 60)
@@ -428,8 +440,19 @@ jobs:
               except TimeoutException:
                   print("AdGuard browser authentication failed: flow-timeout", file=sys.stderr)
                   return 1
-              except WebDriverException:
-                  print("AdGuard browser authentication failed: browser-unavailable", file=sys.stderr)
+              except WebDriverException as exc:
+                  detail = str(exc).lower()
+                  if "only supports chrome version" in detail or "current browser version" in detail:
+                      category = "chromedriver-version-mismatch"
+                  elif "cannot find chrome binary" in detail:
+                      category = "chrome-binary-not-found"
+                  elif "devtoolsactiveport" in detail or "chrome failed to start" in detail:
+                      category = "chrome-start-failed"
+                  elif "net::err_" in detail or "disconnected" in detail:
+                      category = "browser-navigation-failed"
+                  else:
+                      category = "webdriver-session-failed"
+                  print(f"AdGuard browser authentication failed: {category}", file=sys.stderr)
                   return 1
               finally:
                   if driver is not None:
@@ -1009,6 +1032,37 @@ jobs:
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/adguard-auth-venv"
           "$RUNNER_TEMP/adguard-auth-venv/bin/python" -m pip install --disable-pip-version-check 'selenium>=4.29,<5'
+          chrome_bin="${CHROME_BIN:-}"
+          if [[ -z "$chrome_bin" ]]; then
+            for candidate in google-chrome google-chrome-stable chromium chromium-browser; do
+              if command -v "$candidate" >/dev/null 2>&1; then
+                chrome_bin="$(command -v "$candidate")"
+                break
+              fi
+            done
+          fi
+          if [[ -z "$chrome_bin" || ! -x "$chrome_bin" ]]; then
+            printf '%s\\n' 'Chrome browser binary is unavailable on this Runner.' >&2
+            exit 1
+          fi
+          driver_bin="${CHROMEWEBDRIVER:+$CHROMEWEBDRIVER/chromedriver}"
+          if [[ ! -x "$driver_bin" ]]; then
+            driver_bin="$(command -v chromedriver || true)"
+          fi
+          if [[ -z "$driver_bin" || ! -x "$driver_bin" ]]; then
+            printf '%s\\n' 'ChromeDriver binary is unavailable on this Runner.' >&2
+            exit 1
+          fi
+          chrome_version="$("$chrome_bin" --product-version)"
+          driver_version="$("$driver_bin" --version | awk '{print $2}')"
+          if [[ "${chrome_version%%.*}" != "${driver_version%%.*}" ]]; then
+            printf 'Chrome/ChromeDriver major versions do not match: %s / %s\\n' "$chrome_version" "$driver_version" >&2
+            exit 1
+          fi
+          "$chrome_bin" --headless=new --no-sandbox --disable-dev-shm-usage --disable-gpu --dump-dom about:blank >/dev/null
+          printf 'CHROME_BIN=%s\\n' "$chrome_bin" >> "$GITHUB_ENV"
+          printf 'CHROMEDRIVER_PATH=%s\\n' "$driver_bin" >> "$GITHUB_ENV"
+          printf 'Chrome browser: %s\\nChromeDriver: %s\\n' "$chrome_version" "$driver_version"
 
       - name: Build AdGuard VPN CLI image
         id: build_adguard

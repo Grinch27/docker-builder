@@ -215,7 +215,13 @@ def validate_warp_adguard_contract(root):
     assert "APP_ADGUARDVPN_CLI_PASSWORD" in auth_script
     assert "print(device_url" not in auth_script
     assert "otp_selectors" in auth_script and "use password|password" in auth_script
+    assert "CHROME_BIN" in auth_script and "CHROMEDRIVER_PATH" in auth_script
+    assert "options.binary_location = chrome_binary" in auth_script
+    assert "Service(executable_path=chromedriver_path" in auth_script
+    assert "webdriver-session-failed" in auth_script
     assert "Prepare AdGuard device-code browser authentication" in workflow
+    assert "CHROMEWEBDRIVER" in workflow and "ChromeDriver major versions do not match" in workflow
+    assert "--dump-dom about:blank" in workflow
     assert "selenium>=4.29,<5" in workflow
     assert "steps.adguard_auth_runtime.outcome == 'success'" in workflow
     assert test_script.count("observe_container") == 3
