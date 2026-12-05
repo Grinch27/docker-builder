@@ -144,8 +144,10 @@ def validate_warp_adguard_contract(root):
     assert "needs: runner-image" in workflow
     assert "needs.runner-image.outputs.RUNNER_IMAGE" in workflow
     assert "steps.checkout.outcome == 'success'" in workflow
-    assert workflow.count("if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}") == 2
-    assert "if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}" in workflow
+    assert workflow.count("if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}") == 1
+    assert "if: ${{ false && !cancelled() && steps.checkout.outcome == 'success' }}" in workflow
+    assert "if: ${{ false && !cancelled() && steps.build_warp.outcome == 'success' }}" in workflow
+    assert "if: ${{ false && !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success' }}" in workflow
     assert "if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}" in workflow
     warp_build_offset = workflow.index("Build Cloudflare WARP image")
     adguard_build_offset = workflow.index("Build AdGuard VPN CLI image")

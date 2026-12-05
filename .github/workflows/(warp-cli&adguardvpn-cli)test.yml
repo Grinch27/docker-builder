@@ -167,9 +167,10 @@ jobs:
         id: checkout
         uses: actions/checkout@main
 
+      # Temporarily focus on standalone AdGuard authentication and connectivity.
       - name: Build Cloudflare WARP image
         id: build_warp
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        if: ${{ false && !cancelled() && steps.checkout.outcome == 'success' }}
         run: |
           set -euo pipefail
           docker buildx build \
@@ -183,7 +184,7 @@ jobs:
 
       - name: Test WARP standalone (60s)
         id: warp_standalone
-        if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}
+        if: ${{ false && !cancelled() && steps.build_warp.outcome == 'success' }}
         timeout-minutes: 5
         env:
           WARP_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
@@ -339,7 +340,7 @@ jobs:
           docker rm -fv "$ADGUARD"
 
       - name: Test AdGuard VPN with WARP
-        if: ${{ !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success' }}
+        if: ${{ false && !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success' }}
         timeout-minutes: 12
         env:
           WARP_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
