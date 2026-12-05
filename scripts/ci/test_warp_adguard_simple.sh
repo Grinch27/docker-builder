@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Requirements: independent 180-second startup tests, then ordinary/enhanced connectivity.
+# Requirements: one 60-second standalone observation immediately after each build; retain 180-second combined observations.
+# Reuse status and connectivity reporting for standalone and combined tests; ordinary tests reuse the AdGuard instance.
 # Unknown: auto-connect and release CLI runtime behavior; actual Runner result is required.
+# Authentication is separate from the observation window; follow-up: compare actual startup latency.
 # Risks: no raw auth/config/trace logs; only test containers are removed.
 set -euo pipefail
 export LC_ALL=C
@@ -104,12 +106,12 @@ authenticate_adguard() {
 
 warp_connected() {
   timeout 15s docker exec "$WARP" warp-cli --accept-tos status 2>/dev/null |
-    tr -d '\r' | grep -x 'Status update: Connected' >/dev/null
+    tr -d '\r' | grep -x 'Status update: Connected'
 }
 
 adguard_connected() {
   timeout 15s docker exec "$ADGUARD" adguardvpn-cli status 2>/dev/null |
-    tr -d '\r' | grep -x 'AdGuard Connected' >/dev/null
+    tr -d '\r' | grep -x 'AdGuard Connected'
 }
 
 warp_https() {
@@ -136,43 +138,53 @@ adguard_https() {
   printf '%s\n' 'AdGuard SOCKS HTTPS: HTTP 200, TLS verified'
 }
 
+observe_container() {
+  local container="$1" duration="$2"
+  printf '%s: observing for %ss\n' "$container" "$duration"
+  wait_container_alive "$container" "$duration"
+  running "$container"
+}
+
+verify_warp() {
+  observe_container "$WARP" "$1"
+  warp_connected
+  warp_https
+}
+
+observe_adguard() {
+  authenticate_adguard
+  observe_container "$ADGUARD" "$1"
+}
+
+verify_adguard_network() {
+  adguard_connected
+  adguard_https
+  adguard_connected
+}
+
 case ${1:-} in
   warp-standalone)
     compose up -d --no-deps warp
-    wait_container_alive "$WARP" 180
-    running "$WARP"
-    warp_connected
-    warp_https
+    verify_warp 60
     docker rm -fv "$WARP"
     ;;
   adguard-standalone)
     ADGUARD_NETWORK_MODE=bridge WARP_ENABLED=0 compose up -d --no-deps adguard
-    authenticate_adguard
-    wait_container_alive "$ADGUARD" 180
-    running "$ADGUARD"
+    observe_adguard 60
     # Keep this fresh instance for the next ordinary-network step.
     ;;
   without-warp)
-    adguard_connected
-    adguard_https
-    adguard_connected
+    verify_adguard_network
     docker rm -fv "$ADGUARD"
     ;;
   with-warp)
     compose up -d --no-deps warp
-    wait_container_alive "$WARP" 180
-    running "$WARP"
-    warp_connected
-    warp_https
+    verify_warp 180
     ADGUARD_NETWORK_MODE="container:$WARP" WARP_ENABLED=1 compose up -d --no-deps adguard
-    authenticate_adguard
-    wait_container_alive "$ADGUARD" 180
-    running "$ADGUARD"
-    adguard_connected
+    observe_adguard 180
     timeout 15s docker exec "$ADGUARD" adguardvpn-cli config show 2>/dev/null |
       grep -Ei '^[[:space:]]*outbound interface override:[[:space:]]*CloudflareWARP[[:space:]]*$' >/dev/null
-    adguard_https
-    adguard_connected
+    verify_adguard_network
     warp_connected
     ;;
   cleanup)

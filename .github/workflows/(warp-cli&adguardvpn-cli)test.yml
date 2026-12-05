@@ -88,6 +88,29 @@ jobs:
             --tag local/cloudflare-warp:test \
             application/cloudflare-warp
 
+      # DNSCrypt/Chrony are optional runner diagnostics, not prerequisites for VPN tests.
+      - name: Test WARP standalone (60s)
+        id: warp_standalone
+        if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}
+        timeout-minutes: 5
+        env: &vpn_secrets
+          APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
+          APP_WARP_CLI_CLIENT_ID: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
+          APP_WARP_CLI_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
+          APP_ADGUARDVPN_CLI_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
+          APP_ADGUARDVPN_CLI_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
+        run: bash scripts/ci/test_warp_adguard_simple.sh warp-standalone
+
+      - name: Prepare AdGuard device-code browser authentication
+        id: adguard_auth_runtime
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/adguard-auth-venv"
+          "$RUNNER_TEMP/adguard-auth-venv/bin/python" -m pip install --disable-pip-version-check 'selenium>=4.29,<5'
+          printf 'ADGUARD_AUTH_PYTHON=%s\n' "$RUNNER_TEMP/adguard-auth-venv/bin/python" >> "$GITHUB_ENV"
+
       - name: Build AdGuard VPN CLI image
         id: build_adguard
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
@@ -103,40 +126,7 @@ jobs:
             --tag local/adguardvpn-cli:test \
             application/adguardvpn-cli
 
-      - name: Verify DNSCrypt from Docker bridge
-        id: verify_dnscrypt
-        continue-on-error: true
-        if: >-
-          ${{ !cancelled() &&
-              steps.setup_dnscrypt.outcome == 'success' &&
-              steps.inspect_chrony.outcome == 'success' &&
-              (steps.build_warp.outcome == 'success' || steps.build_adguard.outcome == 'success') }}
-        run: bash scripts/ci/verify_dnscrypt_runner.sh
-
-      # DNSCrypt/Chrony are optional runner diagnostics, not prerequisites for VPN tests.
-      - name: Test WARP standalone (180s)
-        id: warp_standalone
-        if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}
-        timeout-minutes: 5
-        env: &vpn_secrets
-          APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
-          APP_WARP_CLI_CLIENT_ID: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
-          APP_WARP_CLI_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
-          APP_ADGUARDVPN_CLI_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
-          APP_ADGUARDVPN_CLI_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-        run: bash scripts/ci/test_warp_adguard_simple.sh warp-standalone
-
-      - name: Prepare AdGuard device-code browser authentication
-        id: adguard_auth_runtime
-        if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}
-        timeout-minutes: 5
-        run: |
-          set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/adguard-auth-venv"
-          "$RUNNER_TEMP/adguard-auth-venv/bin/python" -m pip install --disable-pip-version-check 'selenium>=4.29,<5'
-          printf 'ADGUARD_AUTH_PYTHON=%s\n' "$RUNNER_TEMP/adguard-auth-venv/bin/python" >> "$GITHUB_ENV"
-
-      - name: Test AdGuard VPN standalone (180s)
+      - name: Test AdGuard VPN standalone (60s)
         id: adguard_standalone
         if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' && steps.adguard_auth_runtime.outcome == 'success' }}
         timeout-minutes: 10
@@ -148,6 +138,16 @@ jobs:
         if: ${{ !cancelled() && steps.adguard_standalone.outcome == 'success' }}
         timeout-minutes: 2
         run: bash scripts/ci/test_warp_adguard_simple.sh without-warp
+
+      - name: Verify DNSCrypt from Docker bridge
+        id: verify_dnscrypt
+        continue-on-error: true
+        if: >-
+          ${{ !cancelled() &&
+              steps.setup_dnscrypt.outcome == 'success' &&
+              steps.inspect_chrony.outcome == 'success' &&
+              (steps.build_warp.outcome == 'success' || steps.build_adguard.outcome == 'success') }}
+        run: bash scripts/ci/verify_dnscrypt_runner.sh
 
       - name: Test AdGuard VPN with WARP
         id: adguard_with_warp
