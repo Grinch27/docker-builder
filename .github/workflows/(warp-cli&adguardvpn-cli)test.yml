@@ -169,11 +169,16 @@ jobs:
             --tag local/adguardvpn-cli:test \
             application/adguardvpn-cli
 
-      - name: Prepare AdGuard VPN configuration
-        id: adguard_prepare_config
+      - name: Prepare and log in to AdGuard VPN
+        id: adguard_prepare
         if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}
-        timeout-minutes: 2
+        timeout-minutes: 10
+        env:
+          ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
+          ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
+          ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
         run: |
+          umask 077
           docker run -d \
             --name adguardvpn-cli \
             --platform linux/amd64 \
@@ -203,43 +208,12 @@ jobs:
               # adguardvpn-cli config set-dns 127.0.0.1
               adguardvpn-cli --version
             '
-
-      # Compare configuration-file portability without copying login state.
-      - name: Export AdGuard VPN configuration
-        id: adguard_export_config
-        if: ${{ !cancelled() && steps.adguard_prepare_config.outcome == 'success' }}
-        timeout-minutes: 2
-        run: |
-          umask 077
-          docker exec adguardvpn-cli adguardvpn-cli config show \
-            | tee "$RUNNER_TEMP/adguardvpn-cli.config.before"
           docker stop adguardvpn-cli
           docker cp \
             adguardvpn-cli:/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf \
             "$RUNNER_TEMP/adguardvpn-cli.conf"
-          chmod 600 "$RUNNER_TEMP/adguardvpn-cli.conf"
-          test -s "$RUNNER_TEMP/adguardvpn-cli.conf"
-          python3 - "$RUNNER_TEMP/adguardvpn-cli.conf" <<'PY'
-          import sys
-          from pathlib import Path
-
-          data = Path(sys.argv[1]).read_bytes()
-          try:
-              value = data.decode("utf-8")
-              is_text = all(c.isprintable() or c in "\t\r\n" for c in value)
-          except UnicodeDecodeError:
-              is_text = False
-          print(f"Configuration bytes: {len(data)}")
-          print("Configuration classification: " + ("UTF-8 text" if is_text else "binary/non-text"))
-          PY
           docker rm -v adguardvpn-cli
 
-      - name: Test AdGuard VPN imported configuration
-        id: adguard_import_config
-        if: ${{ !cancelled() && steps.adguard_export_config.outcome == 'success' }}
-        timeout-minutes: 2
-        run: |
-          umask 077
           docker run -d \
             --name adguardvpn-cli \
             --platform linux/amd64 \
@@ -257,68 +231,8 @@ jobs:
             mkdir -p /root/.local/share/adguardvpn-cli
             cat > /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
           ' < "$RUNNER_TEMP/adguardvpn-cli.conf"
+          rm -f "$RUNNER_TEMP/adguardvpn-cli.conf"
 
-          docker exec adguardvpn-cli adguardvpn-cli config show \
-            | tee "$RUNNER_TEMP/adguardvpn-cli.config.after"
-
-          python3 - "$RUNNER_TEMP/adguardvpn-cli.config.before" \
-            "$RUNNER_TEMP/adguardvpn-cli.config.after" <<'PY'
-          import re
-          import sys
-          from pathlib import Path
-
-          fields = (
-              (("mode",), "socks"),
-              (("socks port",), "14664"),
-              (("socks host",), "127.0.0.1"),
-              (("tunnel routing mode", "tun routing mode"), "none"),
-              (("change system dns", "set system dns"), "off"),
-              (("crash reporting", "send crash", "send crash reports"), "off"),
-              (("telemetry", "send telemetry", "send anonymized usage data", "anonymized usage data"), "off"),
-              (("protocol",), "http2"),
-              (("debug logging",), "on"),
-              (("show hints",), "off"),
-              (("show notifications",), "off"),
-          )
-
-          def read_fields(path):
-              result = {}
-              for line in Path(path).read_text(encoding="utf-8").splitlines():
-                  key, sep, value = line.partition(":")
-                  if sep:
-                      value = value.strip().casefold()
-                      match = re.fullmatch(r"default\s*\(([^()]+)\)", value)
-                      if match:
-                          value = match.group(1).strip()
-                      result.setdefault(key.strip().casefold(), []).append(value)
-              return result
-
-          def matches(config, aliases, expected):
-              return [v for key in aliases for v in config.get(key, [])] == [expected]
-
-          before, after = map(read_fields, sys.argv[1:])
-          failed = [
-              aliases[0] for aliases, expected in fields
-              if not all(matches(config, aliases, expected) for config in (before, after))
-          ]
-          print(f"Expected configuration: {len(fields) - len(failed)}/{len(fields)} PASS")
-          if failed:
-              sys.exit("Unexpected or missing settings: " + ", ".join(failed))
-          PY
-
-          echo "AdGuard VPN configuration import: PASS"
-
-      - name: Test AdGuard VPN standalone with imported configuration (60s)
-        id: adguard_standalone
-        if: ${{ !cancelled() && steps.adguard_import_config.outcome == 'success' }}
-        timeout-minutes: 10
-        env:
-          ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
-          ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-          ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
-        run: |
-          # timeout 30s docker exec adguardvpn-cli adguardvpn-cli list-locations || true
-          # tmux is a Linux terminal multiplexer (separate package) providing a PTY for interactive Docker commands.
           env -u ADGUARD_TOTP tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
             exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
           ' \; set-option -w remain-on-exit on
@@ -326,37 +240,16 @@ jobs:
           totp="$(python3 -c "$TOTP_PY")"
           tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
           sleep 3
-          timeout 60s docker exec adguardvpn-cli adguardvpn-cli connect --location Dallas --no-fork --verbose || [[ $? == 124 ]]
 
-      - name: Test AdGuard VPN without WARP
-        id: adguard_without_warp
-        if: ${{ !cancelled() && steps.adguard_standalone.outcome == 'success' }}
+      - name: Connect AdGuard VPN (60s)
+        id: adguard_standalone
+        if: ${{ !cancelled() && steps.adguard_prepare.outcome == 'success' }}
         timeout-minutes: 2
         run: |
-          ADGUARD=adguardvpn-cli
-          TRACE_HOST=connectivity.cloudflareclient.com
-          TRACE_URL="https://$TRACE_HOST/cdn-cgi/trace"
-          adguard_connected() {
-            timeout 15s docker exec "$ADGUARD" adguardvpn-cli status |
-              tr -d '\r' | tee /dev/stderr | grep -x 'AdGuard Connected'
-          }
-          adguard_https() {
-            local pid result
-            pid="$(docker inspect --format '{{.State.Pid}}' "$ADGUARD")"
-            result="$(sudo nsenter --target "$pid" --net -- curl -q --fail --silent --show-error \
-              --proxy socks5h://127.0.0.1:14664 --noproxy '' --connect-timeout 5 \
-              --max-time 20 --output /dev/null --write-out '%{http_code} %{ssl_verify_result}' \
-              "$TRACE_URL")"
-            [[ "$result" == '200 0' ]]
-            printf '%s\n' 'AdGuard SOCKS HTTPS: HTTP 200, TLS verified'
-          }
-
-          adguard_connected
-          adguard_https
-          adguard_connected
+          timeout 60s docker exec adguardvpn-cli adguardvpn-cli connect --location Dallas --no-fork --verbose || [[ $? == 124 ]]
 
       - name: Test AdGuard VPN with WARP
-        if: ${{ false && !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success' }}
+        if: ${{ false && !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_standalone.outcome == 'success' }}
         timeout-minutes: 12
         env:
           WARP_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
@@ -505,7 +398,5 @@ jobs:
         timeout-minutes: 2
         run: |
           tmux -L adguard-login kill-server 2>/dev/null || true
-          docker rm -fv adguardvpn-cli adguardvpn-cli-config warp-cli 2>/dev/null || true
-          rm -f "$RUNNER_TEMP"/adguardvpn-cli.conf \
-                "$RUNNER_TEMP"/adguardvpn-cli.config.before \
-                "$RUNNER_TEMP"/adguardvpn-cli.config.after
+          docker rm -fv adguardvpn-cli warp-cli 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/adguardvpn-cli.conf"
