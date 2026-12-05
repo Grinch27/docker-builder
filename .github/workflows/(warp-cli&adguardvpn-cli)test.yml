@@ -84,13 +84,22 @@ jobs:
             application/adguardvpn-cli
 
       - name: Run two-container integration test
+        timeout-minutes: 5
         env:
           APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
           APP_WARP_CLI_CLIENT_ID: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
           APP_WARP_CLI_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
           APP_ADGUARDVPN_CLI_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
           APP_ADGUARDVPN_CLI_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-        run: bash scripts/ci/test_warp_adguard.sh
+        run: timeout --kill-after=12s 270s bash scripts/ci/test_warp_adguard.sh
+
+      - name: Cleanup integration containers
+        if: always()
+        run: |
+          timeout --kill-after=1s 8s docker compose \
+            --project-name warp-adguard-cli-test \
+            --file tests/integration/warp-adguard/compose.yml \
+            down --timeout 3 --remove-orphans --volumes || echo '::warning::Fallback container cleanup failed.'
 
       - name: Upload sanitized test result
         if: always()
@@ -100,11 +109,3 @@ jobs:
           path: ${{ runner.temp }}/warp-adguard-results/summary.json
           if-no-files-found: ignore
           retention-days: 7
-
-      - name: Cleanup integration containers
-        if: always()
-        run: |
-          docker compose \
-            --project-name warp-adguard-cli-test \
-            --file tests/integration/warp-adguard/compose.yml \
-            down --remove-orphans --volumes >/dev/null 2>&1 || true

@@ -2,7 +2,7 @@
 # Requirements: build/test only cloudflare-warp and adguardvpn-cli on linux/amd64.
 # Unknowns: GitHub-hosted TUN support and upstream AdGuard login compatibility require a real run.
 # Optimization: use the Runner's curl through nsenter; no curl, DNS, 3proxy or watchdog container.
-# Risks/verification: never print raw trace/config/logs; record only versions and sanitized outcomes.
+# Risks/verification: follow normal container logs; exclude raw authentication, credentials and trace/config output.
 set -euo pipefail
 export LC_ALL=C
 
@@ -25,9 +25,54 @@ bound_if=not-tested
 http_code=000
 tls_result=unknown
 elapsed=unknown
+log_pids=()
 
 compose() {
     docker compose --project-name "$PROJECT" --file "$COMPOSE_FILE" "$@"
+}
+
+start_logs() {
+    python3 -u - "$PROJECT" "$COMPOSE_FILE" "$1" <<'PY' &
+import os
+import re
+import signal
+import subprocess
+import sys
+
+project, compose_file, service = sys.argv[1:]
+values = tuple(value for name, value in os.environ.items()
+               if name.startswith(("APP_WARP_CLI_", "APP_ADGUARDVPN_CLI_")) and value)
+sensitive = re.compile(r"auth|token|password|passwd|secret|credential|cookie|private.?key|session.?id",
+                       re.IGNORECASE)
+with subprocess.Popen(
+    ["docker", "compose", "--project-name", project, "--file", compose_file,
+     "logs", "--follow", "--no-color", "--timestamps", service],
+    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    text=True, encoding="utf-8", errors="replace",
+) as process:
+    def stop(_signum, _frame):
+        if process.poll() is None:
+            process.terminate()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        for line in process.stdout:
+            line = line.rstrip("\r\n")
+            if sensitive.search(line) or any(value in line for value in values):
+                line = "[authentication-related line omitted]"
+            line = "".join(c if c.isprintable() or c == "\t" else " " for c in line)
+            print(f"[{service}] {line.replace('::', ': :')}", flush=True)
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+PY
+    log_pids+=("$!")
 }
 
 warp_connected() {
@@ -72,13 +117,19 @@ PY
 cleanup() {
     rc=$?
     trap - EXIT
-    if ! compose down --remove-orphans --volumes >/dev/null 2>&1; then
+    if ! timeout --kill-after=1s 8s docker compose --project-name "$PROJECT" --file "$COMPOSE_FILE" \
+        down --timeout 3 --remove-orphans --volumes; then
         printf '%s\n' '::warning::Integration container cleanup failed.' >&2
         if [[ "$rc" -eq 0 ]]; then
             stage=cleanup
             rc=1
         fi
     fi
+    local pid
+    for pid in "${log_pids[@]}"; do
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" || true
+    done
     if [[ "$rc" -eq 0 ]]; then result=PASS; else result=FAIL; fi
     if write_summary; then
         printf '%s\n' 'Sanitized result written to RUNNER_TEMP/warp-adguard-results/summary.json'
@@ -88,6 +139,7 @@ cleanup() {
     exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 124' TERM INT
 
 fail() {
     printf '::error::%s\n' "$1" >&2
@@ -95,6 +147,7 @@ fail() {
 }
 
 stage=runner-capabilities
+printf 'Stage: %s\n' "$stage"
 for tool in docker curl nsenter getent python3 sudo; do
     command -v "$tool" >/dev/null || fail "Required Runner tool is unavailable: $tool"
 done
@@ -103,6 +156,7 @@ docker compose version >/dev/null
 [[ -c /dev/net/tun ]] || fail 'GitHub Runner does not expose /dev/net/tun.'
 
 stage=compose-validation
+printf 'Stage: %s\n' "$stage"
 [[ -n "${APP_WARP_CLI_ORGANIZATION:-}" ]] || fail 'Required GitHub secret is missing: APP_WARP_CLI_ORGANIZATION.'
 [[ -n "${APP_WARP_CLI_CLIENT_ID:-}" ]] || fail 'Required GitHub secret is missing: APP_WARP_CLI_CLIENT_ID.'
 [[ -n "${APP_WARP_CLI_CLIENT_SECRET:-}" ]] || fail 'Required GitHub secret is missing: APP_WARP_CLI_CLIENT_SECRET.'
@@ -111,13 +165,16 @@ stage=compose-validation
 compose config --quiet
 
 stage=warp-start
-compose up -d warp >/dev/null
+printf 'Stage: %s\n' "$stage"
+compose up -d warp
+start_logs warp
 warp_id="$(compose ps -q warp)"
 [[ -n "$warp_id" ]] || fail 'WARP container was not created.'
 warp_pid="$(docker inspect --format '{{.State.Pid}}' "$warp_id")"
 [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]] || fail 'WARP container PID is unavailable.'
 
 stage=warp-registration
+printf 'Stage: %s\n' "$stage"
 registered=false
 for _ in $(seq 1 90); do
     if compose exec -T warp warp-cli --accept-tos registration show 2>/dev/null |
@@ -130,6 +187,7 @@ done
 [[ "$registered" == true ]] || fail 'WARP service-token registration did not complete.'
 
 stage=warp-connect
+printf 'Stage: %s\n' "$stage"
 compose exec -T warp warp-cli --accept-tos connect >/dev/null 2>&1 ||
     fail 'warp-cli connect returned a failure.'
 warp_state=unknown
@@ -147,6 +205,7 @@ warp_version="$(compose exec -T warp warp-cli --version 2>/dev/null | awk 'NR ==
 [[ -n "$warp_version" ]] || fail 'Could not read warp-cli version.'
 
 stage=warp-data-plane
+printf 'Stage: %s\n' "$stage"
 trace_host=connectivity.cloudflareclient.com
 trace_url="https://$trace_host/cdn-cgi/trace"
 trace_ip="$(getent ahostsv4 "$trace_host" | awk 'NR == 1 {print $1; exit}')"
@@ -161,7 +220,9 @@ unset direct_trace
 [[ "$warp_direct" == on ]] || fail 'WARP direct data plane did not report warp=on.'
 
 stage=adguard-start
-compose up -d adguard >/dev/null
+printf 'Stage: %s\n' "$stage"
+compose up -d adguard
+start_logs adguard
 adguard_state=unknown
 for _ in $(seq 1 180); do
     if adguard_connected; then
@@ -176,6 +237,7 @@ adguard_version="$(compose exec -T adguard adguardvpn-cli --version 2>/dev/null 
 [[ -n "$adguard_version" ]] || fail 'Could not read adguardvpn-cli version.'
 
 stage=adguard-binding
+printf 'Stage: %s\n' "$stage"
 bound_if="$(compose exec -T adguard adguardvpn-cli config show 2>/dev/null |
     awk -F: 'tolower($1) ~ /outbound interface override/ {
         sub(/^[[:space:]]+/, "", $2)
@@ -189,6 +251,7 @@ compose exec -T adguard /bin/sh -ec \
     fail 'AdGuard SOCKS listener 127.0.0.1:14664 is not listening.'
 
 stage=adguard-data-plane
+printf 'Stage: %s\n' "$stage"
 probe_output="$(sudo nsenter --target "$warp_pid" --net -- curl -q \
     --proxy socks5h://127.0.0.1:14664 --noproxy '' \
     --proto '=https' --connect-timeout 5 --max-time 20 \
@@ -204,5 +267,6 @@ warp_connected || fail 'WARP left Connected or status query failed during AdGuar
 adguard_connected || fail 'AdGuard VPN left Connected or status query failed during SOCKS validation.'
 
 stage=complete
+printf 'Stage: %s\n' "$stage"
 printf 'WARP=%s AdGuard=%s WARP-direct=%s AdGuard-SOCKS-HTTP=%s TLS=%s elapsed=%ss\n' \
     "$warp_version" "$adguard_version" "$warp_direct" "$http_code" "$tls_result" "$elapsed"

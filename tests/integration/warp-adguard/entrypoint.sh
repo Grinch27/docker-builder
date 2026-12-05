@@ -95,7 +95,12 @@ start_adguard() {
     adguardvpn-cli config set-show-notifications off
     adguardvpn-cli config set-bound-if-override CloudflareWARP
 
-    adguardvpn-cli login -u "$username" -p "$password"
+    printf '%s\n' 'AdGuard CLI login started.'
+    if ! adguardvpn-cli login -u "$username" -p "$password" >/dev/null 2>&1; then
+        printf '%s\n' 'AdGuard CLI login failed.' >&2
+        exit 1
+    fi
+    printf '%s\n' 'AdGuard CLI login succeeded.'
     unset username password
     exec adguardvpn-cli connect --location "${ADGUARD_LOCATION:-Dallas}" --no-fork
 }
