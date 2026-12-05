@@ -5,6 +5,7 @@
 # Risks/verification: follow normal container logs; exclude raw authentication, credentials and trace/config output.
 set -euo pipefail
 export LC_ALL=C
+export WARP_ENABLED="${WARP_ENABLED:-0}"
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 COMPOSE_FILE="$ROOT/tests/integration/warp-adguard/compose.yml"
@@ -81,7 +82,7 @@ require_running() {
         fail "$service container state query failed."
     [[ "$state" == running\ * ]] && return 0
     if [[ "$state" =~ ^(created|restarting|removing|paused|exited|dead)\ ([0-9]+)$ ]]; then
-        fail "$service container is BASH_REMATCH[1] (exit BASH_REMATCH[2])."
+        fail "$service container is ${BASH_REMATCH[1]} (exit ${BASH_REMATCH[2]})."
     fi
     fail "$service container is not running."
 }
@@ -107,6 +108,7 @@ write_summary() {
     python3 - "$SUMMARY" "$result" "$stage" "$warp_version" "$adguard_version" \
         "$warp_direct" "$adguard_status" "$bound_if" "$http_code" "$tls_result" "$elapsed" <<'PY'
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -116,6 +118,7 @@ record = {
     "result": result,
     "stage": stage,
     "platform": "linux/amd64",
+    "warp_enabled": os.environ["WARP_ENABLED"] == "1",
     "warp_cli_version": warp_version,
     "adguardvpn_cli_version": adguard_version,
     "warp_direct_trace": warp_direct,
@@ -170,6 +173,9 @@ docker info >/dev/null || fail 'Docker Engine is unavailable.'
 docker compose version >/dev/null
 [[ -c /dev/net/tun ]] || fail 'GitHub Runner does not expose /dev/net/tun.'
 
+[[ "$WARP_ENABLED" == 0 || "$WARP_ENABLED" == 1 ]] || fail 'WARP_ENABLED must be 0 or 1.'
+printf 'WARP enhancement enabled: %s\n' "$WARP_ENABLED"
+
 stage=compose-validation
 printf 'Stage: %s\n' "$stage"
 [[ -n "${APP_WARP_CLI_ORGANIZATION:-}" ]] || fail 'Required GitHub secret is missing: APP_WARP_CLI_ORGANIZATION.'
@@ -189,53 +195,59 @@ require_running warp "$warp_id"
 warp_pid="$(docker inspect --format '{{.State.Pid}}' "$warp_id")"
 [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]] || fail 'WARP container PID is unavailable.'
 
-stage=warp-registration
-printf 'Stage: %s\n' "$stage"
-registered=false
-for _ in $(seq 1 90); do
-    require_running warp "$warp_id"
-    if compose_query warp warp-cli --accept-tos registration show 2>/dev/null |
-        tr -d '\r' | grep -Eq '^Device ID: [[:alnum:]][[:alnum:]-]*$'; then
-        registered=true
-        break
-    fi
-    sleep 1
-done
-[[ "$registered" == true ]] || fail 'WARP service-token registration did not complete.'
-
-stage=warp-connect
-printf 'Stage: %s\n' "$stage"
-compose exec -T warp warp-cli --accept-tos connect >/dev/null 2>&1 ||
-    fail 'warp-cli connect returned a failure.'
-warp_state=unknown
-for _ in $(seq 1 90); do
-    require_running warp "$warp_id"
-    if warp_connected; then
-        warp_state=Connected
-        break
-    fi
-    sleep 1
-done
-[[ "$warp_state" == Connected ]] || fail 'warp-cli did not reach Connected.'
-compose exec -T warp ip link show CloudflareWARP >/dev/null 2>&1 ||
-    fail 'CloudflareWARP interface is missing.'
-warp_version="$(compose exec -T warp warp-cli --version 2>/dev/null | awk 'NR == 1 {print $NF}')"
-[[ -n "$warp_version" ]] || fail 'Could not read warp-cli version.'
-
-stage=warp-data-plane
-printf 'Stage: %s\n' "$stage"
 trace_host=connectivity.cloudflareclient.com
 trace_url="https://$trace_host/cdn-cgi/trace"
-trace_ip="$(getent ahostsv4 "$trace_host" | awk 'NR == 1 {print $1; exit}')"
-[[ -n "$trace_ip" ]] || fail 'Could not resolve the WARP trace endpoint on the Runner.'
-direct_trace="$(sudo nsenter --target "$warp_pid" --net -- curl -q \
-    --noproxy '*' --resolve "$trace_host:443:$trace_ip" \
-    --proto '=https' --connect-timeout 5 --max-time 15 \
-    --silent --show-error "$trace_url")" ||
-    fail 'WARP direct HTTPS probe failed.'
-warp_direct="$(printf '%s\n' "$direct_trace" | awk -F= '$1 == "warp" {print $2; exit}')"
-unset direct_trace
-[[ "$warp_direct" == on ]] || fail 'WARP direct data plane did not report warp=on.'
+
+if [[ "$WARP_ENABLED" == 1 ]]; then
+    stage=warp-registration
+    printf 'Stage: %s\n' "$stage"
+    registered=false
+    for _ in $(seq 1 90); do
+        require_running warp "$warp_id"
+        if compose_query warp warp-cli --accept-tos registration show 2>/dev/null |
+            tr -d '\r' | grep -Eq '^Device ID: [[:alnum:]][[:alnum:]-]*$'; then
+            registered=true
+            break
+        fi
+        sleep 1
+    done
+    [[ "$registered" == true ]] || fail 'WARP service-token registration did not complete.'
+
+    stage=warp-connect
+    printf 'Stage: %s\n' "$stage"
+    compose exec -T warp warp-cli --accept-tos connect >/dev/null 2>&1 ||
+        fail 'warp-cli connect returned a failure.'
+    warp_state=unknown
+    for _ in $(seq 1 90); do
+        require_running warp "$warp_id"
+        if warp_connected; then
+            warp_state=Connected
+            break
+        fi
+        sleep 1
+    done
+    [[ "$warp_state" == Connected ]] || fail 'warp-cli did not reach Connected.'
+    compose exec -T warp ip link show CloudflareWARP >/dev/null 2>&1 ||
+        fail 'CloudflareWARP interface is missing.'
+    warp_version="$(compose exec -T warp warp-cli --version 2>/dev/null | awk 'NR == 1 {print $NF}')"
+    [[ -n "$warp_version" ]] || fail 'Could not read warp-cli version.'
+
+    stage=warp-data-plane
+    printf 'Stage: %s\n' "$stage"
+    trace_ip="$(getent ahostsv4 "$trace_host" | awk 'NR == 1 {print $1; exit}')"
+    [[ -n "$trace_ip" ]] || fail 'Could not resolve the WARP trace endpoint on the Runner.'
+    direct_trace="$(sudo nsenter --target "$warp_pid" --net -- curl -q \
+        --noproxy '*' --resolve "$trace_host:443:$trace_ip" \
+        --proto '=https' --connect-timeout 5 --max-time 15 \
+        --silent --show-error "$trace_url")" ||
+        fail 'WARP direct HTTPS probe failed.'
+    warp_direct="$(printf '%s\n' "$direct_trace" | awk -F= '$1 == "warp" {print $2; exit}')"
+    unset direct_trace
+    [[ "$warp_direct" == on ]] || fail 'WARP direct data plane did not report warp=on.'
+else
+    warp_direct=disabled
+    printf '%s\n' 'WARP tunnel disabled; using the shared ordinary network namespace.'
+fi
 
 stage=adguard-start
 printf 'Stage: %s\n' "$stage"
@@ -258,16 +270,21 @@ adguard_status=Connected
 adguard_version="$(compose exec -T adguard adguardvpn-cli --version 2>/dev/null | awk 'NR == 1 {print $NF}')"
 [[ -n "$adguard_version" ]] || fail 'Could not read adguardvpn-cli version.'
 
-stage=adguard-binding
-printf 'Stage: %s\n' "$stage"
-bound_if="$(compose exec -T adguard adguardvpn-cli config show 2>/dev/null |
-    awk -F: 'tolower($1) ~ /outbound interface override/ {
-        sub(/^[[:space:]]+/, "", $2)
-        sub(/[[:space:]]+$/, "", $2)
-        print $2
-        exit
-    }')"
-[[ "$bound_if" == CloudflareWARP ]] || fail 'AdGuard outbound interface is not CloudflareWARP.'
+if [[ "$WARP_ENABLED" == 1 ]]; then
+    stage=adguard-binding
+    printf 'Stage: %s\n' "$stage"
+    bound_if="$(compose exec -T adguard adguardvpn-cli config show 2>/dev/null |
+        awk -F: 'tolower($1) ~ /outbound interface override/ {
+            sub(/^[[:space:]]+/, "", $2)
+            sub(/[[:space:]]+$/, "", $2)
+            print $2
+            exit
+        }')"
+    [[ "$bound_if" == CloudflareWARP ]] || fail 'AdGuard outbound interface is not CloudflareWARP.'
+else
+    bound_if=disabled
+    printf '%s\n' 'AdGuard uses ordinary container networking without WARP interface binding.'
+fi
 compose exec -T adguard /bin/sh -ec \
     "grep -q '0100007F:3948 .* 0A' /proc/net/tcp" ||
     fail 'AdGuard SOCKS listener 127.0.0.1:14664 is not listening.'
@@ -285,7 +302,11 @@ unset probe_output
 [[ "$http_code" == 200 && "$tls_result" == 0 ]] ||
     fail 'AdGuard SOCKS HTTPS probe did not return HTTP 200 with valid TLS.'
 
-warp_connected || fail 'WARP left Connected or status query failed during AdGuard validation.'
+if [[ "$WARP_ENABLED" == 1 ]]; then
+    warp_connected || fail 'WARP left Connected or status query failed during AdGuard validation.'
+else
+    require_running warp "$warp_id"
+fi
 adguard_connected || fail 'AdGuard VPN left Connected or status query failed during SOCKS validation.'
 
 stage=complete

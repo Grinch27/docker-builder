@@ -3,6 +3,8 @@ name: warp-adguard-cli-test
 services:
   warp:
     image: local/cloudflare-warp:test
+    environment:
+      WARP_ENABLED: "${WARP_ENABLED:-0}"
     platform: linux/amd64
     cap_drop:
       - ALL
@@ -32,6 +34,8 @@ services:
 
   adguard:
     image: local/adguardvpn-cli:test
+    environment:
+      WARP_ENABLED: "${WARP_ENABLED:-0}"
     platform: linux/amd64
     network_mode: service:warp
     depends_on:

@@ -146,6 +146,12 @@ def validate_warp_adguard_contract(root):
         assert old not in entrypoint
     assert 'adguardvpn-cli login -u "$username" -p "$password"' in entrypoint
     assert "set-bound-if-override CloudflareWARP" in entrypoint
+    assert 'WARP_ENABLED: "0"' in workflow
+    assert compose.count('WARP_ENABLED: "${WARP_ENABLED:-0}"') == 2
+    assert 'if [ "${WARP_ENABLED:-0}" = 0 ]; then' in entrypoint
+    assert "exec sleep infinity" in entrypoint
+    assert 'if [ "${WARP_ENABLED:-0}" = 1 ]; then' in entrypoint
+    assert "warp_direct=disabled" in test_script and "bound_if=disabled" in test_script
     assert "set-dns " not in entrypoint
     assert "socks5h://127.0.0.1:14664" in test_script
     assert "nsenter" in test_script and "warp=on" in test_script

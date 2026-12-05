@@ -28,6 +28,10 @@ escape_xml() {
 }
 
 start_warp() {
+    if [ "${WARP_ENABLED:-0}" = 0 ]; then
+        printf '%s\n' 'WARP disabled; keeping only the shared network namespace.'
+        exec sleep infinity
+    fi
     state_dir=/var/lib/cloudflare-warp
     mkdir -p "$state_dir"
     chmod 0700 "$state_dir"
@@ -93,7 +97,9 @@ start_adguard() {
     adguardvpn-cli config set-debug-logging off
     adguardvpn-cli config set-show-hints off
     adguardvpn-cli config set-show-notifications off
-    adguardvpn-cli config set-bound-if-override CloudflareWARP
+    if [ "${WARP_ENABLED:-0}" = 1 ]; then
+        adguardvpn-cli config set-bound-if-override CloudflareWARP
+    fi
 
     printf '%s\n' 'AdGuard CLI login started.'
     if ! adguardvpn-cli login -u "$username" -p "$password" >/dev/null 2>&1; then

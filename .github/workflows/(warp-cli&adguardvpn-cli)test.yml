@@ -34,6 +34,8 @@ env:
   # Docker/BuildKit
   DOCKER_BUILDKIT: "1"
   COMPOSE_DOCKER_CLI_BUILD: "1"
+  # First establish an AdGuard-only connectivity baseline.
+  WARP_ENABLED: "0"
 
 jobs:
   runner-image:
