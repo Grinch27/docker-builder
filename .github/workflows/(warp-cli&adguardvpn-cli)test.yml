@@ -197,42 +197,6 @@ jobs:
             --tag local/cloudflare-warp:latest \
             application/cloudflare-warp
 
-      - name: Compare WARP GUI and headless images
-        if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}
-        timeout-minutes: 10
-        run: |
-          git fetch --no-tags --depth=1 origin 1f42ad118eed20a2223bc94fee856a0297cce2e3
-          git show 1f42ad118eed20a2223bc94fee856a0297cce2e3:application/cloudflare-warp/latest.Dockerfile \
-            > "$RUNNER_TEMP/cloudflare-warp-baseline.Dockerfile"
-          docker buildx build \
-            --platform linux/amd64 \
-            --pull \
-            --load \
-            --file "$RUNNER_TEMP/cloudflare-warp-baseline.Dockerfile" \
-            --build-arg base_image="${{ steps.build_warp.outputs.base_image }}" \
-            --tag local/cloudflare-warp:gui-baseline \
-            application/cloudflare-warp
-
-          gui_size="$(docker image inspect --format '{{.Size}}' local/cloudflare-warp:gui-baseline)"
-          mesh_size="$(docker image inspect --format '{{.Size}}' local/cloudflare-warp:latest)"
-          gui_count="$(docker run --rm --entrypoint dpkg-query local/cloudflare-warp:gui-baseline -W -f='${db:Status-Status}\n' | grep -cx installed)"
-          mesh_count="$(docker run --rm --entrypoint dpkg-query local/cloudflare-warp:latest -W -f='${db:Status-Status}\n' | grep -cx installed)"
-          gui_version="$(docker run --rm --entrypoint dpkg-query local/cloudflare-warp:gui-baseline -W -f='${Version}' cloudflare-warp)"
-          mesh_version="$(docker run --rm --entrypoint dpkg-query local/cloudflare-warp:latest -W -f='${Version}' cloudflare-mesh)"
-          {
-            echo '### Cloudflare One Client image comparison (linux/amd64)'
-            echo '| Package | Version | Image size (bytes) | Installed Debian packages |'
-            echo '|---|---|---:|---:|'
-            printf '| cloudflare-warp | %s | %s | %s |\n' "$gui_version" "$gui_size" "$gui_count"
-            printf '| cloudflare-mesh | %s | %s | %s |\n' "$mesh_version" "$mesh_size" "$mesh_count"
-            printf '\nSize reduction: %s bytes; installed package reduction: %s.\n' \
-              "$((gui_size - mesh_size))" "$((gui_count - mesh_count))"
-            if [[ "$gui_version" != "$mesh_version" ]]; then
-              echo 'Note: package versions differ; reduction is an observed build difference, not an isolated GUI-only delta.'
-            fi
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-          docker image rm local/cloudflare-warp:gui-baseline
-
       - name: Test WARP standalone (60s)
         id: warp_standalone
         if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}
@@ -305,8 +269,9 @@ jobs:
 
       - name: Test AdGuard VPN with WARP
         if: ${{ !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_standalone.outcome == 'success' }}
-        timeout-minutes: 12
+        timeout-minutes: 20
         run: |
+          set -euo pipefail
           warp_status() {
             timeout 10s docker exec warp-cli warp-cli --accept-tos status |
               tr -d '\r' | grep -Fx "Status update: $1"
@@ -334,7 +299,7 @@ jobs:
             printf '%s\n' 'AdGuard SOCKS HTTPS: HTTP 200, TLS verified'
           }
 
-          test_adguard() {
+          start_adguard() {
             docker run -d \
               --name adguardvpn-cli \
               --platform linux/amd64 \
@@ -353,12 +318,13 @@ jobs:
                 adguardvpn-cli config set-bound-if-override "$1"
                 exec adguardvpn-cli connect --location Dallas --no-fork --verbose
               ' sh "$1"
+          }
+
+          test_adguard() {
+            start_adguard "$1"
             timeout -k 3s 60s docker logs -ft adguardvpn-cli || [[ $? == 124 ]]
             [[ "$(docker inspect --format '{{.State.Running}}' adguardvpn-cli)" == true ]]
             adguard_https
-            if [[ "$2" == yes ]]; then
-              docker exec adguardvpn-cli adguardvpn-cli logout || true
-            fi
             docker rm -fv adguardvpn-cli
           }
 
@@ -422,7 +388,7 @@ jobs:
           warp_https 'warp=off'
 
           echo 'WARP OFF: Connect AdGuard VPN (60s)'
-          test_adguard "" no
+          test_adguard ""
           warp_status Disconnected
 
           docker exec warp-cli warp-cli --accept-tos connect
@@ -432,9 +398,261 @@ jobs:
           warp_https 'warp=(on|plus)'
 
           echo 'WARP ON: Connect AdGuard VPN (60s)'
-          test_adguard CloudflareWARP yes
+          test_adguard CloudflareWARP
           warp_status Connected
-          docker rm -fv warp-cli
+
+          # Research: automatic routing, same-PID recovery, and bounded performance.
+          # T2 uses daemon log timestamps; T1/T3/T4 use the runner monotonic clock.
+          # Unknown: interface choice without binding, reconnect behavior, and production deadlines.
+          # Do not restart AdGuard to hide a failed transition or install container packages.
+          tick() {
+            python3 -c 'import time; print(time.monotonic_ns() // 1000000)'
+          }
+
+          net() {
+            sudo nsenter --target "$adguard_pid" --net -- "$@"
+          }
+
+          socks() {
+            net curl -q -fsS --proxy socks5h://127.0.0.1:14664 --noproxy '' "$@"
+          }
+
+          assert_pid() {
+            [[ "$(docker inspect --format '{{.State.Pid}} {{.State.Running}}' adguardvpn-cli)" == "$adguard_pid true" ]]
+            [[ "$(docker inspect --format '{{.State.Pid}} {{.State.Running}}' warp-cli)" == "$warp_pid true" ]]
+          }
+
+          snapshot() {
+            echo "=== $1: network and resolver ==="
+            assert_pid
+            net ip -brief address
+            net ip link show
+            net ip rule show
+            net ip -6 rule show
+            net ip route show table all
+            net ip -6 route show table all
+            for container in warp-cli adguardvpn-cli; do
+              echo "$container resolv.conf:"
+              docker exec "$container" cat /etc/resolv.conf
+            done
+            net ss -tin
+            docker logs adguardvpn-cli 2>&1 |
+              grep -E 'Outbound interface override:|VPNCORE pinger_handler:.*Using endpoint:|VPN_DNS_RESOLVER on_dns_updated:|VPNCORE raise_state:' |
+              tail -n 20 || true
+          }
+
+          verify_warp_path() {
+            local endpoint selected capture capture_pid route
+            selected="$(docker logs adguardvpn-cli 2>&1 | grep 'VPNCORE pinger_handler:.*Using endpoint:' | tail -n 1)"
+            endpoint="$(printf '%s\n' "$selected" | sed -nE 's/.*address=\[?([^], ]+)\]?:443,.*/\1/p')"
+            [[ -n "$endpoint" ]]
+            echo "Selected AdGuard endpoint: $endpoint"
+            route="$(net ip route get "$endpoint")"
+            printf '%s\n' "$route"
+            net ss -tn
+            # Observe actual AdGuard endpoint packets on the WARP interface.
+            # tcpdump is a runner tool, not an image dependency.
+            command -v tcpdump >/dev/null || { echo 'Automatic path unverified: runner tcpdump missing'; return 1; }
+            capture="$RUNNER_TEMP/warp-endpoint-packet.txt"
+            timeout 10s sudo nsenter --target "$adguard_pid" --net -- \
+              tcpdump -nn -i CloudflareWARP -c 1 "tcp and dst host $endpoint and dst port 443" > "$capture" 2>&1 &
+            capture_pid=$!
+            sleep 1
+            if ! adguard_https; then
+              wait "$capture_pid" || true
+              return 1
+            fi
+            wait "$capture_pid"
+            cat "$capture"
+            echo 'AdGuard endpoint traffic observed on CloudflareWARP'
+          }
+
+          warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli)"
+          trace_ip="$(timeout 15s getent ahostsv4 connectivity.cloudflareclient.com | awk 'NR == 1 {print $1; exit}')"
+          [[ -n "$trace_ip" ]]
+
+          echo 'WARP ON: automatic outbound interface'
+          start_adguard ""
+          timeout -k 3s 60s docker logs -ft adguardvpn-cli || [[ $? == 124 ]]
+          adguard_pid="$(docker inspect --format '{{.State.Pid}}' adguardvpn-cli)"
+          assert_pid
+          adguard_https
+          warp_status Connected
+          snapshot 'ON automatic'
+          verify_warp_path
+          docker rm -fv adguardvpn-cli
+
+          # Establish a fresh OFF baseline once; preserve both PIDs thereafter.
+          docker exec warp-cli warp-cli --accept-tos disconnect
+          for attempt in {1..30}; do
+            if warp_status Disconnected && warp_https 'warp=off'; then break; fi
+            sleep 1
+          done
+          warp_status Disconnected
+          warp_https 'warp=off'
+          start_adguard ""
+          timeout -k 3s 60s docker logs -ft adguardvpn-cli || [[ $? == 124 ]]
+          adguard_pid="$(docker inspect --format '{{.State.Pid}}' adguardvpn-cli)"
+          assert_pid
+          adguard_https
+          snapshot 'OFF baseline'
+
+          samples="$RUNNER_TEMP/adguard-hot-switch.tsv"
+          : > "$samples"
+          sample_https() {
+            local begin end result rc
+            while :; do
+              begin="$(tick)"
+              rc=0
+              result="$(socks --connect-timeout 1 --max-time 3 --output /dev/null \
+                --write-out '%{http_code} %{ssl_verify_result}' \
+                https://connectivity.cloudflareclient.com/cdn-cgi/trace 2>/dev/null)" || rc=$?
+              end="$(tick)"
+              if [[ "$rc" == 0 && "$result" == '200 0' ]]; then
+                printf '%s\t%s\tOK\n' "$begin" "$end"
+              else
+                printf '%s\t%s\tFAIL\n' "$begin" "$end"
+              fi
+              sleep 0.2
+            done
+          }
+
+          ready_trace() {
+            net curl -q -fsS --noproxy '*' \
+              --resolve "connectivity.cloudflareclient.com:443:$trace_ip" \
+              --connect-timeout 1 --max-time 2 \
+              https://connectivity.cloudflareclient.com/cdn-cgi/trace | grep -Ex "$1"
+          }
+
+          switch_warp() {
+            local operation="$1" expected="$2" trace="$3"
+            local t0 t1 t3 t4 deadline wall event
+            wall="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+            t0="$(tick)"
+            timeout 10s docker exec warp-cli warp-cli --accept-tos "$operation"
+            t1="$(tick)"
+            deadline=$((t0 + 30000))
+            while :; do
+              assert_pid
+              if timeout 2s docker exec warp-cli warp-cli --accept-tos status |
+                tr -d '\r' | grep -Fx "Status update: $expected" && ready_trace "$trace"; then
+                t3="$(tick)"
+                break
+              fi
+              if (( $(tick) >= deadline )); then
+                echo "$operation: WARP readiness timeout"; return 1
+              fi
+              sleep 0.2
+            done
+            echo "$operation T0_monotonic_ms=$t0 T1_ms=$((t1-t0)) T3_ms=$((t3-t0))"
+            if [[ "$operation" == connect ]]; then
+              event="$(docker logs --since "$wall" warp-cli 2>&1 | grep -m1 'warp_connection::tunnel: Connected to' || true)"
+              if [[ -n "$event" ]]; then
+                printf '%s\n' "$event" | python3 -c '
+          import datetime
+          import re
+          import sys
+          line = re.sub(r"\x1b\[[0-9;]*m", "", sys.stdin.read())
+          event = re.search(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", line)
+          if event:
+              parse = lambda value: datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+              print(f"T2_approx_ms={(parse(event.group())-parse(sys.argv[1])).total_seconds()*1000:.1f}")
+          else:
+              print("T2 unavailable")
+          ' "$wall"
+              else
+                echo 'T2 unavailable: tunnel event missing'
+              fi
+            fi
+            # Three consecutive successful requests started after T3, not a
+            # pre-switch response still in flight. First success is T4.
+            deadline=$((t3 + 30000))
+            while :; do
+              assert_pid
+              t4="$(awk -F '\t' -v since="$t3" '
+                $1 >= since && $3 == "OK" {if (++n == 1) first=$2; if (n == 3) {print first; exit}}
+                $1 >= since && $3 != "OK" {n=0}
+              ' "$samples")"
+              if [[ -n "$t4" ]]; then break; fi
+              if (( $(tick) >= deadline )); then
+                echo "$operation: SOCKS recovery timeout"; return 1
+              fi
+              sleep 0.2
+            done
+            echo "$operation T4_ms=$((t4-t0)) T4_after_T3_ms=$((t4-t3))"
+            awk -F '\t' -v start="$t0" -v end="$t4" '$1 >= start && $1 <= end' "$samples"
+            sleep 10
+            assert_pid
+            adguard_https
+          }
+
+          sample_https >> "$samples" &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true; cat "$samples"' EXIT
+          sleep 3
+          echo '=== same-PID OFF -> ON ==='
+          switch_warp connect Connected 'warp=(on|plus)'
+          snapshot 'ON hot'
+          verify_warp_path
+          echo '=== same-PID ON -> OFF ==='
+          switch_warp disconnect Disconnected 'warp=off'
+          snapshot 'OFF recovered'
+          kill "$sampler" 2>/dev/null || true
+          wait "$sampler" 2>/dev/null || true
+          trap - EXIT
+          cat "$samples"
+          assert_pid
+
+          # Only after successful automatic routing and hot switching:
+          # bounded same-target throughput and a single long transfer.
+          throughput() {
+            echo "=== $1 throughput ==="
+            for attempt in {1..3}; do
+              socks --connect-timeout 5 --max-time 30 --output /dev/null \
+                --write-out 'code=%{http_code} bytes=%{size_download} speed_Bps=%{speed_download} ttfb_s=%{time_starttransfer} total_s=%{time_total}\n' \
+                'https://speed.cloudflare.com/__down?bytes=5000000'
+            done
+            net ss -tin
+          }
+
+          throughput OFF
+          long_file="$RUNNER_TEMP/adguard-long-download.bin"
+          long_result="$RUNNER_TEMP/adguard-long-download.txt"
+          socks --connect-timeout 5 --max-time 45 --limit-rate 128k \
+            --output "$long_file" \
+            --write-out 'code=%{http_code} bytes=%{size_download} total_s=%{time_total}\n' \
+            'https://speed.cloudflare.com/__down?bytes=2000000' > "$long_result" &
+          long_pid=$!
+          for attempt in {1..50}; do
+            if [[ -s "$long_file" ]]; then break; fi
+            if ! kill -0 "$long_pid" 2>/dev/null; then break; fi
+            sleep 0.2
+          done
+          if [[ -s "$long_file" ]] && kill -0 "$long_pid" 2>/dev/null; then
+            docker exec warp-cli warp-cli --accept-tos connect
+            long_rc=0
+            wait "$long_pid" || long_rc=$?
+            echo "Long transfer across OFF -> ON: rc=$long_rc bytes=$(stat -c %s "$long_file")"
+            cat "$long_result"
+          else
+            wait "$long_pid" || true
+            echo 'Long transfer not established before switch; result inconclusive'
+            docker exec warp-cli warp-cli --accept-tos connect
+          fi
+          for attempt in {1..30}; do
+            if warp_status Connected && warp_https 'warp=(on|plus)'; then break; fi
+            sleep 1
+          done
+          warp_status Connected
+          warp_https 'warp=(on|plus)'
+          assert_pid
+          adguard_https
+          verify_warp_path
+          snapshot 'ON performance'
+          throughput ON
+          rm -f "$long_file" "$long_result"
+          docker exec adguardvpn-cli adguardvpn-cli logout || true
+          docker rm -fv adguardvpn-cli warp-cli
 
       - name: Cleanup integration containers
         if: always()
