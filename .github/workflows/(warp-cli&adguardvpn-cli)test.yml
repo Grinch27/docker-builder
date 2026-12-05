@@ -169,24 +169,21 @@ jobs:
             --tag local/adguardvpn-cli:test \
             application/adguardvpn-cli
 
-      - name: Test AdGuard VPN standalone (60s)
-        id: adguard_standalone
+      - name: Prepare AdGuard VPN configuration
+        id: adguard_prepare_config
         if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}
-        timeout-minutes: 10
-        env:
-          ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
-          ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-          ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
+        timeout-minutes: 2
         run: |
           docker run -d \
             --name adguardvpn-cli \
             --platform linux/amd64 \
             --network bridge \
+            --hostname adguardvpn-cli \
+            --mac-address 02:42:ac:11:00:64 \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
             --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
-            --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:test -c 'exec sleep infinity'
           docker exec adguardvpn-cli /bin/sh -euxc '
@@ -204,9 +201,72 @@ jobs:
               adguardvpn-cli config set-show-hints off
               adguardvpn-cli config set-show-notifications off
               # adguardvpn-cli config set-dns 127.0.0.1
-              adguardvpn-cli logout || true
               adguardvpn-cli --version
             '
+
+      # Compare configuration-file portability without copying login state.
+      - name: Export AdGuard VPN configuration
+        id: adguard_export_config
+        if: ${{ !cancelled() && steps.adguard_prepare_config.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          umask 077
+          docker exec adguardvpn-cli adguardvpn-cli config show \
+            > "$RUNNER_TEMP/adguardvpn-cli.config.before"
+          docker stop adguardvpn-cli
+          docker cp \
+            adguardvpn-cli:/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf \
+            "$RUNNER_TEMP/adguardvpn-cli.conf"
+          chmod 600 "$RUNNER_TEMP/adguardvpn-cli.conf"
+          test -s "$RUNNER_TEMP/adguardvpn-cli.conf"
+          docker rm -v adguardvpn-cli
+
+      - name: Test AdGuard VPN imported configuration
+        id: adguard_import_config
+        if: ${{ !cancelled() && steps.adguard_export_config.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          umask 077
+          docker run -d \
+            --name adguardvpn-cli \
+            --platform linux/amd64 \
+            --network bridge \
+            --hostname adguardvpn-cli \
+            --mac-address 02:42:ac:11:00:64 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --device /dev/net/tun:/dev/net/tun \
+            --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
+            --entrypoint /bin/sh \
+            local/adguardvpn-cli:test -c 'exec sleep infinity'
+          docker exec -i adguardvpn-cli /bin/sh -ec '
+            umask 077
+            mkdir -p /root/.local/share/adguardvpn-cli
+            cat > /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
+          ' < "$RUNNER_TEMP/adguardvpn-cli.conf"
+
+          docker exec adguardvpn-cli adguardvpn-cli config show \
+            > "$RUNNER_TEMP/adguardvpn-cli.config.after"
+
+          grep -q '14664' "$RUNNER_TEMP/adguardvpn-cli.config.before"
+          cmp -s \
+            "$RUNNER_TEMP/adguardvpn-cli.config.before" \
+            "$RUNNER_TEMP/adguardvpn-cli.config.after" || {
+              echo "::error::AdGuard VPN effective configuration differs after import"
+              exit 1
+            }
+
+          echo "AdGuard VPN configuration import: PASS"
+
+      - name: Test AdGuard VPN standalone with imported configuration (60s)
+        id: adguard_standalone
+        if: ${{ !cancelled() && steps.adguard_import_config.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
+          ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
+          ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
+        run: |
           # timeout 30s docker exec adguardvpn-cli adguardvpn-cli list-locations || true
           # tmux is a Linux terminal multiplexer (separate package) providing a PTY for interactive Docker commands.
           env -u ADGUARD_TOTP tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
@@ -244,57 +304,6 @@ jobs:
           adguard_connected
           adguard_https
           adguard_connected
-
-      # Compare configuration-file portability without copying login state.
-      - name: Export AdGuard VPN configuration
-        id: adguard_export_config
-        if: ${{ !cancelled() && steps.adguard_standalone.outcome == 'success' }}
-        timeout-minutes: 2
-        run: |
-          umask 077
-          docker exec adguardvpn-cli adguardvpn-cli config show \
-            > "$RUNNER_TEMP/adguardvpn-cli.config.before"
-          docker stop adguardvpn-cli
-          docker cp \
-            adguardvpn-cli:/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf \
-            "$RUNNER_TEMP/adguardvpn-cli.conf"
-          chmod 600 "$RUNNER_TEMP/adguardvpn-cli.conf"
-          test -s "$RUNNER_TEMP/adguardvpn-cli.conf"
-          docker rm -v adguardvpn-cli
-
-      - name: Test AdGuard VPN imported configuration
-        id: adguard_import_config
-        if: ${{ !cancelled() && steps.adguard_export_config.outcome == 'success' }}
-        timeout-minutes: 2
-        run: |
-          umask 077
-          docker run -d \
-            --name adguardvpn-cli-config \
-            --platform linux/amd64 \
-            --network none \
-            --cap-drop ALL \
-            --security-opt no-new-privileges:true \
-            --entrypoint /bin/sh \
-            local/adguardvpn-cli:test -c 'exec sleep infinity'
-
-          docker exec adguardvpn-cli-config \
-            mkdir -p /root/.local/share/adguardvpn-cli
-          docker cp \
-            "$RUNNER_TEMP/adguardvpn-cli.conf" \
-            adguardvpn-cli-config:/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
-          docker exec adguardvpn-cli-config adguardvpn-cli config show \
-            > "$RUNNER_TEMP/adguardvpn-cli.config.after"
-
-          grep -q '14664' "$RUNNER_TEMP/adguardvpn-cli.config.before"
-          cmp -s \
-            "$RUNNER_TEMP/adguardvpn-cli.config.before" \
-            "$RUNNER_TEMP/adguardvpn-cli.config.after" || {
-              echo "::error::AdGuard VPN effective configuration differs after import"
-              exit 1
-            }
-
-          echo "AdGuard VPN configuration import: PASS"
-          docker rm -fv adguardvpn-cli-config
 
       - name: Test AdGuard VPN with WARP
         if: ${{ false && !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success' }}
