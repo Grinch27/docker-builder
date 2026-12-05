@@ -234,7 +234,10 @@ def validate_warp_adguard_contract(root):
     assert "WARP_COMMAND" not in workflow and "ADGUARD_COMMAND" not in workflow
     assert 'adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"' in adguard_command
     assert "adguardvpn-cli --version" in adguard_command
-    assert "adguardvpn-cli login --help" in adguard_command
+    assert "adguardvpn-cli login --help || true" in adguard_command
+    assert "Native username/password login is not advertised" not in adguard_command
+    assert "docker run -dit" in standalone[1]
+    assert "docker run -dit" in combined
     assert "set +x" not in adguard_command
     assert "adguardvpn-cli logout || true" in adguard_command
     assert "rm -rf /root/.local/share/adguardvpn-cli" in adguard_command

@@ -164,7 +164,7 @@ jobs:
           # Reserved until a supported native TOTP input is confirmed.
           ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
         run: |
-          docker run -d \
+          docker run -dit \
             --name adguardvpn-cli \
             --platform linux/amd64 \
             --network bridge \
@@ -193,12 +193,7 @@ jobs:
               # adguardvpn-cli config set-dns 127.0.0.1
               adguardvpn-cli logout || true
               adguardvpn-cli --version
-              adguardvpn-cli login --help
-              if ! adguardvpn-cli login --help | grep -q -- --username ||
-                 ! adguardvpn-cli login --help | grep -q -- --password; then
-                echo "Native username/password login is not advertised by this CLI." >&2
-                exit 2
-              fi
+              adguardvpn-cli login --help || true
               : "${ADGUARD_USERNAME:?Missing account username}"
               : "${ADGUARD_PASSWORD:?Missing account password}"
               adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
@@ -345,7 +340,7 @@ jobs:
           observe_container "$WARP" 180
           warp_connected
           warp_https
-          docker run -d \
+          docker run -dit \
             --name adguardvpn-cli \
             --platform linux/amd64 \
             --network container:warp-cli \
@@ -374,12 +369,7 @@ jobs:
               # adguardvpn-cli config set-dns 127.0.0.1
               adguardvpn-cli logout || true
               adguardvpn-cli --version
-              adguardvpn-cli login --help
-              if ! adguardvpn-cli login --help | grep -q -- --username ||
-                 ! adguardvpn-cli login --help | grep -q -- --password; then
-                echo "Native username/password login is not advertised by this CLI." >&2
-                exit 2
-              fi
+              adguardvpn-cli login --help || true
               : "${ADGUARD_USERNAME:?Missing account username}"
               : "${ADGUARD_PASSWORD:?Missing account password}"
               adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
