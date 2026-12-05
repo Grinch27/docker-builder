@@ -7,6 +7,11 @@ name: "(warp-cli&adguardvpn-cli)test"
       - main
     paths:
       - '.github/workflows/(warp-cli&adguardvpn-cli)test.yml'
+      - 'scripts/ci/setup_dnscrypt_runner.sh'
+      - 'scripts/ci/inspect_chrony_runner.sh'
+      - 'scripts/ci/verify_dnscrypt_runner.sh'
+      - 'scripts/ci/test_warp_adguard_simple.sh'
+      - 'tests/integration/warp-adguard/**'
 
 run-name: >-
   WARP & AdGuard VPN -

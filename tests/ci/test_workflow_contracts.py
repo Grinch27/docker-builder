@@ -102,9 +102,14 @@ def validate_warp_adguard_contract(root):
         "    branches:\n"
         "      - main\n"
         "    paths:\n"
-        f"      - '.github/workflows/{WARP_WORKFLOW_NAME}'\n\n"
+        f"      - '.github/workflows/{WARP_WORKFLOW_NAME}'\n"
+        "      - 'scripts/ci/setup_dnscrypt_runner.sh'\n"
+        "      - 'scripts/ci/inspect_chrony_runner.sh'\n"
+        "      - 'scripts/ci/verify_dnscrypt_runner.sh'\n"
+        "      - 'scripts/ci/test_warp_adguard_simple.sh'\n"
+        "      - 'tests/integration/warp-adguard/**'\n\n"
     )
-    assert expected_triggers in workflow, "WARP/AdGuard triggers must be manual or main pushes changing only the specified workflow path"
+    assert expected_triggers in workflow, "WARP/AdGuard triggers must include the workflow and its direct test dependencies"
     assert "permissions: write-all" in workflow
     assert set(re.findall(r"\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}", workflow)) == required_secrets
     for name in required_secrets:
@@ -170,12 +175,17 @@ def validate_warp_adguard_contract(root):
     dnscrypt_setup = (root / "scripts/ci/setup_dnscrypt_runner.sh").read_text(encoding="utf-8")
     chrony_inspect = (root / "scripts/ci/inspect_chrony_runner.sh").read_text(encoding="utf-8")
     dnscrypt_verify = (root / "scripts/ci/verify_dnscrypt_runner.sh").read_text(encoding="utf-8")
-    assert "dnscrypt-proxy-linux_x86_64-2.1.21.tar.gz" in dnscrypt_setup
+    assert 'DNSCRYPT_VERSION="2.1.21"' in dnscrypt_setup
+    assert 'dnscrypt-proxy-linux_x86_64-${DNSCRYPT_VERSION}.tar.gz' in dnscrypt_setup
+    assert 'DNSCRYPT_BINARY_PATH="/usr/sbin/dnscrypt-proxy"' in dnscrypt_setup
     assert 'server_names = ["google", "google-alt"]' in dnscrypt_setup
     assert "doh_servers = true" in dnscrypt_setup
     assert "dnscrypt_servers = false" in dnscrypt_setup
     assert "ignore_system_dns = true" in dnscrypt_setup
-    assert "resolvectl dns lo 127.0.0.1" in dnscrypt_setup
+    assert "DNS=127.0.0.1" in dnscrypt_setup
+    assert "FallbackDNS=" in dnscrypt_setup
+    assert "Domains=~." in dnscrypt_setup
+    assert "systemctl restart systemd-resolved.service" in dnscrypt_setup
     assert 'config["dns"] = [gateway]' in dnscrypt_setup
     assert "systemctl restart docker.service" in dnscrypt_setup
     assert "Google-reported ECS prefix" in dnscrypt_setup

@@ -10,6 +10,7 @@ readonly DNSCRYPT_VERSION="2.1.21"
 readonly DNSCRYPT_ARCHIVE_URL="https://github.com/DNSCrypt/dnscrypt-proxy/releases/download/${DNSCRYPT_VERSION}/dnscrypt-proxy-linux_x86_64-${DNSCRYPT_VERSION}.tar.gz"
 readonly DNSCRYPT_CONFIG_DIR="/etc/dnscrypt-proxy"
 readonly DNSCRYPT_CONFIG_FILE="${DNSCRYPT_CONFIG_DIR}/dnscrypt-proxy.toml"
+readonly DNSCRYPT_BINARY_PATH="/usr/sbin/dnscrypt-proxy"
 readonly DNSCRYPT_UNIT_FILE="/etc/systemd/system/dnscrypt-proxy.service"
 readonly DOCKER_DAEMON_CONFIG="/etc/docker/daemon.json"
 
@@ -108,8 +109,8 @@ binary_path="$(find "${temporary_directory}" -type f -name dnscrypt-proxy -print
     printf 'dnscrypt-proxy executable was not found in the official release archive.\n' >&2
     exit 1
 }
-sudo install -m 0755 "${binary_path}" /usr/local/bin/dnscrypt-proxy
-version_output="$(/usr/local/bin/dnscrypt-proxy -version 2>&1)"
+sudo install -m 0755 "${binary_path}" "${DNSCRYPT_BINARY_PATH}"
+version_output="$("${DNSCRYPT_BINARY_PATH}" -version 2>&1)"
 printf '%s\n' "${version_output}"
 [[ "${version_output}" == *"${DNSCRYPT_VERSION}"* ]] || {
     printf 'Unexpected DNSCrypt Proxy version; expected %s.\n' "${DNSCRYPT_VERSION}" >&2
@@ -152,7 +153,7 @@ stamp = "sdns://AgUAAAAAAAAABzguOC44LjggalBisNF41VbxY7E7Gw8ZQ10CWIKRzHVYnf7m6xHI
 stamp = "sdns://AgUAAAAAAAAABzguOC40LjQgalBisNF41VbxY7E7Gw8ZQ10CWIKRzHVYnf7m6xHI1cMHOC44LjQuNAovZG5zLXF1ZXJ5"
 EOF
 
-sudo /usr/local/bin/dnscrypt-proxy -check -config "${DNSCRYPT_CONFIG_FILE}"
+sudo "${DNSCRYPT_BINARY_PATH}" -check -config "${DNSCRYPT_CONFIG_FILE}"
 
 sudo tee "${DNSCRYPT_UNIT_FILE}" >/dev/null <<'EOF'
 [Unit]
@@ -163,7 +164,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/etc/dnscrypt-proxy
-ExecStart=/usr/local/bin/dnscrypt-proxy -config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+ExecStart=/usr/sbin/dnscrypt-proxy -config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=true
@@ -186,10 +187,16 @@ if ! systemctl is-active --quiet dnscrypt-proxy.service; then
 fi
 
 if systemctl is-active --quiet systemd-resolved.service && command -v resolvectl >/dev/null 2>&1; then
-    sudo resolvectl dns lo 127.0.0.1
-    sudo resolvectl domain lo '~.'
-    sudo resolvectl default-route lo yes
+    sudo install -d -m 0755 /etc/systemd/resolved.conf.d
+    sudo tee /etc/systemd/resolved.conf.d/90-dnscrypt-proxy.conf >/dev/null <<'EOF'
+[Resolve]
+DNS=127.0.0.1
+FallbackDNS=
+Domains=~.
+EOF
+    sudo systemctl restart systemd-resolved.service
     sudo resolvectl flush-caches
+    sudo resolvectl status --no-pager
 else
     sudo rm -f /etc/resolv.conf
     printf 'nameserver 127.0.0.1\noptions timeout:2 attempts:2\n' |
