@@ -145,6 +145,8 @@ def validate_warp_adguard_contract(root):
     for old in ("login_random", "CF_Access_Client_Id:", "CF_Access_Client_Secret:"):
         assert old not in entrypoint
     assert 'adguardvpn-cli login -u "$username" -p "$password"' in entrypoint
+    assert 'login_failure_category' in entrypoint
+    assert 'unset login_output username password' in entrypoint
     assert "set-bound-if-override CloudflareWARP" in entrypoint
     assert 'WARP_ENABLED: "0"' in workflow
     assert compose.count('WARP_ENABLED: "${WARP_ENABLED:-0}"') == 2
@@ -245,6 +247,29 @@ class WorkflowContractTests(unittest.TestCase):
             write_warp_test_fixtures(root)
             with self.assertRaisesRegex(AssertionError,'Dangling reusable'):
                 validate_workflow(root)
+
+    def test_adguard_login_diagnostic_categories(self):
+        entrypoint = (ROOT / "tests/integration/warp-adguard/entrypoint.sh").read_text(encoding="utf-8")
+        classifier = entrypoint.split("login_failure_category() {", 1)[1].split("\n}\n", 1)[0]
+        source = "login_failure_category() {" + classifier + "\n}\n"
+        cases = {
+            "unknown option": "cli-arguments",
+            "too many requests": "rate-limited",
+            "certificate verify failed": "tls",
+            "connection timed out": "network",
+            "invalid credentials": "account-rejected",
+            "captcha required": "interaction-required",
+            "license agreement": "agreement-required",
+            "synthetic unclassified diagnostic": "unknown",
+        }
+        for message, expected in cases.items():
+            with self.subTest(message=message):
+                result = subprocess.run(
+                    ["sh", "-c", source + 'login_failure_category "$1"', "fixture", message],
+                    text=True, capture_output=True, check=True,
+                )
+                self.assertEqual(result.stdout.strip(), expected)
+                self.assertEqual(result.stderr, "")
 
     def test_warp_adguard_workflow_isolated_and_secret_only(self):
         validate_warp_adguard_contract(ROOT)

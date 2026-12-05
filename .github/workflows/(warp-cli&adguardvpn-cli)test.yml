@@ -85,7 +85,7 @@ jobs:
             --tag local/adguardvpn-cli:test \
             application/adguardvpn-cli
 
-      - name: Run two-container integration test
+      - name: Run two-container integration test (login diagnostics)
         timeout-minutes: 5
         env:
           APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}

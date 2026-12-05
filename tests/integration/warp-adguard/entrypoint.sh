@@ -76,6 +76,28 @@ start_warp() {
     exec /bin/warp-svc
 }
 
+login_failure_category() {
+    # Return fixed diagnostic labels, never the response or its interpolated data.
+    case "$1" in
+        *'unknown option'*|*'unrecognized option'*|*'unexpected argument'*|*'unknown argument'*|*'invalid option'*|*'unknown flag'*)
+            printf '%s\n' cli-arguments ;;
+        *'too many requests'*|*'rate limit'*)
+            printf '%s\n' rate-limited ;;
+        *'certificate'*|*'ssl'*|*'tls'*)
+            printf '%s\n' tls ;;
+        *'could not resolve'*|*'name resolution'*|*'network is unreachable'*|*'connection refused'*|*'connection reset'*|*'timed out'*|*'timeout'*|*'failed to connect'*)
+            printf '%s\n' network ;;
+        *'incorrect password'*|*'invalid password'*|*'wrong password'*|*'invalid credentials'*|*'invalid username'*|*'incorrect email'*|*'unauthorized'*|*'invalid login'*)
+            printf '%s\n' account-rejected ;;
+        *'two-factor'*|*'2fa'*|*'verification code'*|*'captcha'*|*'open your browser'*|*'browser login'*)
+            printf '%s\n' interaction-required ;;
+        *'license agreement'*|*'terms of service'*|*'eula'*)
+            printf '%s\n' agreement-required ;;
+        *)
+            printf '%s\n' unknown ;;
+    esac
+}
+
 start_adguard() {
     username=$(read_single_line /run/secrets/adguard_username) || {
         printf '%s\n' 'AdGuard username secret is missing or invalid.' >&2
@@ -102,9 +124,14 @@ start_adguard() {
     fi
 
     printf '%s\n' 'AdGuard CLI login started.'
-    if ! adguardvpn-cli login -u "$username" -p "$password" >/dev/null 2>&1; then
-        printf '%s\n' 'AdGuard CLI login failed.' >&2
-        exit 1
+    if login_output=$(adguardvpn-cli login -u "$username" -p "$password" 2>&1); then
+        unset login_output
+    else
+        login_rc=$?
+        login_category=$(login_failure_category "$(printf '%s' "$login_output" | tr '[:upper:]' '[:lower:]')")
+        unset login_output username password
+        printf 'AdGuard CLI login failed: exit=%s category=%s\n' "$login_rc" "$login_category" >&2
+        exit "$login_rc"
     fi
     printf '%s\n' 'AdGuard CLI login succeeded.'
     unset username password
