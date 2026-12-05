@@ -178,7 +178,7 @@ def validate_warp_adguard_contract(root):
 
     compose = inline_vpn_source(workflow, "VPN_COMPOSE")
     services = compose.split("services:\n", 1)[1].split("\nsecrets:\n", 1)[0]
-    assert re.findall(r"^  ([a-z0-9_-]+):\s*$", services, re.MULTILINE) == ["warp", "adguard"]
+    assert re.findall(r"^  ([a-z0-9_-]+):\s*$", services, re.MULTILINE) == ["warp-cli", "adguardvpn-cli"]
     assert 'network_mode: "${ADGUARD_NETWORK_MODE:-bridge}"' in compose
     assert "/dev/net/tun:/dev/net/tun" in compose
     assert "NET_ADMIN" in compose and "NET_RAW" in compose
@@ -191,7 +191,24 @@ def validate_warp_adguard_contract(root):
     assert "adguard-data:/root/.local/share/adguardvpn-cli" in compose
     assert "volumes:\n  adguard-data: {}" in compose
 
-    entrypoint = inline_vpn_source(workflow, "VPN_ENTRYPOINT")
+    assert "simple-entrypoint.sh" not in workflow
+    assert "VPN_ENTRYPOINT" not in workflow
+    assert compose.count("entrypoint: []") == 2
+    assert "container_name: warp-cli" in compose
+    assert "container_name: adguardvpn-cli" in compose
+    commands = re.findall(
+        r"^    command:\n      - /bin/sh\n      - -euc\n      - \|\n((?:        [^\n]*\n|\n)*)",
+        compose, re.MULTILINE,
+    )
+    assert len(commands) == 2
+    for command in commands:
+        assert not re.search(r"(?<!\$)\$(?!\$)", command), "Shell dollar must be escaped for Compose"
+        result = subprocess.run(
+            ["sh", "-n"], input=textwrap.dedent(command).replace("$$", "$"),
+            text=True, capture_output=True,
+        )
+        assert result.returncode == 0, result.stderr
+    entrypoint = "\n".join(textwrap.dedent(command).replace("$$", "$") for command in commands)
     test_script = inline_vpn_source(workflow, "VPN_TEST")
     assert 'if adguardvpn-cli login > "$login_log" 2>&1; then' in entrypoint
     assert "adguardvpn-cli status" in entrypoint
@@ -208,6 +225,9 @@ def validate_warp_adguard_contract(root):
     assert "login_random" not in entrypoint and "set-dns " not in entrypoint
     assert 'ADGUARD_NETWORK_MODE=bridge WARP_ENABLED=0' in test_script
     assert 'ADGUARD_NETWORK_MODE="container:$WARP" WARP_ENABLED=1' in test_script
+    assert "WARP=warp-cli" in test_script and "ADGUARD=adguardvpn-cli" in test_script
+    assert test_script.count("compose up -d --no-deps warp-cli") == 2
+    assert test_script.count("compose up -d --no-deps adguardvpn-cli") == 2
     assert "adguard_device_auth.py" in test_script and "authenticate_adguard" in test_script
     auth_script = inline_vpn_source(workflow, "VPN_AUTH")
     compile(auth_script, "inline VPN_AUTH", "exec")
@@ -269,7 +289,6 @@ def validate_warp_adguard_contract(root):
 
     for source, shell in (
         (inline_run(workflow, "Prepare inline VPN runtime files"), "bash"),
-        (entrypoint, "sh"),
         (test_script, "bash"),
         (dnscrypt_setup, "bash"),
         (chrony_inspect, "bash"),
