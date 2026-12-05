@@ -25,6 +25,19 @@ running() {
   [[ "$state" == 'true 0' ]]
 }
 
+wait_container_alive() {
+  local container="$1" duration="$2" elapsed=0 state
+  while (( elapsed < duration )); do
+    state="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$container" 2>/dev/null || true)"
+    if [[ "$state" != 'true 0' ]]; then
+      printf '%s stopped before %ss: %s\n' "$container" "$duration" "${state:-not-found}" >&2
+      return 1
+    fi
+    sleep 5
+    elapsed=$((elapsed + 5))
+  done
+}
+
 login_result() {
   local logs
   logs="$(docker logs "$ADGUARD" 2>&1 || true)"
@@ -123,7 +136,7 @@ adguard_https() {
 case ${1:-} in
   warp-standalone)
     compose up -d --no-deps warp
-    sleep 180
+    wait_container_alive "$WARP" 180
     running "$WARP"
     warp_connected
     warp_https
@@ -132,7 +145,7 @@ case ${1:-} in
   adguard-standalone)
     ADGUARD_NETWORK_MODE=bridge WARP_ENABLED=0 compose up -d --no-deps adguard
     authenticate_adguard
-    sleep 180
+    wait_container_alive "$ADGUARD" 180
     running "$ADGUARD"
     # Keep this fresh instance for the next ordinary-network step.
     ;;
@@ -144,13 +157,13 @@ case ${1:-} in
     ;;
   with-warp)
     compose up -d --no-deps warp
-    sleep 180
+    wait_container_alive "$WARP" 180
     running "$WARP"
     warp_connected
     warp_https
     ADGUARD_NETWORK_MODE="container:$WARP" WARP_ENABLED=1 compose up -d --no-deps adguard
     authenticate_adguard
-    sleep 180
+    wait_container_alive "$ADGUARD" 180
     running "$ADGUARD"
     adguard_connected
     timeout 15s docker exec "$ADGUARD" adguardvpn-cli config show 2>/dev/null |

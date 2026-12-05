@@ -55,6 +55,7 @@ def main():
         "input[placeholder*='email' i]",
     )
     password_selectors = ("input[type='password']", "input[autocomplete='current-password']")
+    otp_selectors = ("input[autocomplete='one-time-code']", "input[name*='otp' i]", "input[id*='otp' i])
 
     profile = tempfile.TemporaryDirectory(prefix="adguard-auth-")
     driver = None
@@ -104,19 +105,27 @@ def main():
                 body = ""
             if re.search(r"captcha|verify you are human|robot check", body):
                 return "captcha", None
-            if re.search(
-                r"two.factor|two factor|one.time code|authenticator|security code",
-                body,
-            ):
+            if visible(otp_selectors):
                 return "two-factor", None
+            approval = button(r"authorize|approve|allow|confirm device")
+            if approval:
+                return "approval", approval
+            email_present = visible(email_selectors)
+            password_present = visible(password_selectors)
+            if email_present is None and password_present is None:
+                password_option = button(r"use password|password")
+                if password_option:
+                    return "password-choice", password_option
+                if re.search(
+                    r"two.factor|two factor|one.time code|authenticator|security code|verification code",
+                    body,
+                ):
+                    return "two-factor", None
             if re.search(
                 r"incorrect password|invalid password|wrong password|invalid credentials|email or password",
                 body,
             ):
                 return "credentials-rejected", None
-            approval = button(r"authorize|approve|allow|confirm device")
-            if approval:
-                return "approval", approval
             if re.search(
                 r"device authorized|authorization successful|successfully logged in|you can close this page",
                 body,
@@ -124,9 +133,13 @@ def main():
                 return "success", None
             return "pending", None
 
-        current_state, approval = state()
+        current_state, control = state()
+        if current_state == "password-choice":
+            control.click()
+            wait.until(lambda _: visible(email_selectors) or visible(password_selectors))
+            current_state, control = state()
         if current_state == "approval":
-            approval.click()
+            control.click()
             print("AdGuard device authorization submitted.")
             return 0
         if current_state == "success":
@@ -149,11 +162,15 @@ def main():
 
         password_input = password_input or visible(password_selectors)
         if password_input is None:
-            submit = visible(("button[type='submit']", "input[type='submit']")) or button(
-                r"continue|next|sign in|log in"
-            )
-            if submit:
-                submit.click()
+            password_option = button(r"use password|password")
+            if password_option:
+                password_option.click()
+            else:
+                submit = visible(("button[type='submit']", "input[type='submit']")) or button(
+                    r"continue|next|sign in|log in"
+                )
+                if submit:
+                    submit.click()
             password_input = wait.until(
                 lambda _: visible(password_selectors)
                 or state()[0] in ("captcha", "two-factor", "credentials-rejected")
