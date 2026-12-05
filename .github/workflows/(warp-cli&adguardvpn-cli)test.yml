@@ -245,7 +245,7 @@ jobs:
             mkdir -p /root/.local/share/adguardvpn-cli
             cat > /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
             adguardvpn-cli config show
-            timeout 60s adguardvpn-cli connect --location Dallas --no-fork --verbose || true
+            timeout -k 3s 60s adguardvpn-cli connect --location Dallas --no-fork --verbose || true
             adguardvpn-cli logout || true
           ' < "$RUNNER_TEMP/adguardvpn-cli.conf"
 
