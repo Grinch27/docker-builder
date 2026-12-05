@@ -193,8 +193,10 @@ def validate_warp_adguard_contract(root):
 
     entrypoint = inline_vpn_source(workflow, "VPN_ENTRYPOINT")
     test_script = inline_vpn_source(workflow, "VPN_TEST")
-    assert 'adguardvpn-cli login > "$login_log" 2>&1 &' in entrypoint
-    assert "authentication_available" in entrypoint
+    assert 'if adguardvpn-cli login > "$login_log" 2>&1; then' in entrypoint
+    assert "adguardvpn-cli status" in entrypoint
+    assert 'exit "$rc"' in entrypoint
+    assert "login_pid" not in entrypoint
     assert "AdGuard CLI browser login started." in entrypoint
     assert "AdGuard CLI session reused." in entrypoint
     assert "adguardvpn-cli login --username" not in entrypoint
