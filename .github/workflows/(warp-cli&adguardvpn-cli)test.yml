@@ -7,11 +7,6 @@ name: "(warp-cli&adguardvpn-cli)test"
       - main
     paths:
       - '.github/workflows/(warp-cli&adguardvpn-cli)test.yml'
-      - 'scripts/ci/setup_dnscrypt_runner.sh'
-      - 'scripts/ci/inspect_chrony_runner.sh'
-      - 'scripts/ci/verify_dnscrypt_runner.sh'
-      - 'scripts/ci/test_warp_adguard_simple.sh'
-      - 'tests/integration/warp-adguard/**'
 
 run-name: >-
   WARP & AdGuard VPN -
@@ -64,15 +59,982 @@ jobs:
         id: checkout
         uses: actions/checkout@main
 
+      - name: Prepare inline VPN runtime files
+        id: prepare_vpn_runtime
+        run: |
+          # Single source: this workflow. Materialize only files needed at runtime by Docker or Python.
+          set -euo pipefail
+          install -d -m 0700 "$RUNNER_TEMP/warp-adguard-test"
+          umask 022
+          cat > "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" <<'VPN_COMPOSE'
+          # Fresh containers; temporary AdGuard auth state is shared only within this run and removed by cleanup.
+          # Unknown: default bridge DNS and QUIC behavior require an actual Runner test.
+          name: warp-adguard-simple-test
+
+          services:
+            warp:
+              container_name: warp-adguard-simple-warp
+              image: local/cloudflare-warp:test
+              platform: linux/amd64
+              network_mode: bridge
+              cap_drop:
+                - ALL
+              cap_add:
+                - NET_ADMIN
+                - NET_RAW
+              security_opt:
+                - no-new-privileges:true
+              devices:
+                - /dev/net/tun:/dev/net/tun
+              sysctls:
+                net.ipv6.conf.all.disable_ipv6: "0"
+                net.ipv6.conf.default.disable_ipv6: "0"
+              secrets:
+                - source: warp_organization
+                  mode: 0o400
+                - source: warp_client_id
+                  mode: 0o400
+                - source: warp_client_secret
+                  mode: 0o400
+              volumes:
+                - ./simple-entrypoint.sh:/opt/warp-adguard-test/entrypoint.sh:ro
+              entrypoint:
+                - /bin/sh
+                - /opt/warp-adguard-test/entrypoint.sh
+                - warp
+
+            adguard:
+              container_name: warp-adguard-simple-adguard
+              image: local/adguardvpn-cli:test
+              platform: linux/amd64
+              network_mode: "${ADGUARD_NETWORK_MODE:-bridge}"
+              cap_drop:
+                - ALL
+              security_opt:
+                - no-new-privileges:true
+              devices:
+                - /dev/net/tun:/dev/net/tun
+              environment:
+                WARP_ENABLED: "${WARP_ENABLED:-0}"
+              volumes:
+                - adguard-data:/root/.local/share/adguardvpn-cli
+                - ./simple-entrypoint.sh:/opt/warp-adguard-test/entrypoint.sh:ro
+              entrypoint:
+                - /bin/sh
+                - /opt/warp-adguard-test/entrypoint.sh
+                - adguard
+
+          volumes:
+            adguard-data: {}
+
+          secrets:
+            warp_organization:
+              environment: APP_WARP_CLI_ORGANIZATION
+            warp_client_id:
+              environment: APP_WARP_CLI_CLIENT_ID
+            warp_client_secret:
+              environment: APP_WARP_CLI_CLIENT_SECRET
+          VPN_COMPOSE
+
+          cat > "$RUNNER_TEMP/warp-adguard-test/simple-entrypoint.sh" <<'VPN_ENTRYPOINT'
+          #!/bin/sh
+          # Reuse stable startup commands with fresh containers and file-mounted secrets.
+          # Unknown: actual release CLI login and QUIC connectivity on the hosted Runner.
+          # Risk: login arguments are transient; never trace commands or export raw logs.
+          set -eu
+          umask 077
+          export LC_ALL=C
+
+          read_single_line() {
+              secret_file=$1
+              [ -f "$secret_file" ] && [ ! -L "$secret_file" ] && [ -r "$secret_file" ] && [ -s "$secret_file" ] || return 1
+              secret_value=
+              secret_extra=
+              {
+                  IFS= read -r secret_value || [ -n "$secret_value" ] || return 1
+                  if IFS= read -r secret_extra || [ -n "$secret_extra" ]; then
+                      return 1
+                  fi
+              } < "$secret_file"
+              [ -n "$secret_value" ] || return 1
+              case $secret_value in *[![:print:]]*) return 1 ;; esac
+              printf '%s' "$secret_value"
+          }
+
+          escape_xml() {
+              sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+          }
+
+          start_warp() {
+              organization=$(read_single_line /run/secrets/warp_organization)
+              client_id=$(read_single_line /run/secrets/warp_client_id)
+              client_secret=$(read_single_line /run/secrets/warp_client_secret)
+              mkdir -p /var/lib/cloudflare-warp
+              chmod 0700 /var/lib/cloudflare-warp
+              {
+                  printf '<dict>\n'
+                  printf '<key>organization</key><string>'
+                  printf '%s' "$organization" | escape_xml
+                  printf '</string>\n<key>auth_client_id</key><string>'
+                  printf '%s' "$client_id" | escape_xml
+                  printf '</string>\n<key>auth_client_secret</key><string>'
+                  printf '%s' "$client_secret" | escape_xml
+                  printf '</string>\n'
+                  printf '%s\n' \
+                      '<key>auto_connect</key><integer>1</integer>' \
+                      '<key>onboarding</key><false/>' \
+                      '<key>service_mode</key><string>warp</string>' \
+                      '</dict>'
+              } > /var/lib/cloudflare-warp/mdm.xml
+              chmod 0600 /var/lib/cloudflare-warp/mdm.xml
+              unset organization client_id client_secret
+              exec /bin/warp-svc
+          }
+
+          authentication_available() {
+              if ! status_output=$(adguardvpn-cli status 2>&1); then
+                  return 1
+              fi
+              if printf '%s\n' "$status_output" | grep -qiE 'not logged in|authentication required|login required|unauthorized|session expired|invalid session'; then
+                  return 1
+              fi
+              return 0
+          }
+
+          start_adguard() {
+              # Keep account state only in the temporary per-run volume; do not log raw CLI output.
+              {
+                  adguardvpn-cli config set-mode socks
+                  adguardvpn-cli config set-socks-port 14664
+                  adguardvpn-cli config set-socks-host 127.0.0.1
+                  adguardvpn-cli config set-tun-routing-mode none
+                  adguardvpn-cli config set-change-system-dns off
+                  adguardvpn-cli config set-crash-reporting off
+                  adguardvpn-cli config set-telemetry off
+                  adguardvpn-cli config set-protocol quic
+                  adguardvpn-cli config set-debug-logging off
+                  adguardvpn-cli config set-show-hints off
+                  adguardvpn-cli config set-show-notifications off
+              } >/dev/null 2>&1
+
+              if authentication_available; then
+                  printf '%s\n' 'AdGuard CLI session reused.'
+              else
+                  login_log=/run/adguard-login.log
+                  : > "$login_log"
+                  chmod 0600 "$login_log"
+                  adguardvpn-cli login > "$login_log" 2>&1 &
+                  login_pid=$!
+                  printf '%s\n' 'AdGuard CLI browser login started.'
+                  if wait "$login_pid"; then
+                      rm -f "$login_log"
+                      printf '%s\n' 'AdGuard CLI login succeeded.'
+                  else
+                      rc=$?
+                      category=unknown
+                      if grep -qiE 'too many requests|rate limit' "$login_log"; then
+                          category=rate-limited
+                      elif grep -qiE 'certificate|tls' "$login_log"; then
+                          category=tls
+                      elif grep -qiE 'timed out|connection refused|network' "$login_log"; then
+                          category=network
+                      elif grep -qiE 'captcha|two.factor|one.time code' "$login_log"; then
+                          category=interaction-required
+                      fi
+                      rm -f "$login_log"
+                      printf 'AdGuard CLI login failed (exit %s, category=%s).\n' "$rc" "$category" >&2
+                      exit "$rc"
+                  fi
+              fi
+              if [ "${WARP_ENABLED:-0}" = 1 ]; then
+                  adguardvpn-cli config set-bound-if-override CloudflareWARP >/dev/null 2>&1
+              fi
+              exec adguardvpn-cli connect --location Dallas --no-fork --verbose
+          }
+
+          case ${1:-} in
+              warp) start_warp ;;
+              adguard) start_adguard ;;
+              *) exit 2 ;;
+          esac
+          VPN_ENTRYPOINT
+
+          cat > "$RUNNER_TEMP/warp-adguard-test/adguard_device_auth.py" <<'VPN_AUTH'
+          #!/usr/bin/env python3
+          # Requirements: use AdGuard VPN CLI 1.8.x device-code web authentication.
+          # Unknowns: account MFA/CAPTCHA policy and hosted auth-page selectors.
+          # Follow-up: refine selectors only from non-sensitive runtime evidence; never persist browser state.
+          # Risk: the device URL is a temporary credential; read from stdin and never print it.
+          # Verification: input guards, Python syntax, then the real GitHub Actions login flow.
+
+          import os
+          import re
+          import sys
+          import tempfile
+          from urllib.parse import parse_qs, urlparse
+
+
+          def valid_device_url(value):
+              parsed = urlparse(value)
+              code = parse_qs(parsed.query).get("user_code", [""])[0]
+              return (
+                  parsed.scheme == "https"
+                  and parsed.netloc == "auth.adguard.io"
+                  and parsed.path == "/device_code"
+                  and bool(re.fullmatch(r"[A-Za-z0-9-]+", code))
+              )
+
+
+          def main():
+              device_url = sys.stdin.readline().strip()
+              if not valid_device_url(device_url):
+                  print("AdGuard browser authentication failed: invalid-device-url", file=sys.stderr)
+                  return 2
+
+              username = os.environ.get("APP_ADGUARDVPN_CLI_USERNAME", "")
+              password = os.environ.get("APP_ADGUARDVPN_CLI_PASSWORD", "")
+              if not username or not password:
+                  print("AdGuard browser authentication failed: missing-credentials", file=sys.stderr)
+                  return 2
+
+              try:
+                  from selenium import webdriver
+                  from selenium.common.exceptions import TimeoutException, WebDriverException
+                  from selenium.webdriver.chrome.options import Options
+                  from selenium.webdriver.chrome.service import Service
+                  from selenium.webdriver.common.by import By
+                  from selenium.webdriver.common.keys import Keys
+                  from selenium.webdriver.support.ui import WebDriverWait
+              except ImportError:
+                  print("AdGuard browser authentication failed: selenium-unavailable", file=sys.stderr)
+                  return 2
+
+              email_selectors = (
+                  "input[type='email']",
+                  "input[autocomplete='username']",
+                  "input[name*='email' i]",
+                  "input[name*='login' i]",
+                  "input[placeholder*='email' i]",
+              )
+              password_selectors = ("input[type='password']", "input[autocomplete='current-password']")
+              otp_selectors = (
+                  "input[autocomplete='one-time-code']",
+                  "input[name*='otp' i]",
+                  "input[id*='otp' i]",
+              )
+
+              profile = tempfile.TemporaryDirectory(prefix="adguard-auth-")
+              driver = None
+              try:
+                  options = Options()
+                  for argument in (
+                      "--headless=new",
+                      "--no-sandbox",
+                      "--disable-dev-shm-usage",
+                      "--disable-gpu",
+                      "--disable-logging",
+                      "--incognito",
+                  ):
+                      options.add_argument(argument)
+                  options.add_argument(f"--user-data-dir={profile.name}")
+                  driver = webdriver.Chrome(service=Service(log_output=os.devnull), options=options)
+                  driver.set_page_load_timeout(60)
+                  driver.get(device_url)
+                  wait = WebDriverWait(driver, 60)
+
+                  def visible(selectors):
+                      for selector in selectors:
+                          for element in driver.find_elements(By.CSS_SELECTOR, selector):
+                              if element.is_displayed() and element.is_enabled():
+                                  return element
+                      return None
+
+                  def button(pattern):
+                      matcher = re.compile(pattern, re.IGNORECASE)
+                      for element in driver.find_elements(
+                          By.CSS_SELECTOR, "button, input[type='submit'], [role='button']"
+                      ):
+                          label = (
+                              element.text
+                              or element.get_attribute("aria-label")
+                              or element.get_attribute("value")
+                              or ""
+                          )
+                          if element.is_displayed() and element.is_enabled() and matcher.search(label):
+                              return element
+                      return None
+
+                  def state():
+                      try:
+                          body = driver.find_element(By.TAG_NAME, "body").text.lower()
+                      except WebDriverException:
+                          body = ""
+                      if re.search(r"captcha|verify you are human|robot check", body):
+                          return "captcha", None
+                      if visible(otp_selectors):
+                          return "two-factor", None
+                      approval = button(r"authorize|approve|allow|confirm device")
+                      if approval:
+                          return "approval", approval
+                      email_present = visible(email_selectors)
+                      password_present = visible(password_selectors)
+                      if email_present is None and password_present is None:
+                          password_option = button(r"use password|password")
+                          if password_option:
+                              return "password-choice", password_option
+                          if re.search(
+                              r"two.factor|two factor|one.time code|authenticator|security code|verification code",
+                              body,
+                          ):
+                              return "two-factor", None
+                      if re.search(
+                          r"incorrect password|invalid password|wrong password|invalid credentials|email or password",
+                          body,
+                      ):
+                          return "credentials-rejected", None
+                      if re.search(
+                          r"device authorized|authorization successful|successfully logged in|you can close this page",
+                          body,
+                      ):
+                          return "success", None
+                      return "pending", None
+
+                  current_state, control = state()
+                  if current_state == "password-choice":
+                      control.click()
+                      wait.until(lambda _: visible(email_selectors) or visible(password_selectors))
+                      current_state, control = state()
+                  if current_state == "approval":
+                      control.click()
+                      print("AdGuard device authorization submitted.")
+                      return 0
+                  if current_state == "success":
+                      print("AdGuard device authorization already completed.")
+                      return 0
+                  if current_state in ("captcha", "two-factor", "credentials-rejected"):
+                      print(f"AdGuard browser authentication failed: {current_state}", file=sys.stderr)
+                      return 1
+
+                  email = visible(email_selectors)
+                  password_input = visible(password_selectors)
+                  if email is None and password_input is None:
+                      open_login = button(r"email|sign in|log in|continue")
+                      if open_login:
+                          open_login.click()
+                      email = wait.until(lambda _: visible(email_selectors))
+                  if email is not None:
+                      email.clear()
+                      email.send_keys(username)
+
+                  password_input = password_input or visible(password_selectors)
+                  if password_input is None:
+                      password_option = button(r"use password|password")
+                      if password_option:
+                          password_option.click()
+                      else:
+                          submit = visible(("button[type='submit']", "input[type='submit']")) or button(
+                              r"continue|next|sign in|log in"
+                          )
+                          if submit:
+                              submit.click()
+                      password_input = wait.until(
+                          lambda _: visible(password_selectors)
+                          or state()[0] in ("captcha", "two-factor", "credentials-rejected")
+                      )
+
+                  if not hasattr(password_input, "send_keys"):
+                      current_state, _ = state()
+                      print(f"AdGuard browser authentication failed: {current_state}", file=sys.stderr)
+                      return 1
+
+                  password_input.clear()
+                  password_input.send_keys(password)
+                  submit = visible(("button[type='submit']", "input[type='submit']")) or button(
+                      r"sign in|log in|continue|next"
+                  )
+                  if submit:
+                      submit.click()
+                  else:
+                      password_input.send_keys(Keys.RETURN)
+
+                  def non_pending(_):
+                      result, control = state()
+                      return (result, control) if result != "pending" else False
+
+                  current_state, approval = wait.until(non_pending)
+                  if current_state == "approval":
+                      approval.click()
+                      print("AdGuard device authorization submitted.")
+                      return 0
+                  if current_state == "success":
+                      print("AdGuard device authorization completed.")
+                      return 0
+
+                  print(f"AdGuard browser authentication failed: {current_state}", file=sys.stderr)
+                  return 1
+
+              except TimeoutException:
+                  print("AdGuard browser authentication failed: flow-timeout", file=sys.stderr)
+                  return 1
+              except WebDriverException:
+                  print("AdGuard browser authentication failed: browser-unavailable", file=sys.stderr)
+                  return 1
+              finally:
+                  if driver is not None:
+                      try:
+                          driver.quit()
+                      except WebDriverException:
+                          pass
+                  profile.cleanup()
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          VPN_AUTH
+
+          cat > "$RUNNER_TEMP/warp-adguard-test/test.sh" <<'VPN_TEST'
+          #!/usr/bin/env bash
+          # Requirements: one 60-second standalone observation immediately after each build; retain 180-second combined observations.
+          # Reuse status and connectivity reporting for standalone and combined tests; ordinary tests reuse the AdGuard instance.
+          # Unknown: auto-connect and release CLI runtime behavior; actual Runner result is required.
+          # Authentication is separate from the observation window; follow-up: compare actual startup latency.
+          # Risks: no raw auth/config/trace logs; only test containers are removed.
+          set -euo pipefail
+          export LC_ALL=C
+
+          ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+          COMPOSE_FILE="$ROOT/simple-compose.yml"
+          AUTH_SCRIPT="$ROOT/adguard_device_auth.py"
+          AUTH_PYTHON="${ADGUARD_AUTH_PYTHON:-python3}"
+          WARP=warp-adguard-simple-warp
+          ADGUARD=warp-adguard-simple-adguard
+          TRACE_HOST=connectivity.cloudflareclient.com
+          TRACE_URL="https://$TRACE_HOST/cdn-cgi/trace"
+
+          compose() {
+            docker compose --project-name warp-adguard-simple-test --file "$COMPOSE_FILE" "$@"
+          }
+
+          running() {
+            local state
+            state="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$1")"
+            printf '%s running/exit: %s\n' "$1" "$state"
+            [[ "$state" == 'true 0' ]]
+          }
+
+          wait_container_alive() {
+            local container="$1" duration="$2" elapsed=0 state
+            while (( elapsed < duration )); do
+              state="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$container" 2>/dev/null || true)"
+              if [[ "$state" != 'true 0' ]]; then
+                printf '%s stopped before %ss: %s\n' "$container" "$duration" "${state:-not-found}" >&2
+                return 1
+              fi
+              sleep 5
+              elapsed=$((elapsed + 5))
+            done
+          }
+
+          login_result() {
+            local logs
+            logs="$(docker logs "$ADGUARD" 2>&1 || true)"
+            printf '%s\n' "$logs" |
+              grep -E '^AdGuard CLI (session reused\.|browser login started\.|login succeeded\.|login failed \(exit [0-9]+, category=[a-z-]+\)\.)$' || true
+          }
+
+          wait_for_adguard_auth_url() {
+            local attempt logs url state
+            for ((attempt=0; attempt<30; attempt++)); do
+              logs="$(docker logs "$ADGUARD" 2>&1 || true)"
+              if [[ "$logs" == *"AdGuard CLI session reused."* || "$logs" == *"AdGuard CLI login succeeded."* ]]; then
+                return 0
+              fi
+              if [[ "$logs" == *"AdGuard CLI login failed"* ]]; then
+                return 1
+              fi
+              url="$(docker exec "$ADGUARD" sh -c 'grep -oE "https://auth\.adguard\.io/device_code\?user_code=[A-Za-z0-9-]+" /run/adguard-login.log 2>/dev/null | head -n 1' 2>/dev/null || true)"
+              if [[ -n "$url" ]]; then
+                printf '%s\n' "$url"
+                return 0
+              fi
+              state="$(docker inspect --format '{{.State.Running}}' "$ADGUARD" 2>/dev/null || true)"
+              [[ "$state" == 'true' ]] || return 1
+              sleep 2
+            done
+            return 1
+          }
+
+          wait_for_adguard_login() {
+            local attempt logs state
+            for ((attempt=0; attempt<90; attempt++)); do
+              logs="$(docker logs "$ADGUARD" 2>&1 || true)"
+              if [[ "$logs" == *"AdGuard CLI session reused."* || "$logs" == *"AdGuard CLI login succeeded."* ]]; then
+                return 0
+              fi
+              if [[ "$logs" == *"AdGuard CLI login failed"* ]]; then
+                return 1
+              fi
+              state="$(docker inspect --format '{{.State.Running}}' "$ADGUARD" 2>/dev/null || true)"
+              [[ "$state" == 'true' ]] || return 1
+              sleep 2
+            done
+            return 1
+          }
+
+          authenticate_adguard() {
+            local auth_url
+            auth_url="$(wait_for_adguard_auth_url)" || {
+              login_result
+              printf '%s\n' 'AdGuard device-code URL was not available.' >&2
+              return 1
+            }
+            if [[ -n "$auth_url" ]]; then
+              printf '%s\n' "$auth_url" | "$AUTH_PYTHON" "$AUTH_SCRIPT"
+            fi
+            wait_for_adguard_login || {
+              login_result
+              printf '%s\n' 'AdGuard CLI did not complete device-code login.' >&2
+              return 1
+            }
+            login_result
+          }
+
+          warp_connected() {
+            timeout 15s docker exec "$WARP" warp-cli --accept-tos status 2>/dev/null |
+              tr -d '\r' | grep -x 'Status update: Connected'
+          }
+
+          adguard_connected() {
+            timeout 15s docker exec "$ADGUARD" adguardvpn-cli status 2>/dev/null |
+              tr -d '\r' | grep -x 'AdGuard Connected'
+          }
+
+          warp_https() {
+            local pid ip
+            pid="$(docker inspect --format '{{.State.Pid}}' "$WARP")"
+            ip="$(timeout 15s getent ahostsv4 "$TRACE_HOST" | awk 'NR == 1 {print $1}' || true)"
+            if [[ -z "$ip" ]]; then
+              printf 'Runner DNS lookup failed for %s within 15 seconds\n' "$TRACE_HOST" >&2
+              return 1
+            fi
+            sudo nsenter --target "$pid" --net -- curl -q --fail --silent --show-error \
+              --noproxy '*' --resolve "$TRACE_HOST:443:$ip" --connect-timeout 5 \
+              --max-time 20 "$TRACE_URL" | grep -E '^warp=(on|plus)$'
+          }
+
+          adguard_https() {
+            local pid result
+            pid="$(docker inspect --format '{{.State.Pid}}' "$ADGUARD")"
+            result="$(sudo nsenter --target "$pid" --net -- curl -q --fail --silent --show-error \
+              --proxy socks5h://127.0.0.1:14664 --noproxy '' --connect-timeout 5 \
+              --max-time 20 --output /dev/null --write-out '%{http_code} %{ssl_verify_result}' \
+              "$TRACE_URL")"
+            [[ "$result" == '200 0' ]]
+            printf '%s\n' 'AdGuard SOCKS HTTPS: HTTP 200, TLS verified'
+          }
+
+          observe_container() {
+            local container="$1" duration="$2"
+            printf '%s: observing for %ss\n' "$container" "$duration"
+            wait_container_alive "$container" "$duration"
+            running "$container"
+          }
+
+          verify_warp() {
+            observe_container "$WARP" "$1"
+            warp_connected
+            warp_https
+          }
+
+          observe_adguard() {
+            authenticate_adguard
+            observe_container "$ADGUARD" "$1"
+          }
+
+          verify_adguard_network() {
+            adguard_connected
+            adguard_https
+            adguard_connected
+          }
+
+          case ${1:-} in
+            warp-standalone)
+              compose up -d --no-deps warp
+              verify_warp 60
+              docker rm -fv "$WARP"
+              ;;
+            adguard-standalone)
+              ADGUARD_NETWORK_MODE=bridge WARP_ENABLED=0 compose up -d --no-deps adguard
+              observe_adguard 60
+              # Keep this fresh instance for the next ordinary-network step.
+              ;;
+            without-warp)
+              verify_adguard_network
+              docker rm -fv "$ADGUARD"
+              ;;
+            with-warp)
+              compose up -d --no-deps warp
+              verify_warp 180
+              ADGUARD_NETWORK_MODE="container:$WARP" WARP_ENABLED=1 compose up -d --no-deps adguard
+              observe_adguard 180
+              timeout 15s docker exec "$ADGUARD" adguardvpn-cli config show 2>/dev/null |
+                grep -Ei '^[[:space:]]*outbound interface override:[[:space:]]*CloudflareWARP[[:space:]]*$' >/dev/null
+              verify_adguard_network
+              warp_connected
+              ;;
+            cleanup)
+              # Remove the namespace consumer before its owner, including anonymous volumes.
+              for container in "$ADGUARD" "$WARP"; do
+                if [[ "$(docker ps -a --filter "name=^/${container}$" --format '{{.Names}}')" == "$container" ]]; then
+                  docker rm -fv "$container"
+                fi
+              done
+              compose down --timeout 3 --remove-orphans --volumes
+              ;;
+            *)
+              exit 2
+              ;;
+          esac
+          VPN_TEST
+
+          chmod 0644 "$RUNNER_TEMP/warp-adguard-test/simple-entrypoint.sh"
+
       - name: Setup runner-local DNSCrypt Proxy 2
         id: setup_dnscrypt
         continue-on-error: true
-        run: bash scripts/ci/setup_dnscrypt_runner.sh
+        run: |
+          #!/usr/bin/env bash
+          # Requirements: install runner-local DNSCrypt Proxy 2 using Google DoH for the host and Docker bridge.
+          # Unknowns: the hosted Runner image and Docker bridge gateway are selected dynamically at runtime.
+          # Optimization: use official static Google DoH stamps; do not add resolver-list or multi-level bootstrap dependencies.
+          # Risks/verification: bind only loopback and the private Docker bridge gateway; verify host DNS and Google-reported ECS.
+          set -euo pipefail
+          export LC_ALL=C
+
+          readonly DNSCRYPT_VERSION="2.1.21"
+          readonly DNSCRYPT_ARCHIVE_URL="https://github.com/DNSCrypt/dnscrypt-proxy/releases/download/${DNSCRYPT_VERSION}/dnscrypt-proxy-linux_x86_64-${DNSCRYPT_VERSION}.tar.gz"
+          readonly DNSCRYPT_CONFIG_DIR="/etc/dnscrypt-proxy"
+          readonly DNSCRYPT_CONFIG_FILE="${DNSCRYPT_CONFIG_DIR}/dnscrypt-proxy.toml"
+          readonly DNSCRYPT_BINARY_PATH="/usr/sbin/dnscrypt-proxy"
+          readonly DNSCRYPT_UNIT_FILE="/etc/systemd/system/dnscrypt-proxy.service"
+          readonly DOCKER_DAEMON_CONFIG="/etc/docker/daemon.json"
+
+          for command_name in curl tar python3 docker sudo systemctl; do
+              command -v "${command_name}" >/dev/null 2>&1 || {
+                  printf 'Required command is missing: %s\n' "${command_name}" >&2
+                  exit 1
+              }
+          done
+
+          [[ "$(uname -m)" == "x86_64" ]] || {
+              printf 'DNSCrypt release asset supports x86_64 only; detected %s\n' "$(uname -m)" >&2
+              exit 1
+          }
+          sudo -n true
+
+          if ! command -v dig >/dev/null 2>&1; then
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq --no-install-recommends bind9-dnsutils
+          fi
+          command -v dig >/dev/null 2>&1
+
+          bridge_gateway="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"
+          [[ -n "${bridge_gateway}" ]] || {
+              printf 'Docker bridge gateway was not found.\n' >&2
+              exit 1
+          }
+          python3 - "${bridge_gateway}" <<'PY'
+          import ipaddress
+          import sys
+
+          gateway = ipaddress.ip_address(sys.argv[1])
+          if gateway.version != 4 or not gateway.is_private or gateway.is_loopback or gateway.is_link_local:
+              raise SystemExit(f"Unsupported Docker bridge gateway: {gateway}")
+          PY
+
+          sudo python3 - "${bridge_gateway}" "${DOCKER_DAEMON_CONFIG}" <<'PY'
+          import json
+          import os
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          gateway = sys.argv[1]
+          path = Path(sys.argv[2])
+          path.parent.mkdir(parents=True, exist_ok=True)
+
+          if path.exists():
+              try:
+                  config = json.loads(path.read_text(encoding="utf-8"))
+              except json.JSONDecodeError as exc:
+                  raise SystemExit(f"Invalid Docker daemon configuration {path}: {exc}") from exc
+              if not isinstance(config, dict):
+                  raise SystemExit(f"Docker daemon configuration must be a JSON object: {path}")
+          else:
+              config = {}
+
+          config["dns"] = [gateway]
+          fd, temporary_name = tempfile.mkstemp(prefix=".daemon.json.", dir=path.parent)
+          try:
+              with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                  json.dump(config, stream, indent=2)
+                  stream.write("\n")
+              os.chmod(temporary_name, 0o644)
+              os.replace(temporary_name, path)
+          finally:
+              try:
+                  os.unlink(temporary_name)
+              except FileNotFoundError:
+                  pass
+          PY
+
+          sudo systemctl restart docker.service
+          for attempt in {1..20}; do
+              if docker info >/dev/null 2>&1; then
+                  break
+              fi
+              sleep 1
+          done
+          docker info >/dev/null
+          gateway_after_restart="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"
+          [[ "${gateway_after_restart}" == "${bridge_gateway}" ]] || {
+              printf 'Docker bridge gateway changed across restart: %s -> %s\n' \
+                  "${bridge_gateway}" "${gateway_after_restart}" >&2
+              exit 1
+          }
+
+          temporary_directory="$(mktemp -d)"
+          trap 'rm -rf "${temporary_directory}"' EXIT
+          archive_path="${temporary_directory}/dnscrypt-proxy.tar.gz"
+          curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 \
+              "${DNSCRYPT_ARCHIVE_URL}" -o "${archive_path}"
+          tar -xzf "${archive_path}" -C "${temporary_directory}"
+          binary_path="$(find "${temporary_directory}" -type f -name dnscrypt-proxy -print -quit)"
+          [[ -n "${binary_path}" ]] || {
+              printf 'dnscrypt-proxy executable was not found in the official release archive.\n' >&2
+              exit 1
+          }
+          sudo install -m 0755 "${binary_path}" "${DNSCRYPT_BINARY_PATH}"
+          version_output="$("${DNSCRYPT_BINARY_PATH}" -version 2>&1)"
+          printf '%s\n' "${version_output}"
+          [[ "${version_output}" == *"${DNSCRYPT_VERSION}"* ]] || {
+              printf 'Unexpected DNSCrypt Proxy version; expected %s.\n' "${DNSCRYPT_VERSION}" >&2
+              exit 1
+          }
+
+          sudo install -d -m 0755 "${DNSCRYPT_CONFIG_DIR}"
+          sudo tee "${DNSCRYPT_CONFIG_FILE}" >/dev/null <<EOF
+          server_names = ["google", "google-alt"]
+          listen_addresses = ["127.0.0.1:53", "${bridge_gateway}:53"]
+          max_clients = 250
+
+          ipv4_servers = true
+          ipv6_servers = false
+          dnscrypt_servers = false
+          doh_servers = true
+          odoh_servers = false
+          require_dnssec = false
+          force_tcp = false
+
+          timeout = 5000
+          keepalive = 30
+          cache = true
+          cache_size = 512
+          log_level = 2
+          use_syslog = false
+
+          ignore_system_dns = true
+          netprobe_timeout = 30
+          netprobe_address = "8.8.8.8:53"
+
+          # Keep edns_client_subnet unset. Google Public DNS derives ECS from the
+          # public source address seen by Google and forwards at most /24 or /56.
+          # The Runner's private interface subnet is not a valid public ECS prefix.
+
+          [static."google"]
+          stamp = "sdns://AgUAAAAAAAAABzguOC44LjggalBisNF41VbxY7E7Gw8ZQ10CWIKRzHVYnf7m6xHI1cMHOC44LjguOAovZG5zLXF1ZXJ5"
+
+          [static."google-alt"]
+          stamp = "sdns://AgUAAAAAAAAABzguOC40LjQgalBisNF41VbxY7E7Gw8ZQ10CWIKRzHVYnf7m6xHI1cMHOC44LjQuNAovZG5zLXF1ZXJ5"
+          EOF
+
+          sudo "${DNSCRYPT_BINARY_PATH}" -check -config "${DNSCRYPT_CONFIG_FILE}"
+
+          sudo tee "${DNSCRYPT_UNIT_FILE}" >/dev/null <<'EOF'
+          [Unit]
+          Description=DNSCrypt Proxy 2 for GitHub Actions Runner
+          After=network-online.target docker.service
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          WorkingDirectory=/etc/dnscrypt-proxy
+          ExecStart=/usr/sbin/dnscrypt-proxy -config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+          Restart=on-failure
+          RestartSec=2
+          NoNewPrivileges=true
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+          sudo systemctl daemon-reload
+          sudo systemctl start dnscrypt-proxy.service
+          for attempt in {1..15}; do
+              if systemctl is-active --quiet dnscrypt-proxy.service; then
+                  break
+              fi
+              sleep 1
+          done
+          if ! systemctl is-active --quiet dnscrypt-proxy.service; then
+              sudo systemctl status dnscrypt-proxy.service --no-pager || true
+              exit 1
+          fi
+
+          if systemctl is-active --quiet systemd-resolved.service && command -v resolvectl >/dev/null 2>&1; then
+              sudo install -d -m 0755 /etc/systemd/resolved.conf.d
+              sudo tee /etc/systemd/resolved.conf.d/90-dnscrypt-proxy.conf >/dev/null <<'EOF'
+          [Resolve]
+          DNS=127.0.0.1
+          FallbackDNS=
+          Domains=~.
+          EOF
+              sudo systemctl restart systemd-resolved.service
+              sudo resolvectl flush-caches
+              sudo resolvectl status --no-pager
+          else
+              sudo rm -f /etc/resolv.conf
+              printf 'nameserver 127.0.0.1\noptions timeout:2 attempts:2\n' |
+                  sudo tee /etc/resolv.conf >/dev/null
+          fi
+
+          for attempt in {1..20}; do
+              if getent hosts example.com >/dev/null 2>&1; then
+                  break
+              fi
+              sleep 1
+          done
+          getent hosts example.com
+
+          ecs_output="$(dig @127.0.0.1 +time=5 +tries=2 +short TXT o-o.myaddr.l.google.com)"
+          printf '%s\n' "${ecs_output}"
+          ecs_prefix="$(printf '%s\n' "${ecs_output}" |
+              sed -n 's/^"edns0-client-subnet \([^"]*\)"$/\1/p' |
+              head -n 1)"
+          [[ -n "${ecs_prefix}" ]] || {
+              printf 'Google Public DNS did not report an ECS prefix for the Runner egress network.\n' >&2
+              exit 1
+          }
+          python3 - "${ecs_prefix}" <<'PY'
+          import ipaddress
+          import sys
+
+          network = ipaddress.ip_network(sys.argv[1], strict=False)
+          if not network.network_address.is_global:
+              raise SystemExit(f"Google reported a non-global ECS prefix: {network}")
+          maximum_prefix = 24 if network.version == 4 else 56
+          if network.prefixlen > maximum_prefix:
+              raise SystemExit(f"Google reported an over-specific ECS prefix: {network}")
+          print(f"Google-reported ECS prefix: {network}")
+          PY
+
+          printf 'DNSCrypt Proxy %s is ready; host DNS uses 127.0.0.1 and Docker bridge DNS uses %s.\n' \
+              "${DNSCRYPT_VERSION}" "${bridge_gateway}"
 
       - name: Inspect native Runner Chrony configuration
         id: inspect_chrony
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/inspect_chrony_runner.sh
+        run: |
+          set +e
+          set +o pipefail
+          #!/usr/bin/env bash
+          # Requirements: report the dynamically selected GitHub Runner's native time service and Chrony configuration.
+          # Unknowns: cloud provider, clock source, and PTP availability vary with the Runner selected at runtime.
+          # Optimization: inspect existing files and status only; do not install, restart, or tune any time service.
+          # Risks/verification: unavailable commands and services are reported without failing the VPN workflow.
+          set -u
+          export LC_ALL=C
+
+          printf '%s\n' '=== Native GitHub Runner clock configuration (read-only) ==='
+          printf '\n%s\n' '--- Operating system and kernel ---'
+          uname -a 2>&1 || true
+          if [[ -r /etc/os-release ]]; then
+              cat /etc/os-release
+          fi
+
+          if command -v systemctl >/dev/null 2>&1; then
+              for service in chrony.service chronyd.service systemd-timesyncd.service; do
+                  printf '\n--- %s ---\n' "${service}"
+                  systemctl show "${service}" \
+                      --property=LoadState,ActiveState,SubState,UnitFileState,FragmentPath 2>&1 || true
+                  systemctl cat "${service}" --no-pager 2>&1 || true
+              done
+          else
+              printf '\n%s\n' 'systemctl is unavailable.'
+          fi
+
+          for config_file in /etc/chrony/chrony.conf /etc/chrony.conf; do
+              if [[ -f "${config_file}" ]]; then
+                  printf '\n--- %s ---\n' "${config_file}"
+                  sed -n '1,240p' "${config_file}" 2>&1 || true
+              fi
+          done
+
+          for config_directory in /etc/chrony/conf.d /etc/chrony/chrony.d /etc/chrony/sources.d; do
+              if [[ -d "${config_directory}" ]]; then
+                  while IFS= read -r config_file; do
+                      printf '\n--- %s ---\n' "${config_file}"
+                      sed -n '1,200p' "${config_file}" 2>&1 || true
+                  done < <(find "${config_directory}" -maxdepth 1 -type f \
+                      \( -name '*.conf' -o -name '*.sources' \) -print | sort)
+              fi
+          done
+
+          if command -v chronyd >/dev/null 2>&1; then
+              printf '\n%s\n' '--- Chrony binary version ---'
+              chronyd -v 2>&1 || true
+          else
+              printf '\n%s\n' 'chronyd is not installed.'
+          fi
+
+          if command -v chronyc >/dev/null 2>&1; then
+              printf '\n%s\n' '--- chronyc tracking ---'
+              sudo -n chronyc tracking 2>&1 || chronyc tracking 2>&1 || true
+              printf '\n%s\n' '--- chronyc sources -v ---'
+              sudo -n chronyc sources -v 2>&1 || chronyc sources -v 2>&1 || true
+              printf '\n%s\n' '--- chronyc sourcestats -v ---'
+              sudo -n chronyc sourcestats -v 2>&1 || chronyc sourcestats -v 2>&1 || true
+          else
+              printf '\n%s\n' 'chronyc is not installed.'
+          fi
+
+          if command -v timedatectl >/dev/null 2>&1; then
+              printf '\n%s\n' '--- timedatectl status ---'
+              timedatectl status 2>&1 || true
+              printf '\n%s\n' '--- timedatectl synchronization properties ---'
+              timedatectl show \
+                  --property=NTPSynchronized \
+                  --property=NTP \
+                  --property=CanNTP \
+                  --property=TimeUSec \
+                  --property=Timezone 2>&1 || true
+          fi
+
+          printf '\n%s\n' '--- PTP devices ---'
+          shopt -s nullglob
+          ptp_devices=(/dev/ptp*)
+          if (( ${#ptp_devices[@]} )); then
+              ls -l "${ptp_devices[@]}" 2>&1 || true
+          else
+              printf '%s\n' 'No /dev/ptp* devices found.'
+          fi
+          for clock_name in /sys/class/ptp/ptp*/clock_name; do
+              [[ -r "${clock_name}" ]] || continue
+              printf '%s: ' "${clock_name}"
+              cat "${clock_name}" 2>&1 || true
+          done
+
+          printf '\n%s\n' 'Chrony inspection complete; no clock configuration or service was changed.'
 
       - name: Build Cloudflare WARP image
         id: build_warp
@@ -91,7 +1053,7 @@ jobs:
       # DNSCrypt/Chrony are optional runner diagnostics, not prerequisites for VPN tests.
       - name: Test WARP standalone (60s)
         id: warp_standalone
-        if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prepare_vpn_runtime.outcome == 'success' && steps.build_warp.outcome == 'success' }}
         timeout-minutes: 5
         env: &vpn_secrets
           APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
@@ -99,7 +1061,7 @@ jobs:
           APP_WARP_CLI_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
           APP_ADGUARDVPN_CLI_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
           APP_ADGUARDVPN_CLI_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-        run: bash scripts/ci/test_warp_adguard_simple.sh warp-standalone
+        run: bash "$RUNNER_TEMP/warp-adguard-test/test.sh" warp-standalone
 
       - name: Prepare AdGuard device-code browser authentication
         id: adguard_auth_runtime
@@ -128,16 +1090,16 @@ jobs:
 
       - name: Test AdGuard VPN standalone (60s)
         id: adguard_standalone
-        if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' && steps.adguard_auth_runtime.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prepare_vpn_runtime.outcome == 'success' && steps.build_adguard.outcome == 'success' && steps.adguard_auth_runtime.outcome == 'success' }}
         timeout-minutes: 10
         env: *vpn_secrets
-        run: bash scripts/ci/test_warp_adguard_simple.sh adguard-standalone
+        run: bash "$RUNNER_TEMP/warp-adguard-test/test.sh" adguard-standalone
 
       - name: Test AdGuard VPN without WARP
         id: adguard_without_warp
         if: ${{ !cancelled() && steps.adguard_standalone.outcome == 'success' }}
         timeout-minutes: 2
-        run: bash scripts/ci/test_warp_adguard_simple.sh without-warp
+        run: bash "$RUNNER_TEMP/warp-adguard-test/test.sh" without-warp
 
       - name: Verify DNSCrypt from Docker bridge
         id: verify_dnscrypt
@@ -147,16 +1109,70 @@ jobs:
               steps.setup_dnscrypt.outcome == 'success' &&
               steps.inspect_chrony.outcome == 'success' &&
               (steps.build_warp.outcome == 'success' || steps.build_adguard.outcome == 'success') }}
-        run: bash scripts/ci/verify_dnscrypt_runner.sh
+        run: |
+          #!/usr/bin/env bash
+          # Requirements: verify Docker bridge containers resolve through the runner-local DNSCrypt listener.
+          # Unknowns: one or both VPN images may be unavailable if an independent image build failed.
+          # Optimization: reuse an already-built test image; do not pull a separate diagnostic image.
+          # Risks/verification: require the container resolver to equal the private bridge gateway and resolve a public name.
+          set -euo pipefail
+          export LC_ALL=C
+
+          bridge_gateway="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"
+          [[ -n "${bridge_gateway}" ]] || {
+              printf 'Docker bridge gateway was not found.\n' >&2
+              exit 1
+          }
+
+          tested_images=0
+          for image in local/cloudflare-warp:test local/adguardvpn-cli:test; do
+              if ! docker image inspect "${image}" >/dev/null 2>&1; then
+                  continue
+              fi
+
+              printf '\n--- Docker DNS verification: %s ---\n' "${image}"
+              resolver_file="$(docker run --rm --network bridge --entrypoint /bin/sh "${image}" -c 'cat /etc/resolv.conf')"
+              printf '%s\n' "${resolver_file}"
+              if ! grep -Fqx "nameserver ${bridge_gateway}" <<<"${resolver_file}"; then
+                  printf 'Container %s does not use the DNSCrypt bridge gateway %s.\n' \
+                      "${image}" "${bridge_gateway}" >&2
+                  exit 1
+              fi
+
+              docker run --rm --network bridge --entrypoint /bin/sh "${image}" -c '
+                  set -eu
+                  if command -v getent >/dev/null 2>&1; then
+                      getent hosts example.com >/dev/null
+                  elif command -v nslookup >/dev/null 2>&1; then
+                      nslookup example.com >/dev/null
+                  else
+                      printf "No DNS lookup utility is available in the test image.\n" >&2
+                      exit 1
+                  fi
+              '
+              printf 'DNSCrypt resolution passed in %s.\n' "${image}"
+              tested_images=$((tested_images + 1))
+          done
+
+          if ((tested_images == 0)); then
+              printf 'No successfully built VPN image was available for the Docker DNS check.\n' >&2
+              exit 1
+          fi
+
+          printf 'Docker bridge DNSCrypt verification passed for %s image(s); gateway=%s.\n' \
+              "${tested_images}" "${bridge_gateway}"
 
       - name: Test AdGuard VPN with WARP
         id: adguard_with_warp
         if: ${{ !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success' }}
         timeout-minutes: 12
         env: *vpn_secrets
-        run: bash scripts/ci/test_warp_adguard_simple.sh with-warp
+        run: bash "$RUNNER_TEMP/warp-adguard-test/test.sh" with-warp
 
       - name: Cleanup integration containers
         if: always()
         timeout-minutes: 2
-        run: bash scripts/ci/test_warp_adguard_simple.sh cleanup
+        run: |
+          if [[ -f "$RUNNER_TEMP/warp-adguard-test/test.sh" ]]; then
+            bash "$RUNNER_TEMP/warp-adguard-test/test.sh" cleanup
+          fi

@@ -85,6 +85,18 @@ def validate_workflow(root):
 
 
 
+def inline_run(workflow, name):
+    step = workflow.split("      - name: " + name + "\n", 1)[1].split("\n      - name:", 1)[0]
+    match = re.search(r"^        run: \|\n((?:          [^\n]*\n|\n)*)", step + "\n", re.MULTILINE)
+    assert match, "Missing inline run block: " + name
+    return textwrap.dedent(match[1])
+
+
+def inline_vpn_source(workflow, marker):
+    prepare = inline_run(workflow, "Prepare inline VPN runtime files")
+    return prepare.split("<<'" + marker + "'\n", 1)[1].split("\n" + marker + "\n", 1)[0] + "\n"
+
+
 def validate_warp_adguard_contract(root):
     flow = root / ".github/workflows" / WARP_WORKFLOW_NAME
     workflow = flow.read_text(encoding="utf-8")
@@ -103,13 +115,9 @@ def validate_warp_adguard_contract(root):
         "      - main\n"
         "    paths:\n"
         f"      - '.github/workflows/{WARP_WORKFLOW_NAME}'\n"
-        "      - 'scripts/ci/setup_dnscrypt_runner.sh'\n"
-        "      - 'scripts/ci/inspect_chrony_runner.sh'\n"
-        "      - 'scripts/ci/verify_dnscrypt_runner.sh'\n"
-        "      - 'scripts/ci/test_warp_adguard_simple.sh'\n"
-        "      - 'tests/integration/warp-adguard/**'\n\n"
+        "\n"
     )
-    assert expected_triggers in workflow, "WARP/AdGuard triggers must include the workflow and its direct test dependencies"
+    assert expected_triggers in workflow, "WARP/AdGuard trigger must reference the self-contained workflow"
     assert "permissions: write-all" in workflow
     assert set(re.findall(r"\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}", workflow)) == required_secrets
     for name in required_secrets:
@@ -130,20 +138,20 @@ def validate_warp_adguard_contract(root):
     assert workflow.count("steps.inspect_chrony.outcome == 'success'") == 1
     assert "steps.verify_dnscrypt.outcome" not in workflow
     assert workflow.count("if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}") == 4
-    assert "if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}" in workflow
-    assert "if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' && steps.adguard_auth_runtime.outcome == 'success' }}" in workflow
+    assert "if: ${{ !cancelled() && steps.prepare_vpn_runtime.outcome == 'success' && steps.build_warp.outcome == 'success' }}" in workflow
+    assert "if: ${{ !cancelled() && steps.prepare_vpn_runtime.outcome == 'success' && steps.build_adguard.outcome == 'success' && steps.adguard_auth_runtime.outcome == 'success' }}" in workflow
     assert "steps.build_warp.outcome == 'success'" in workflow
     assert "steps.build_adguard.outcome == 'success'" in workflow
-    setup_offset = workflow.index("bash scripts/ci/setup_dnscrypt_runner.sh")
-    chrony_offset = workflow.index("bash scripts/ci/inspect_chrony_runner.sh")
+    setup_offset = workflow.index("Setup runner-local DNSCrypt Proxy 2")
+    chrony_offset = workflow.index("Inspect native Runner Chrony configuration")
     warp_build_offset = workflow.index("Build Cloudflare WARP image")
     adguard_build_offset = workflow.index("Build AdGuard VPN CLI image")
-    verify_offset = workflow.index("bash scripts/ci/verify_dnscrypt_runner.sh")
-    warp_test_offset = workflow.index("bash scripts/ci/test_warp_adguard_simple.sh warp-standalone")
+    verify_offset = workflow.index("Verify DNSCrypt from Docker bridge")
+    warp_test_offset = workflow.index('bash "$RUNNER_TEMP/warp-adguard-test/test.sh" warp-standalone')
     auth_offset = workflow.index("Prepare AdGuard device-code browser authentication")
-    adguard_test_offset = workflow.index("bash scripts/ci/test_warp_adguard_simple.sh adguard-standalone")
-    ordinary_offset = workflow.index("bash scripts/ci/test_warp_adguard_simple.sh without-warp")
-    combined_offset = workflow.index("bash scripts/ci/test_warp_adguard_simple.sh with-warp")
+    adguard_test_offset = workflow.index('bash "$RUNNER_TEMP/warp-adguard-test/test.sh" adguard-standalone')
+    ordinary_offset = workflow.index('bash "$RUNNER_TEMP/warp-adguard-test/test.sh" without-warp')
+    combined_offset = workflow.index('bash "$RUNNER_TEMP/warp-adguard-test/test.sh" with-warp')
     assert setup_offset < chrony_offset < warp_build_offset < warp_test_offset < auth_offset
     assert auth_offset < adguard_build_offset < adguard_test_offset < ordinary_offset < verify_offset < combined_offset
     step_names = re.findall(r"^      - name: (.+)$", workflow, re.MULTILINE)
@@ -156,11 +164,10 @@ def validate_warp_adguard_contract(root):
     assert "steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success'" in workflow
     assert "test_warp_adguard.sh" not in workflow
     steps = ("warp-standalone", "adguard-standalone", "without-warp", "with-warp", "cleanup")
-    offsets = [workflow.index("bash scripts/ci/test_warp_adguard_simple.sh " + step) for step in steps]
+    offsets = [workflow.index('bash "$RUNNER_TEMP/warp-adguard-test/test.sh" ' + step) for step in steps]
     assert offsets == sorted(offsets)
 
-    folder = root / "tests/integration/warp-adguard"
-    compose = (folder / "simple-compose.yml").read_text(encoding="utf-8")
+    compose = inline_vpn_source(workflow, "VPN_COMPOSE")
     services = compose.split("services:\n", 1)[1].split("\nsecrets:\n", 1)[0]
     assert re.findall(r"^  ([a-z0-9_-]+):\s*$", services, re.MULTILINE) == ["warp", "adguard"]
     assert 'network_mode: "${ADGUARD_NETWORK_MODE:-bridge}"' in compose
@@ -175,8 +182,8 @@ def validate_warp_adguard_contract(root):
     assert "adguard-data:/root/.local/share/adguardvpn-cli" in compose
     assert "volumes:\n  adguard-data: {}" in compose
 
-    entrypoint = (folder / "simple-entrypoint.sh").read_text(encoding="utf-8")
-    test_script = (root / "scripts/ci/test_warp_adguard_simple.sh").read_text(encoding="utf-8")
+    entrypoint = inline_vpn_source(workflow, "VPN_ENTRYPOINT")
+    test_script = inline_vpn_source(workflow, "VPN_TEST")
     assert 'adguardvpn-cli login > "$login_log" 2>&1 &' in entrypoint
     assert "authentication_available" in entrypoint
     assert "AdGuard CLI browser login started." in entrypoint
@@ -191,8 +198,8 @@ def validate_warp_adguard_contract(root):
     assert 'ADGUARD_NETWORK_MODE=bridge WARP_ENABLED=0' in test_script
     assert 'ADGUARD_NETWORK_MODE="container:$WARP" WARP_ENABLED=1' in test_script
     assert "adguard_device_auth.py" in test_script and "authenticate_adguard" in test_script
-    auth_script = (folder / "adguard_device_auth.py").read_text(encoding="utf-8")
-    compile(auth_script, str(folder / "adguard_device_auth.py"), "exec")
+    auth_script = inline_vpn_source(workflow, "VPN_AUTH")
+    compile(auth_script, "inline VPN_AUTH", "exec")
     assert "APP_ADGUARDVPN_CLI_USERNAME" in auth_script
     assert "APP_ADGUARDVPN_CLI_PASSWORD" in auth_script
     assert "print(device_url" not in auth_script
@@ -214,9 +221,9 @@ def validate_warp_adguard_contract(root):
     assert "nsenter" in test_script and "warp=(on|plus)" in test_script
     assert "docker compose logs" not in test_script
 
-    dnscrypt_setup = (root / "scripts/ci/setup_dnscrypt_runner.sh").read_text(encoding="utf-8")
-    chrony_inspect = (root / "scripts/ci/inspect_chrony_runner.sh").read_text(encoding="utf-8")
-    dnscrypt_verify = (root / "scripts/ci/verify_dnscrypt_runner.sh").read_text(encoding="utf-8")
+    dnscrypt_setup = inline_run(workflow, "Setup runner-local DNSCrypt Proxy 2")
+    chrony_inspect = inline_run(workflow, "Inspect native Runner Chrony configuration")
+    dnscrypt_verify = inline_run(workflow, "Verify DNSCrypt from Docker bridge")
     assert 'DNSCRYPT_VERSION="2.1.21"' in dnscrypt_setup
     assert 'dnscrypt-proxy-linux_x86_64-${DNSCRYPT_VERSION}.tar.gz' in dnscrypt_setup
     assert 'DNSCRYPT_BINARY_PATH="/usr/sbin/dnscrypt-proxy"' in dnscrypt_setup
@@ -244,6 +251,7 @@ def validate_warp_adguard_contract(root):
         assert "APP_" not in source
 
     for source, shell in (
+        (inline_run(workflow, "Prepare inline VPN runtime files"), "bash"),
         (entrypoint, "sh"),
         (test_script, "bash"),
         (dnscrypt_setup, "bash"),
@@ -283,13 +291,6 @@ def write_warp_test_fixtures(root):
         ".github/workflows/" + WARP_WORKFLOW_NAME,
         ".github/workflows/" + OPENWRT_WORKFLOW_NAME,
         "application/openwrt/test-runtime.sh",
-        "tests/integration/warp-adguard/simple-compose.yml",
-        "tests/integration/warp-adguard/simple-entrypoint.sh",
-        "tests/integration/warp-adguard/adguard_device_auth.py",
-        "scripts/ci/test_warp_adguard_simple.sh",
-        "scripts/ci/setup_dnscrypt_runner.sh",
-        "scripts/ci/inspect_chrony_runner.sh",
-        "scripts/ci/verify_dnscrypt_runner.sh",
     )
     for relative in relative_paths:
         source = ROOT / relative
@@ -359,13 +360,14 @@ class WorkflowContractTests(unittest.TestCase):
 
 
     def test_adguard_device_auth_rejects_invalid_url_and_missing_credentials(self):
-        auth_script = ROOT / "tests/integration/warp-adguard/adguard_device_auth.py"
+        workflow = (ROOT / ".github/workflows" / WARP_WORKFLOW_NAME).read_text(encoding="utf-8")
+        auth_script = inline_vpn_source(workflow, "VPN_AUTH")
         environment = os.environ.copy()
         environment.pop("APP_ADGUARDVPN_CLI_USERNAME", None)
         environment.pop("APP_ADGUARDVPN_CLI_PASSWORD", None)
 
         invalid = subprocess.run(
-            [sys.executable, str(auth_script)],
+            [sys.executable, "-c", auth_script],
             input="https://example.com/\n",
             text=True,
             capture_output=True,
@@ -376,7 +378,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("example.com", invalid.stderr)
 
         missing = subprocess.run(
-            [sys.executable, str(auth_script)],
+            [sys.executable, "-c", auth_script],
             input="https://auth.adguard.io/device_code?user_code=ABCD-1234\n",
             text=True,
             capture_output=True,
