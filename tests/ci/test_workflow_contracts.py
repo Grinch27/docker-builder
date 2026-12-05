@@ -92,11 +92,6 @@ def inline_run(workflow, name):
     return textwrap.dedent(match[1])
 
 
-def inline_vpn_source(workflow, marker):
-    prepare = inline_run(workflow, "Prepare inline VPN runtime files")
-    return prepare.split("<<'" + marker + "'\n", 1)[1].split("\n" + marker + "\n", 1)[0] + "\n"
-
-
 def validate_warp_adguard_contract(root):
     flow = root / ".github/workflows" / WARP_WORKFLOW_NAME
     workflow = flow.read_text(encoding="utf-8")
@@ -147,8 +142,8 @@ def validate_warp_adguard_contract(root):
     assert workflow.count("steps.inspect_chrony.outcome == 'success'") == 1
     assert "steps.verify_dnscrypt.outcome" not in workflow
     assert workflow.count("if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}") == 3
-    assert "if: ${{ !cancelled() && steps.prepare_vpn_runtime.outcome == 'success' && steps.build_warp.outcome == 'success' }}" in workflow
-    assert "if: ${{ !cancelled() && steps.prepare_vpn_runtime.outcome == 'success' && steps.build_adguard.outcome == 'success' }}" in workflow
+    assert "if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}" in workflow
+    assert "if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}" in workflow
     assert "steps.build_warp.outcome == 'success'" in workflow
     assert "steps.build_adguard.outcome == 'success'" in workflow
     setup_offset = workflow.index("Setup runner-local DNSCrypt Proxy 2")
@@ -181,63 +176,31 @@ def validate_warp_adguard_contract(root):
     combined = inline_run(workflow, "Test AdGuard VPN with WARP")
     cleanup = inline_run(workflow, "Cleanup integration containers")
 
-    compose = inline_vpn_source(workflow, "VPN_COMPOSE")
-    services = compose.split("services:\n", 1)[1]
-    assert re.findall(r"^  ([a-z0-9_-]+):\s*$", services, re.MULTILINE) == ["warp-cli", "adguardvpn-cli"]
-    assert 'network_mode: "${ADGUARD_NETWORK_MODE:-bridge}"' in compose
-    assert "/dev/net/tun:/dev/net/tun" in compose
-    assert "NET_ADMIN" in compose and "NET_RAW" in compose
-    assert "3proxy" not in compose and "grinch27/curl" not in compose
-    assert not re.search(r"^\s*(?:dns|ports):", compose, re.MULTILINE)
-    assert compose.count("privileged: false") == 2
-    assert compose.count("driver: local") == 2
-    assert compose.count('max-size: "256k"') == 2
-    assert compose.count('max-file: "2"') == 2
-    assert not re.search(r"^\s*secrets:", compose, re.MULTILINE)
-    assert "/run/secrets/" not in compose
-    assert 'ADGUARD_USERNAME: "${ADGUARD_USERNAME:-}"' in compose
-    assert 'CF_Access_Client_Secret: "${APP_WARP_CLI_CLIENT_SECRET:-}"' in compose
-    assert 'ADGUARD_PASSWORD: "${ADGUARD_PASSWORD:-}"' in compose
-    assert "adguard-data:" not in compose
-
-    assert "simple-entrypoint.sh" not in workflow
-    assert "VPN_ENTRYPOINT" not in workflow
-    assert compose.count("entrypoint: []") == 2
-    assert "container_name: warp-cli" in compose
-    assert "container_name: adguardvpn-cli" in compose
-    commands = re.findall(
-        r"^    command:\n      - /bin/sh\n      - -eu[x]?c\n      - \|\n((?:        [^\n]*\n|\n)*)",
-        compose, re.MULTILINE,
-    )
-    assert len(commands) == 2
-    for command in commands:
-        assert not re.search(r"(?<!\$)\$(?!\$)", command), "Shell dollar must be escaped for Compose"
-        result = subprocess.run(
-            ["sh", "-n"], input=textwrap.dedent(command).replace("$$", "$"),
-            text=True, capture_output=True,
-        )
-        assert result.returncode == 0, result.stderr
-    entrypoint = "\n".join(textwrap.dedent(command).replace("$$", "$") for command in commands)
-    assert "ADGUARD_USERNAME_MASK_PROBE" not in workflow
-    assert compose.count("      - -euxc") == 2
-    assert 'adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"' in entrypoint
-    assert 'exit "$rc"' in entrypoint
-    assert "set +x" in commands[0] and "set -x" in commands[0]
-    assert "set +x" not in commands[1]
-    assert "ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}" in workflow
-    assert "ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}" in workflow
-    assert "set-protocol quic" in entrypoint and "set-debug-logging off" in entrypoint
-    assert "set-dns " not in entrypoint
-    assert "<key>auto_connect</key><integer>1</integer>" in entrypoint
-    assert "filter_logs" not in workflow
+    for retired in (
+        "Prepare inline VPN runtime files", "prepare_vpn_runtime",
+        "docker compose", "VPN_COMPOSE", "/warp-adguard-test/",
+        "VPN_AUTH", "VPN_ENTRYPOINT", "simple-entrypoint.sh",
+        "adguard_device_auth.py", "selenium", "ChromeDriver", "device_code",
+        "adguard_auth_runtime", "filter_logs", "ADGUARD_USERNAME_MASK_PROBE",
+    ):
+        assert retired not in workflow
     for source, service in zip(standalone, ("warp-cli", "adguardvpn-cli")):
-        assert "up -d --no-deps " + service in source
+        assert "docker run -d" in source
+        assert "--name " + service in source
+        assert "--network bridge" in source
+        assert "--cap-drop ALL" in source
+        assert "--device /dev/net/tun:/dev/net/tun" in source
+        assert "--security-opt no-new-privileges:true" in source
+        assert "--log-driver local --log-opt max-size=256k --log-opt max-file=2" in source
         assert "60s docker logs --follow --timestamps " + service in source
         assert "docker wait " + service in source
         for extra in ("docker inspect", "docker exec", "nsenter", "grep -Fx 'AdGuard CLI login succeeded.'"):
             assert extra not in source
-    assert 'ADGUARD_NETWORK_MODE=bridge WARP_ENABLED=0' in standalone[1]
-    assert 'ADGUARD_NETWORK_MODE="container:$WARP" WARP_ENABLED=1' in combined
+    assert "--cap-add NET_ADMIN --cap-add NET_RAW" in standalone[0]
+    assert "--env ADGUARD_USERNAME --env ADGUARD_PASSWORD" in standalone[1]
+    assert "--env WARP_ENABLED=0" in standalone[1]
+    assert "--network container:warp-cli" in combined
+    assert "--env WARP_ENABLED=1" in combined
     assert 'observe_container "$WARP" 180' in combined
     assert 'observe_container "$ADGUARD" 180' in combined
     assert "State.ExitCode" in combined and "State.Running" in combined
@@ -247,10 +210,28 @@ def validate_warp_adguard_contract(root):
         assert "socks5h://127.0.0.1:14664" in source
         assert "nsenter" in source
     assert "docker rm -fv adguardvpn-cli warp-cli" in cleanup
-    for retired in ("VPN_AUTH", "adguard_device_auth.py", "selenium", "ChromeDriver", "device_code", "adguard_auth_runtime"):
-        assert retired not in workflow
-    assert 'mktemp "$state_dir/.mdm.xml.XXXXXX"' in entrypoint
-    assert 'mv "$mdm_tmp" "$state_dir/mdm.xml"' in entrypoint
+    for source in (*standalone, combined):
+        assert "--entrypoint /bin/sh" in source
+        assert ":test -euxc" in source
+        assert "--privileged" not in source and "--publish" not in source
+    def command(source, marker):
+        return source.split("<<'" + marker + "'\n", 1)[1].split("\n" + marker + "\n", 1)[0]
+    warp_command = command(standalone[0], "WARP_COMMAND")
+    adguard_command = command(standalone[1], "ADGUARD_COMMAND")
+    assert warp_command == command(combined, "WARP_COMMAND")
+    assert adguard_command == command(combined, "ADGUARD_COMMAND")
+    for entrypoint in (warp_command, adguard_command):
+        assert "$$" not in entrypoint
+        result = subprocess.run(["sh", "-n"], input=entrypoint, text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+    assert '<key>auto_connect</key><integer>1</integer>' in warp_command
+    assert 'mktemp "$state_dir/.mdm.xml.XXXXXX"' in warp_command
+    assert 'mv "$mdm_tmp" "$state_dir/mdm.xml"' in warp_command
+    assert 'adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"' in adguard_command
+    assert "set +x" not in adguard_command
+    assert 'exit "$rc"' in adguard_command
+    assert "set-protocol quic" in adguard_command
+    assert "set-dns " not in adguard_command
 
     dnscrypt_setup = inline_run(workflow, "Setup runner-local DNSCrypt Proxy 2")
     chrony_inspect = inline_run(workflow, "Inspect native Runner Chrony configuration")
@@ -282,7 +263,6 @@ def validate_warp_adguard_contract(root):
         assert "APP_" not in source
 
     for source, shell in (
-        (inline_run(workflow, "Prepare inline VPN runtime files"), "bash"),
         *((source, "bash") for source in (*standalone, ordinary, combined, cleanup)),
         (dnscrypt_setup, "bash"),
         (chrony_inspect, "bash"),

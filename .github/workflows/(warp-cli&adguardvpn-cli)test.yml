@@ -60,146 +60,6 @@ jobs:
         id: checkout
         uses: actions/checkout@main
 
-      - name: Prepare inline VPN runtime files
-        id: prepare_vpn_runtime
-        run: |
-          # Single source: this workflow. Materialize only files needed at runtime by Docker or Python.
-          set -euo pipefail
-          install -d -m 0700 "$RUNNER_TEMP/warp-adguard-test"
-          umask 022
-          cat > "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" <<'VPN_COMPOSE'
-          # Fresh containers; direct account/password login, Actions-native log masking.
-          # Unknown: default bridge DNS and QUIC behavior require an actual Runner test.
-          name: warp-adguard-simple-test
-
-          services:
-            warp-cli:
-              container_name: warp-cli
-              image: local/cloudflare-warp:test
-              platform: linux/amd64
-              network_mode: bridge
-              cap_drop:
-                - ALL
-              cap_add:
-                - NET_ADMIN
-                - NET_RAW
-              privileged: false
-              security_opt:
-                - no-new-privileges:true
-              devices:
-                - /dev/net/tun:/dev/net/tun
-              sysctls:
-                net.ipv6.conf.all.disable_ipv6: "0"
-                net.ipv6.conf.default.disable_ipv6: "0"
-              environment:
-                WARP_ORGANIZATION: "${APP_WARP_CLI_ORGANIZATION:-}"
-                CF_Access_Client_Id: "${APP_WARP_CLI_CLIENT_ID:-}"
-                CF_Access_Client_Secret: "${APP_WARP_CLI_CLIENT_SECRET:-}"
-              logging:
-                driver: local
-                options:
-                  max-size: "256k"
-                  max-file: "2"
-              stdin_open: false
-              tty: false
-              entrypoint: []
-              command:
-                - /bin/sh
-                - -euxc
-                - |
-                  umask 077
-                  export LC_ALL=C
-                  set +x
-                  xml_secret() {
-                      value=$$1
-                      [ -n "$$value" ] || return 1
-                      case "$$value" in *[![:print:]]*) return 1 ;; esac
-                      printf '%s' "$$value" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
-                  }
-                  organization=$$(xml_secret "$$WARP_ORGANIZATION")
-                  client_id=$$(xml_secret "$$CF_Access_Client_Id")
-                  client_secret=$$(xml_secret "$$CF_Access_Client_Secret")
-                  state_dir=/var/lib/cloudflare-warp
-                  mkdir -p "$$state_dir"
-                  chmod 700 "$$state_dir"
-                  mdm_tmp=$$(mktemp "$$state_dir/.mdm.xml.XXXXXX")
-                  trap 'rm -f "$$mdm_tmp"' EXIT
-                  printf '%s\n' \
-                    '<dict>' \
-                    "<key>organization</key><string>$$organization</string>" \
-                    "<key>auth_client_id</key><string>$$client_id</string>" \
-                    "<key>auth_client_secret</key><string>$$client_secret</string>" \
-                    '<key>auto_connect</key><integer>1</integer>' \
-                    '<key>onboarding</key><false/>' \
-                    '<key>service_mode</key><string>warp</string>' \
-                    '</dict>' > "$$mdm_tmp"
-                  chmod 600 "$$mdm_tmp"
-                  mv "$$mdm_tmp" "$$state_dir/mdm.xml"
-                  trap - EXIT
-                  unset WARP_ORGANIZATION CF_Access_Client_Id CF_Access_Client_Secret organization client_id client_secret
-                  set -x
-                  exec /bin/warp-svc
-
-            adguardvpn-cli:
-              container_name: adguardvpn-cli
-              image: local/adguardvpn-cli:test
-              platform: linux/amd64
-              network_mode: "${ADGUARD_NETWORK_MODE:-bridge}"
-              cap_drop:
-                - ALL
-              privileged: false
-              security_opt:
-                - no-new-privileges:true
-              devices:
-                - /dev/net/tun:/dev/net/tun
-              environment:
-                WARP_ENABLED: "${WARP_ENABLED:-0}"
-                ADGUARD_USERNAME: "${ADGUARD_USERNAME:-}"
-                ADGUARD_PASSWORD: "${ADGUARD_PASSWORD:-}"
-              logging:
-                driver: local
-                options:
-                  max-size: "256k"
-                  max-file: "2"
-              stdin_open: false
-              tty: false
-              entrypoint: []
-              command:
-                - /bin/sh
-                - -euxc
-                - |
-                  uname -a
-                  adguardvpn-cli --version
-                  adguardvpn-cli config set-mode socks
-                  adguardvpn-cli config set-socks-port 14664
-                  adguardvpn-cli config set-socks-host 127.0.0.1
-                  adguardvpn-cli config set-tun-routing-mode none
-                  adguardvpn-cli config set-change-system-dns off
-                  adguardvpn-cli config set-crash-reporting off
-                  adguardvpn-cli config set-telemetry off
-                  adguardvpn-cli config set-protocol quic
-                  adguardvpn-cli config set-debug-logging off
-                  : "$${ADGUARD_USERNAME:?}" "$${ADGUARD_PASSWORD:?}"
-                  if adguardvpn-cli login --username "$$ADGUARD_USERNAME" --password "$$ADGUARD_PASSWORD" > /run/adguard-login.log 2>&1; then
-                    rm -f /run/adguard-login.log
-                    printf '%s\n' 'AdGuard CLI login succeeded.'
-                  else
-                    rc=$$?
-                    rm -f /run/adguard-login.log
-                    printf 'AdGuard CLI login failed (exit %s).\n' "$$rc" >&2
-                    exit "$$rc"
-                  fi
-                  unset ADGUARD_USERNAME ADGUARD_PASSWORD
-                  if [ "$${WARP_ENABLED:-0}" = 1 ]; then
-                    adguardvpn-cli config set-bound-if-override CloudflareWARP
-                  fi
-                  exec adguardvpn-cli connect --location Dallas --no-fork --verbose
-          VPN_COMPOSE
-
-
-
-
-
       - name: Setup runner-local DNSCrypt Proxy 2
         id: setup_dnscrypt
         continue-on-error: true
@@ -554,7 +414,7 @@ jobs:
       # DNSCrypt/Chrony are optional runner diagnostics, not prerequisites for VPN tests.
       - name: Test WARP standalone (60s)
         id: warp_standalone
-        if: ${{ !cancelled() && steps.prepare_vpn_runtime.outcome == 'success' && steps.build_warp.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}
         timeout-minutes: 5
         env: &vpn_secrets
           APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
@@ -563,7 +423,56 @@ jobs:
           ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
           ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
         run: |
-          docker compose --file "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" up -d --no-deps warp-cli
+          docker run -d \
+            --name warp-cli \
+            --platform linux/amd64 \
+            --network bridge \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --device /dev/net/tun:/dev/net/tun \
+            --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
+            --cap-add NET_ADMIN --cap-add NET_RAW \
+            --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+            --sysctl net.ipv6.conf.default.disable_ipv6=0 \
+            --env WARP_ORGANIZATION="$APP_WARP_CLI_ORGANIZATION" \
+            --env CF_Access_Client_Id="$APP_WARP_CLI_CLIENT_ID" \
+            --env CF_Access_Client_Secret="$APP_WARP_CLI_CLIENT_SECRET" \
+            --entrypoint /bin/sh \
+            local/cloudflare-warp:test -euxc "$(cat <<'WARP_COMMAND'
+          umask 077
+          export LC_ALL=C
+          set +x
+          xml_secret() {
+              value=$1
+              [ -n "$value" ] || return 1
+              case "$value" in *[![:print:]]*) return 1 ;; esac
+              printf '%s' "$value" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+          }
+          organization=$(xml_secret "$WARP_ORGANIZATION")
+          client_id=$(xml_secret "$CF_Access_Client_Id")
+          client_secret=$(xml_secret "$CF_Access_Client_Secret")
+          state_dir=/var/lib/cloudflare-warp
+          mkdir -p "$state_dir"
+          chmod 700 "$state_dir"
+          mdm_tmp=$(mktemp "$state_dir/.mdm.xml.XXXXXX")
+          trap 'rm -f "$mdm_tmp"' EXIT
+          printf '%s\n' \
+            '<dict>' \
+            "<key>organization</key><string>$organization</string>" \
+            "<key>auth_client_id</key><string>$client_id</string>" \
+            "<key>auth_client_secret</key><string>$client_secret</string>" \
+            '<key>auto_connect</key><integer>1</integer>' \
+            '<key>onboarding</key><false/>' \
+            '<key>service_mode</key><string>warp</string>' \
+            '</dict>' > "$mdm_tmp"
+          chmod 600 "$mdm_tmp"
+          mv "$mdm_tmp" "$state_dir/mdm.xml"
+          trap - EXIT
+          unset WARP_ORGANIZATION CF_Access_Client_Id CF_Access_Client_Secret organization client_id client_secret
+          set -x
+          exec /bin/warp-svc
+          WARP_COMMAND
+          )"
           if timeout --kill-after=2s 60s docker logs --follow --timestamps warp-cli; then
             exit_code="$(timeout 5s docker wait warp-cli)"
             [[ "$exit_code" == 0 ]] || exit "$exit_code"
@@ -593,11 +502,48 @@ jobs:
 
       - name: Test AdGuard VPN standalone (60s)
         id: adguard_standalone
-        if: ${{ !cancelled() && steps.prepare_vpn_runtime.outcome == 'success' && steps.build_adguard.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}
         timeout-minutes: 10
         env: *vpn_secrets
         run: |
-          ADGUARD_NETWORK_MODE=bridge WARP_ENABLED=0 docker compose --file "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" up -d --no-deps adguardvpn-cli
+          docker run -d \
+            --name adguardvpn-cli \
+            --platform linux/amd64 \
+            --network bridge \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --device /dev/net/tun:/dev/net/tun \
+            --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
+            --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
+            --env WARP_ENABLED=0 \
+            --entrypoint /bin/sh \
+            local/adguardvpn-cli:test -euxc "$(cat <<'ADGUARD_COMMAND'
+          uname -a
+          adguardvpn-cli --version
+          adguardvpn-cli config set-mode socks
+          adguardvpn-cli config set-socks-port 14664
+          adguardvpn-cli config set-socks-host 127.0.0.1
+          adguardvpn-cli config set-tun-routing-mode none
+          adguardvpn-cli config set-change-system-dns off
+          adguardvpn-cli config set-crash-reporting off
+          adguardvpn-cli config set-telemetry off
+          adguardvpn-cli config set-protocol quic
+          adguardvpn-cli config set-debug-logging off
+          : "${ADGUARD_USERNAME:?}" "${ADGUARD_PASSWORD:?}"
+          if adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD" >/dev/null 2>&1; then
+            printf '%s\n' 'AdGuard CLI login succeeded.'
+          else
+            rc=$?
+            printf 'AdGuard CLI login failed (exit %s).\n' "$rc" >&2
+            exit "$rc"
+          fi
+          unset ADGUARD_USERNAME ADGUARD_PASSWORD
+          if [ "${WARP_ENABLED:-0}" = 1 ]; then
+            adguardvpn-cli config set-bound-if-override CloudflareWARP
+          fi
+          exec adguardvpn-cli connect --location Dallas --no-fork --verbose
+          ADGUARD_COMMAND
+          )"
           if timeout --kill-after=2s 60s docker logs --follow --timestamps adguardvpn-cli; then
             exit_code="$(timeout 5s docker wait adguardvpn-cli)"
             [[ "$exit_code" == 0 ]] || exit "$exit_code"
@@ -742,11 +688,97 @@ jobs:
             printf '%s\n' 'AdGuard SOCKS HTTPS: HTTP 200, TLS verified'
           }
 
-          docker compose --file "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" up -d --no-deps warp-cli
+          docker run -d \
+            --name warp-cli \
+            --platform linux/amd64 \
+            --network bridge \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --device /dev/net/tun:/dev/net/tun \
+            --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
+            --cap-add NET_ADMIN --cap-add NET_RAW \
+            --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+            --sysctl net.ipv6.conf.default.disable_ipv6=0 \
+            --env WARP_ORGANIZATION="$APP_WARP_CLI_ORGANIZATION" \
+            --env CF_Access_Client_Id="$APP_WARP_CLI_CLIENT_ID" \
+            --env CF_Access_Client_Secret="$APP_WARP_CLI_CLIENT_SECRET" \
+            --entrypoint /bin/sh \
+            local/cloudflare-warp:test -euxc "$(cat <<'WARP_COMMAND'
+          umask 077
+          export LC_ALL=C
+          set +x
+          xml_secret() {
+              value=$1
+              [ -n "$value" ] || return 1
+              case "$value" in *[![:print:]]*) return 1 ;; esac
+              printf '%s' "$value" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+          }
+          organization=$(xml_secret "$WARP_ORGANIZATION")
+          client_id=$(xml_secret "$CF_Access_Client_Id")
+          client_secret=$(xml_secret "$CF_Access_Client_Secret")
+          state_dir=/var/lib/cloudflare-warp
+          mkdir -p "$state_dir"
+          chmod 700 "$state_dir"
+          mdm_tmp=$(mktemp "$state_dir/.mdm.xml.XXXXXX")
+          trap 'rm -f "$mdm_tmp"' EXIT
+          printf '%s\n' \
+            '<dict>' \
+            "<key>organization</key><string>$organization</string>" \
+            "<key>auth_client_id</key><string>$client_id</string>" \
+            "<key>auth_client_secret</key><string>$client_secret</string>" \
+            '<key>auto_connect</key><integer>1</integer>' \
+            '<key>onboarding</key><false/>' \
+            '<key>service_mode</key><string>warp</string>' \
+            '</dict>' > "$mdm_tmp"
+          chmod 600 "$mdm_tmp"
+          mv "$mdm_tmp" "$state_dir/mdm.xml"
+          trap - EXIT
+          unset WARP_ORGANIZATION CF_Access_Client_Id CF_Access_Client_Secret organization client_id client_secret
+          set -x
+          exec /bin/warp-svc
+          WARP_COMMAND
+          )"
           observe_container "$WARP" 180
           warp_connected
           warp_https
-          ADGUARD_NETWORK_MODE="container:$WARP" WARP_ENABLED=1 docker compose --file "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" up -d --no-deps adguardvpn-cli
+          docker run -d \
+            --name adguardvpn-cli \
+            --platform linux/amd64 \
+            --network container:warp-cli \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --device /dev/net/tun:/dev/net/tun \
+            --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
+            --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
+            --env WARP_ENABLED=1 \
+            --entrypoint /bin/sh \
+            local/adguardvpn-cli:test -euxc "$(cat <<'ADGUARD_COMMAND'
+          uname -a
+          adguardvpn-cli --version
+          adguardvpn-cli config set-mode socks
+          adguardvpn-cli config set-socks-port 14664
+          adguardvpn-cli config set-socks-host 127.0.0.1
+          adguardvpn-cli config set-tun-routing-mode none
+          adguardvpn-cli config set-change-system-dns off
+          adguardvpn-cli config set-crash-reporting off
+          adguardvpn-cli config set-telemetry off
+          adguardvpn-cli config set-protocol quic
+          adguardvpn-cli config set-debug-logging off
+          : "${ADGUARD_USERNAME:?}" "${ADGUARD_PASSWORD:?}"
+          if adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD" >/dev/null 2>&1; then
+            printf '%s\n' 'AdGuard CLI login succeeded.'
+          else
+            rc=$?
+            printf 'AdGuard CLI login failed (exit %s).\n' "$rc" >&2
+            exit "$rc"
+          fi
+          unset ADGUARD_USERNAME ADGUARD_PASSWORD
+          if [ "${WARP_ENABLED:-0}" = 1 ]; then
+            adguardvpn-cli config set-bound-if-override CloudflareWARP
+          fi
+          exec adguardvpn-cli connect --location Dallas --no-fork --verbose
+          ADGUARD_COMMAND
+          )"
           observe_container "$ADGUARD" 180
           docker logs "$ADGUARD" 2>&1 | grep -Fx 'AdGuard CLI login succeeded.' >/dev/null
           timeout 15s docker exec "$ADGUARD" adguardvpn-cli config show 2>/dev/null |
@@ -761,6 +793,3 @@ jobs:
         timeout-minutes: 2
         run: |
           docker rm -fv adguardvpn-cli warp-cli 2>/dev/null || true
-          if [[ -f "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" ]]; then
-            docker compose --file "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" down --timeout 3 --remove-orphans --volumes
-          fi
