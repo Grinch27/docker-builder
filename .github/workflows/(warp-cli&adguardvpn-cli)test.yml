@@ -193,7 +193,6 @@ jobs:
               # adguardvpn-cli config set-dns 127.0.0.1
               adguardvpn-cli logout || true
               adguardvpn-cli --version
-              adguardvpn-cli login --help || true
               : "${ADGUARD_USERNAME:?Missing account username}"
               : "${ADGUARD_PASSWORD:?Missing account password}"
               adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
@@ -220,8 +219,8 @@ jobs:
           TRACE_HOST=connectivity.cloudflareclient.com
           TRACE_URL="https://$TRACE_HOST/cdn-cgi/trace"
           adguard_connected() {
-            timeout 15s docker exec "$ADGUARD" adguardvpn-cli status 2>/dev/null |
-              tr -d '\r' | grep -x 'AdGuard Connected'
+            timeout 15s docker exec "$ADGUARD" adguardvpn-cli status |
+              tr -d '\r' | tee /dev/stderr | grep -x 'AdGuard Connected'
           }
           adguard_https() {
             local pid result
@@ -279,8 +278,8 @@ jobs:
               --max-time 20 "$TRACE_URL" | grep -E '^warp=(on|plus)$'
           }
           adguard_connected() {
-            timeout 15s docker exec "$ADGUARD" adguardvpn-cli status 2>/dev/null |
-              tr -d '\r' | grep -x 'AdGuard Connected'
+            timeout 15s docker exec "$ADGUARD" adguardvpn-cli status |
+              tr -d '\r' | tee /dev/stderr | grep -x 'AdGuard Connected'
           }
           adguard_https() {
             local pid result
@@ -369,7 +368,6 @@ jobs:
               # adguardvpn-cli config set-dns 127.0.0.1
               adguardvpn-cli logout || true
               adguardvpn-cli --version
-              adguardvpn-cli login --help || true
               : "${ADGUARD_USERNAME:?Missing account username}"
               : "${ADGUARD_PASSWORD:?Missing account password}"
               adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
