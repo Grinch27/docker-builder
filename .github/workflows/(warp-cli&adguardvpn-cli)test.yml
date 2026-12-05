@@ -401,5 +401,6 @@ jobs:
         timeout-minutes: 2
         run: |
           tmux -L adguard-login kill-server 2>/dev/null || true
+          docker exec adguardvpn-cli adguardvpn-cli logout || true
           docker rm -fv adguardvpn-cli warp-cli 2>/dev/null || true
           rm -f "$RUNNER_TEMP/adguardvpn-cli.conf"
