@@ -105,6 +105,7 @@ def validate_warp_adguard_contract(root):
         "APP_WARP_CLI_CLIENT_ID",
         "APP_WARP_CLI_CLIENT_SECRET",
         "APP_ADGUARDVPN_CLI_USERNAME",
+        "APP_ADGUARDVPN_CLI_PASSWORD",
     }
     expected_triggers = (
         "\n'on':\n"
@@ -137,7 +138,7 @@ def validate_warp_adguard_contract(root):
     assert "actions/checkout@main" in workflow
     assert not re.search(r"\b(?:docker\s+(?:login|push)|gh\s+release|git\s+push)\b", workflow)
     assert "DOCKER_USERNAME" not in workflow and "DOCKER_PASSWORD" not in workflow
-    assert "env: &vpn_secrets" in workflow and workflow.count("env: *vpn_secrets") == 1
+    assert "env: &vpn_secrets" in workflow and workflow.count("env: *vpn_secrets") == 2
     assert "needs: runner-image" in workflow
     assert "needs.runner-image.outputs.RUNNER_IMAGE" in workflow
     assert "steps.checkout.outcome == 'success'" in workflow
@@ -167,7 +168,8 @@ def validate_warp_adguard_contract(root):
         ("Build AdGuard VPN CLI image", "Test AdGuard VPN standalone (60s)"),
     ):
         assert step_names[step_names.index(build) + 1] == standalone
-    assert workflow.count("if: ${{ false }}") == 2
+    assert "steps.adguard_standalone.outcome == 'success'" in workflow
+    assert "steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success'" in workflow
     assert "test_warp_adguard.sh" not in workflow
     assert "VPN_TEST" not in workflow
     assert "/warp-adguard-test/test.sh" not in workflow
@@ -191,11 +193,11 @@ def validate_warp_adguard_contract(root):
     assert compose.count("driver: local") == 2
     assert compose.count('max-size: "256k"') == 2
     assert compose.count('max-file: "2"') == 2
-    assert not re.search(r"^\\s*secrets:", compose, re.MULTILINE)
+    assert not re.search(r"^\s*secrets:", compose, re.MULTILINE)
     assert "/run/secrets/" not in compose
     assert 'ADGUARD_USERNAME: "${APP_ADGUARDVPN_CLI_USERNAME:-}"' in compose
     assert 'CF_Access_Client_Secret: "${APP_WARP_CLI_CLIENT_SECRET:-}"' in compose
-    assert "APP_ADGUARDVPN_CLI_PASSWORD" not in required_secrets
+    assert 'ADGUARD_PASSWORD: "${APP_ADGUARDVPN_CLI_PASSWORD:-}"' in compose
     assert "adguard-data:" not in compose
 
     assert "simple-entrypoint.sh" not in workflow
@@ -216,16 +218,22 @@ def validate_warp_adguard_contract(root):
         )
         assert result.returncode == 0, result.stderr
     entrypoint = "\n".join(textwrap.dedent(command).replace("$$", "$") for command in commands)
-    assert "ADGUARD_USERNAME_MASK_PROBE" in entrypoint
-    assert "      - -euxc" in compose
-    assert not any(line.strip().startswith("adguardvpn-cli login") for line in entrypoint.splitlines())
-    assert "ADGUARD_PASSWORD:" not in compose
+    assert "ADGUARD_USERNAME_MASK_PROBE" not in workflow
+    assert compose.count("      - -euxc") == 2
+    assert 'adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"' in entrypoint
+    assert 'exit "$rc"' in entrypoint
+    assert "set +x" in entrypoint and "set -x" in entrypoint
+    assert "set-protocol quic" in entrypoint and "set-debug-logging off" in entrypoint
+    assert "set-dns " not in entrypoint
     assert "<key>auto_connect</key><integer>1</integer>" in entrypoint
-    assert "60s docker logs --follow --timestamps warp-cli" in standalone[0]
-    assert "authentication-related line omitted" in standalone[0]
-    assert "up --no-deps --exit-code-from adguardvpn-cli adguardvpn-cli" in standalone[1]
-    assert "filter_logs" not in standalone[1]
-    assert "APP_ADGUARDVPN_CLI_PASSWORD" not in standalone[1]
+    assert "filter_logs" not in workflow
+    for source, service in zip(standalone, ("warp-cli", "adguardvpn-cli")):
+        assert "up -d --no-deps " + service in source
+        assert "60s docker logs --follow --timestamps " + service in source
+        assert "docker wait " + service in source
+        for extra in ("docker inspect", "docker exec", "nsenter", "grep -Fx 'AdGuard CLI login succeeded.'"):
+            assert extra not in source
+    assert 'ADGUARD_NETWORK_MODE=bridge WARP_ENABLED=0' in standalone[1]
     assert 'ADGUARD_NETWORK_MODE="container:$WARP" WARP_ENABLED=1' in combined
     assert 'observe_container "$WARP" 180' in combined
     assert 'observe_container "$ADGUARD" 180' in combined
