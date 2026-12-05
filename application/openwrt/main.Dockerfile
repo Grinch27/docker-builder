@@ -1,7 +1,7 @@
 # Requirements: boot the selected OpenWrt x86/64 rootfs directly in Docker.
-# Unknowns: procd boot, service readiness, host kernel and minimum capabilities.
+# Unknowns: host kernel support for routing and firewall features.
 # Optimization: use Ubuntu only to download and extract the rootfs.
-# Risks/verification: no guest kernel is booted; validate PID 1 and services in CI.
+# Risks/verification: omit nested service jail; Docker security remains enabled.
 ARG base_image=ubuntu:devel
 FROM ${base_image} AS downloader
 RUN set -eux; \
@@ -16,4 +16,5 @@ RUN set -eux; \
 
 FROM scratch
 COPY --from=downloader /rootfs /
+RUN --network=none apk del procd-ujail
 CMD ["/sbin/init"]
