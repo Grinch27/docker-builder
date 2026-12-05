@@ -228,7 +228,7 @@ jobs:
         if: ${{ !cancelled() && steps.adguard_prepare.outcome == 'success' }}
         timeout-minutes: 1
         run: |
-          docker run -d \
+          docker run -i \
             --name adguardvpn-cli \
             --platform linux/amd64 \
             --network bridge \
@@ -238,18 +238,15 @@ jobs:
             --device /dev/net/tun:/dev/net/tun \
             --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
             --entrypoint /bin/sh \
-            local/adguardvpn-cli:release -c 'exec sleep infinity'
-          docker exec -i adguardvpn-cli /bin/sh -ec '
+            local/adguardvpn-cli:release -ec '
             umask 077
             rm -rf /root/.local/share/adguardvpn-cli
             mkdir -p /root/.local/share/adguardvpn-cli
             cat > /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
+            trap "adguardvpn-cli logout || true" EXIT
+            adguardvpn-cli config show
+            adguardvpn-cli connect --location Dallas --no-fork --verbose
           ' < "$RUNNER_TEMP/adguardvpn-cli.conf"
-          rm -f "$RUNNER_TEMP/adguardvpn-cli.conf"
-
-          docker exec adguardvpn-cli adguardvpn-cli config show
-
-          docker exec adguardvpn-cli adguardvpn-cli connect --location Dallas --no-fork --verbose
 
       - name: Test AdGuard VPN with WARP
         if: ${{ false && !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_standalone.outcome == 'success' }}
