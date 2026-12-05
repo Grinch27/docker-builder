@@ -2,6 +2,15 @@ name: "(warp-cli&adguardvpn-cli)test"
 
 'on':
   workflow_dispatch:
+    inputs:
+      adguard_account:
+        description: AdGuard VPN test account
+        type: choice
+        required: true
+        default: default
+        options:
+          - default
+          - test_2fa
   push:
     branches:
       - main
@@ -60,343 +69,6 @@ jobs:
         id: checkout
         uses: actions/checkout@main
 
-      - name: Setup runner-local DNSCrypt Proxy 2
-        id: setup_dnscrypt
-        continue-on-error: true
-        run: |
-          #!/usr/bin/env bash
-          # Requirements: install runner-local DNSCrypt Proxy 2 using Google DoH for the host and Docker bridge.
-          # Unknowns: the hosted Runner image and Docker bridge gateway are selected dynamically at runtime.
-          # Optimization: use official static Google DoH stamps; do not add resolver-list or multi-level bootstrap dependencies.
-          # Risks/verification: bind only loopback and the private Docker bridge gateway; verify host DNS and Google-reported ECS.
-          set -euo pipefail
-          export LC_ALL=C
-
-          readonly DNSCRYPT_VERSION="2.1.21"
-          readonly DNSCRYPT_ARCHIVE_URL="https://github.com/DNSCrypt/dnscrypt-proxy/releases/download/${DNSCRYPT_VERSION}/dnscrypt-proxy-linux_x86_64-${DNSCRYPT_VERSION}.tar.gz"
-          readonly DNSCRYPT_CONFIG_DIR="/etc/dnscrypt-proxy"
-          readonly DNSCRYPT_CONFIG_FILE="${DNSCRYPT_CONFIG_DIR}/dnscrypt-proxy.toml"
-          readonly DNSCRYPT_BINARY_PATH="/usr/sbin/dnscrypt-proxy"
-          readonly DNSCRYPT_UNIT_FILE="/etc/systemd/system/dnscrypt-proxy.service"
-          readonly DOCKER_DAEMON_CONFIG="/etc/docker/daemon.json"
-
-          for command_name in curl tar python3 docker sudo systemctl; do
-              command -v "${command_name}" >/dev/null 2>&1 || {
-                  printf 'Required command is missing: %s\n' "${command_name}" >&2
-                  exit 1
-              }
-          done
-
-          [[ "$(uname -m)" == "x86_64" ]] || {
-              printf 'DNSCrypt release asset supports x86_64 only; detected %s\n' "$(uname -m)" >&2
-              exit 1
-          }
-          sudo -n true
-
-          if ! command -v dig >/dev/null 2>&1; then
-              sudo apt-get update -qq
-              sudo apt-get install -y -qq --no-install-recommends bind9-dnsutils
-          fi
-          command -v dig >/dev/null 2>&1
-
-          bridge_gateway="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"
-          [[ -n "${bridge_gateway}" ]] || {
-              printf 'Docker bridge gateway was not found.\n' >&2
-              exit 1
-          }
-          python3 - "${bridge_gateway}" <<'PY'
-          import ipaddress
-          import sys
-
-          gateway = ipaddress.ip_address(sys.argv[1])
-          if gateway.version != 4 or not gateway.is_private or gateway.is_loopback or gateway.is_link_local:
-              raise SystemExit(f"Unsupported Docker bridge gateway: {gateway}")
-          PY
-
-          sudo python3 - "${bridge_gateway}" "${DOCKER_DAEMON_CONFIG}" <<'PY'
-          import json
-          import os
-          import sys
-          import tempfile
-          from pathlib import Path
-
-          gateway = sys.argv[1]
-          path = Path(sys.argv[2])
-          path.parent.mkdir(parents=True, exist_ok=True)
-
-          if path.exists():
-              try:
-                  config = json.loads(path.read_text(encoding="utf-8"))
-              except json.JSONDecodeError as exc:
-                  raise SystemExit(f"Invalid Docker daemon configuration {path}: {exc}") from exc
-              if not isinstance(config, dict):
-                  raise SystemExit(f"Docker daemon configuration must be a JSON object: {path}")
-          else:
-              config = {}
-
-          config["dns"] = [gateway]
-          fd, temporary_name = tempfile.mkstemp(prefix=".daemon.json.", dir=path.parent)
-          try:
-              with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                  json.dump(config, stream, indent=2)
-                  stream.write("\n")
-              os.chmod(temporary_name, 0o644)
-              os.replace(temporary_name, path)
-          finally:
-              try:
-                  os.unlink(temporary_name)
-              except FileNotFoundError:
-                  pass
-          PY
-
-          sudo systemctl restart docker.service
-          for attempt in {1..20}; do
-              if docker info >/dev/null 2>&1; then
-                  break
-              fi
-              sleep 1
-          done
-          docker info >/dev/null
-          gateway_after_restart="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"
-          [[ "${gateway_after_restart}" == "${bridge_gateway}" ]] || {
-              printf 'Docker bridge gateway changed across restart: %s -> %s\n' \
-                  "${bridge_gateway}" "${gateway_after_restart}" >&2
-              exit 1
-          }
-
-          temporary_directory="$(mktemp -d)"
-          trap 'rm -rf "${temporary_directory}"' EXIT
-          archive_path="${temporary_directory}/dnscrypt-proxy.tar.gz"
-          curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 \
-              "${DNSCRYPT_ARCHIVE_URL}" -o "${archive_path}"
-          tar -xzf "${archive_path}" -C "${temporary_directory}"
-          binary_path="$(find "${temporary_directory}" -type f -name dnscrypt-proxy -print -quit)"
-          [[ -n "${binary_path}" ]] || {
-              printf 'dnscrypt-proxy executable was not found in the official release archive.\n' >&2
-              exit 1
-          }
-          sudo install -m 0755 "${binary_path}" "${DNSCRYPT_BINARY_PATH}"
-          version_output="$("${DNSCRYPT_BINARY_PATH}" -version 2>&1)"
-          printf '%s\n' "${version_output}"
-          [[ "${version_output}" == *"${DNSCRYPT_VERSION}"* ]] || {
-              printf 'Unexpected DNSCrypt Proxy version; expected %s.\n' "${DNSCRYPT_VERSION}" >&2
-              exit 1
-          }
-
-          sudo install -d -m 0755 "${DNSCRYPT_CONFIG_DIR}"
-          sudo tee "${DNSCRYPT_CONFIG_FILE}" >/dev/null <<EOF
-          server_names = ["google", "google-alt"]
-          listen_addresses = ["127.0.0.1:53", "${bridge_gateway}:53"]
-          max_clients = 250
-
-          ipv4_servers = true
-          ipv6_servers = false
-          dnscrypt_servers = false
-          doh_servers = true
-          odoh_servers = false
-          require_dnssec = false
-          force_tcp = false
-
-          timeout = 5000
-          keepalive = 30
-          cache = true
-          cache_size = 512
-          log_level = 2
-          use_syslog = false
-
-          ignore_system_dns = true
-          netprobe_timeout = 30
-          netprobe_address = "8.8.8.8:53"
-
-          # Keep edns_client_subnet unset. Google Public DNS derives ECS from the
-          # public source address seen by Google and forwards at most /24 or /56.
-          # The Runner's private interface subnet is not a valid public ECS prefix.
-
-          [static."google"]
-          stamp = "sdns://AgUAAAAAAAAABzguOC44LjggalBisNF41VbxY7E7Gw8ZQ10CWIKRzHVYnf7m6xHI1cMHOC44LjguOAovZG5zLXF1ZXJ5"
-
-          [static."google-alt"]
-          stamp = "sdns://AgUAAAAAAAAABzguOC40LjQgalBisNF41VbxY7E7Gw8ZQ10CWIKRzHVYnf7m6xHI1cMHOC44LjQuNAovZG5zLXF1ZXJ5"
-          EOF
-
-          sudo "${DNSCRYPT_BINARY_PATH}" -check -config "${DNSCRYPT_CONFIG_FILE}"
-
-          sudo tee "${DNSCRYPT_UNIT_FILE}" >/dev/null <<'EOF'
-          [Unit]
-          Description=DNSCrypt Proxy 2 for GitHub Actions Runner
-          After=network-online.target docker.service
-          Wants=network-online.target
-
-          [Service]
-          Type=simple
-          WorkingDirectory=/etc/dnscrypt-proxy
-          ExecStart=/usr/sbin/dnscrypt-proxy -config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
-          Restart=on-failure
-          RestartSec=2
-          NoNewPrivileges=true
-
-          [Install]
-          WantedBy=multi-user.target
-          EOF
-
-          sudo systemctl daemon-reload
-          sudo systemctl start dnscrypt-proxy.service
-          for attempt in {1..15}; do
-              if systemctl is-active --quiet dnscrypt-proxy.service; then
-                  break
-              fi
-              sleep 1
-          done
-          if ! systemctl is-active --quiet dnscrypt-proxy.service; then
-              sudo systemctl status dnscrypt-proxy.service --no-pager || true
-              exit 1
-          fi
-
-          if systemctl is-active --quiet systemd-resolved.service && command -v resolvectl >/dev/null 2>&1; then
-              sudo install -d -m 0755 /etc/systemd/resolved.conf.d
-              sudo tee /etc/systemd/resolved.conf.d/90-dnscrypt-proxy.conf >/dev/null <<'EOF'
-          [Resolve]
-          DNS=127.0.0.1
-          FallbackDNS=
-          Domains=~.
-          EOF
-              sudo systemctl restart systemd-resolved.service
-              sudo resolvectl flush-caches
-              sudo resolvectl status --no-pager
-          else
-              sudo rm -f /etc/resolv.conf
-              printf 'nameserver 127.0.0.1\noptions timeout:2 attempts:2\n' |
-                  sudo tee /etc/resolv.conf >/dev/null
-          fi
-
-          for attempt in {1..20}; do
-              if getent hosts example.com >/dev/null 2>&1; then
-                  break
-              fi
-              sleep 1
-          done
-          getent hosts example.com
-
-          ecs_output="$(dig @127.0.0.1 +time=5 +tries=2 +short TXT o-o.myaddr.l.google.com)"
-          printf '%s\n' "${ecs_output}"
-          ecs_prefix="$(printf '%s\n' "${ecs_output}" |
-              sed -n 's/^"edns0-client-subnet \([^"]*\)"$/\1/p' |
-              head -n 1)"
-          [[ -n "${ecs_prefix}" ]] || {
-              printf 'Google Public DNS did not report an ECS prefix for the Runner egress network.\n' >&2
-              exit 1
-          }
-          python3 - "${ecs_prefix}" <<'PY'
-          import ipaddress
-          import sys
-
-          network = ipaddress.ip_network(sys.argv[1], strict=False)
-          if not network.network_address.is_global:
-              raise SystemExit(f"Google reported a non-global ECS prefix: {network}")
-          maximum_prefix = 24 if network.version == 4 else 56
-          if network.prefixlen > maximum_prefix:
-              raise SystemExit(f"Google reported an over-specific ECS prefix: {network}")
-          print(f"Google-reported ECS prefix: {network}")
-          PY
-
-          printf 'DNSCrypt Proxy %s is ready; host DNS uses 127.0.0.1 and Docker bridge DNS uses %s.\n' \
-              "${DNSCRYPT_VERSION}" "${bridge_gateway}"
-
-      - name: Inspect native Runner Chrony configuration
-        id: inspect_chrony
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: |
-          set +e
-          set +o pipefail
-          #!/usr/bin/env bash
-          # Requirements: report the dynamically selected GitHub Runner's native time service and Chrony configuration.
-          # Unknowns: cloud provider, clock source, and PTP availability vary with the Runner selected at runtime.
-          # Optimization: inspect existing files and status only; do not install, restart, or tune any time service.
-          # Risks/verification: unavailable commands and services are reported without failing the VPN workflow.
-          set -u
-          export LC_ALL=C
-
-          printf '%s\n' '=== Native GitHub Runner clock configuration (read-only) ==='
-          printf '\n%s\n' '--- Operating system and kernel ---'
-          uname -a 2>&1 || true
-          if [[ -r /etc/os-release ]]; then
-              cat /etc/os-release
-          fi
-
-          if command -v systemctl >/dev/null 2>&1; then
-              for service in chrony.service chronyd.service systemd-timesyncd.service; do
-                  printf '\n--- %s ---\n' "${service}"
-                  systemctl show "${service}" \
-                      --property=LoadState,ActiveState,SubState,UnitFileState,FragmentPath 2>&1 || true
-                  systemctl cat "${service}" --no-pager 2>&1 || true
-              done
-          else
-              printf '\n%s\n' 'systemctl is unavailable.'
-          fi
-
-          for config_file in /etc/chrony/chrony.conf /etc/chrony.conf; do
-              if [[ -f "${config_file}" ]]; then
-                  printf '\n--- %s ---\n' "${config_file}"
-                  sed -n '1,240p' "${config_file}" 2>&1 || true
-              fi
-          done
-
-          for config_directory in /etc/chrony/conf.d /etc/chrony/chrony.d /etc/chrony/sources.d; do
-              if [[ -d "${config_directory}" ]]; then
-                  while IFS= read -r config_file; do
-                      printf '\n--- %s ---\n' "${config_file}"
-                      sed -n '1,200p' "${config_file}" 2>&1 || true
-                  done < <(find "${config_directory}" -maxdepth 1 -type f \
-                      \( -name '*.conf' -o -name '*.sources' \) -print | sort)
-              fi
-          done
-
-          if command -v chronyd >/dev/null 2>&1; then
-              printf '\n%s\n' '--- Chrony binary version ---'
-              chronyd -v 2>&1 || true
-          else
-              printf '\n%s\n' 'chronyd is not installed.'
-          fi
-
-          if command -v chronyc >/dev/null 2>&1; then
-              printf '\n%s\n' '--- chronyc tracking ---'
-              sudo -n chronyc tracking 2>&1 || chronyc tracking 2>&1 || true
-              printf '\n%s\n' '--- chronyc sources -v ---'
-              sudo -n chronyc sources -v 2>&1 || chronyc sources -v 2>&1 || true
-              printf '\n%s\n' '--- chronyc sourcestats -v ---'
-              sudo -n chronyc sourcestats -v 2>&1 || chronyc sourcestats -v 2>&1 || true
-          else
-              printf '\n%s\n' 'chronyc is not installed.'
-          fi
-
-          if command -v timedatectl >/dev/null 2>&1; then
-              printf '\n%s\n' '--- timedatectl status ---'
-              timedatectl status 2>&1 || true
-              printf '\n%s\n' '--- timedatectl synchronization properties ---'
-              timedatectl show \
-                  --property=NTPSynchronized \
-                  --property=NTP \
-                  --property=CanNTP \
-                  --property=TimeUSec \
-                  --property=Timezone 2>&1 || true
-          fi
-
-          printf '\n%s\n' '--- PTP devices ---'
-          shopt -s nullglob
-          ptp_devices=(/dev/ptp*)
-          if (( ${#ptp_devices[@]} )); then
-              ls -l "${ptp_devices[@]}" 2>&1 || true
-          else
-              printf '%s\n' 'No /dev/ptp* devices found.'
-          fi
-          for clock_name in /sys/class/ptp/ptp*/clock_name; do
-              [[ -r "${clock_name}" ]] || continue
-              printf '%s: ' "${clock_name}"
-              cat "${clock_name}" 2>&1 || true
-          done
-
-          printf '\n%s\n' 'Chrony inspection complete; no clock configuration or service was changed.'
-
       - name: Build Cloudflare WARP image
         id: build_warp
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
@@ -411,17 +83,14 @@ jobs:
             --tag local/cloudflare-warp:test \
             application/cloudflare-warp
 
-      # DNSCrypt/Chrony are optional runner diagnostics, not prerequisites for VPN tests.
       - name: Test WARP standalone (60s)
         id: warp_standalone
         if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}
         timeout-minutes: 5
-        env: &vpn_secrets
+        env:
           WARP_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
           CF_Access_Client_Id: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
           CF_Access_Client_Secret: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
-          ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
-          ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
         run: |
           docker run -d \
             --name warp-cli \
@@ -498,7 +167,11 @@ jobs:
         id: adguard_standalone
         if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}
         timeout-minutes: 10
-        env: *vpn_secrets
+        env:
+          ADGUARD_ACCOUNT: ${{ inputs.adguard_account || 'default' }}
+          ADGUARD_USERNAME: ${{ secrets[inputs.adguard_account == 'test_2fa' && 'APP_ADGUARDVPN_CLI_TEST_USERNAME' || 'APP_ADGUARDVPN_CLI_USERNAME'] }}
+          ADGUARD_PASSWORD: ${{ secrets[inputs.adguard_account == 'test_2fa' && 'APP_ADGUARDVPN_CLI_TEST_PASSWORD' || 'APP_ADGUARDVPN_CLI_PASSWORD'] }}
+          ADGUARD_TOTP_SECRET: ${{ inputs.adguard_account == 'test_2fa' && secrets.APP_ADGUARDVPN_CLI_TEST_TOTP_SECRET || '' }}
         run: |
           docker run -d \
             --name adguardvpn-cli \
@@ -508,7 +181,7 @@ jobs:
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
             --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
-            --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
+            --env ADGUARD_ACCOUNT --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
             --env WARP_ENABLED=0 \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:test -euxc '
@@ -528,6 +201,19 @@ jobs:
               adguardvpn-cli config set-show-notifications off
               # adguardvpn-cli config set-dns 127.0.0.1
               adguardvpn-cli logout || true
+              adguardvpn-cli --version
+              adguardvpn-cli login --help
+              if [ "$ADGUARD_ACCOUNT" = test_2fa ]; then
+                echo "2FA test account selected; native CLI TOTP interface is not verified." >&2
+                exit 2
+              fi
+              if ! adguardvpn-cli login --help | grep -q -- --username ||
+                 ! adguardvpn-cli login --help | grep -q -- --password; then
+                echo "Native username/password login is not advertised by this CLI." >&2
+                exit 2
+              fi
+              : "${ADGUARD_USERNAME:?Missing selected account username}"
+              : "${ADGUARD_PASSWORD:?Missing selected account password}"
               adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
               if [ "${WARP_ENABLED:-0}" = 1 ]; then
                 adguardvpn-cli config set-bound-if-override CloudflareWARP
@@ -571,70 +257,17 @@ jobs:
           adguard_connected
           docker rm -fv "$ADGUARD"
 
-      - name: Verify DNSCrypt from Docker bridge
-        continue-on-error: true
-        if: >-
-          ${{ !cancelled() &&
-              steps.setup_dnscrypt.outcome == 'success' &&
-              steps.inspect_chrony.outcome == 'success' &&
-              (steps.build_warp.outcome == 'success' || steps.build_adguard.outcome == 'success') }}
-        run: |
-          #!/usr/bin/env bash
-          # Requirements: verify Docker bridge containers resolve through the runner-local DNSCrypt listener.
-          # Unknowns: one or both VPN images may be unavailable if an independent image build failed.
-          # Optimization: reuse an already-built test image; do not pull a separate diagnostic image.
-          # Risks/verification: require the container resolver to equal the private bridge gateway and resolve a public name.
-          set -euo pipefail
-          export LC_ALL=C
-
-          bridge_gateway="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"
-          [[ -n "${bridge_gateway}" ]] || {
-              printf 'Docker bridge gateway was not found.\n' >&2
-              exit 1
-          }
-
-          tested_images=0
-          for image in local/cloudflare-warp:test local/adguardvpn-cli:test; do
-              if ! docker image inspect "${image}" >/dev/null 2>&1; then
-                  continue
-              fi
-
-              printf '\n--- Docker DNS verification: %s ---\n' "${image}"
-              resolver_file="$(docker run --rm --network bridge --entrypoint /bin/sh "${image}" -c 'cat /etc/resolv.conf')"
-              printf '%s\n' "${resolver_file}"
-              if ! grep -Fqx "nameserver ${bridge_gateway}" <<<"${resolver_file}"; then
-                  printf 'Container %s does not use the DNSCrypt bridge gateway %s.\n' \
-                      "${image}" "${bridge_gateway}" >&2
-                  exit 1
-              fi
-
-              docker run --rm --network bridge --entrypoint /bin/sh "${image}" -c '
-                  set -eu
-                  if command -v getent >/dev/null 2>&1; then
-                      getent hosts example.com >/dev/null
-                  elif command -v nslookup >/dev/null 2>&1; then
-                      nslookup example.com >/dev/null
-                  else
-                      printf "No DNS lookup utility is available in the test image.\n" >&2
-                      exit 1
-                  fi
-              '
-              printf 'DNSCrypt resolution passed in %s.\n' "${image}"
-              tested_images=$((tested_images + 1))
-          done
-
-          if ((tested_images == 0)); then
-              printf 'No successfully built VPN image was available for the Docker DNS check.\n' >&2
-              exit 1
-          fi
-
-          printf 'Docker bridge DNSCrypt verification passed for %s image(s); gateway=%s.\n' \
-              "${tested_images}" "${bridge_gateway}"
-
       - name: Test AdGuard VPN with WARP
         if: ${{ !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success' }}
         timeout-minutes: 12
-        env: *vpn_secrets
+        env:
+          WARP_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
+          CF_Access_Client_Id: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
+          CF_Access_Client_Secret: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
+          ADGUARD_ACCOUNT: ${{ inputs.adguard_account || 'default' }}
+          ADGUARD_USERNAME: ${{ secrets[inputs.adguard_account == 'test_2fa' && 'APP_ADGUARDVPN_CLI_TEST_USERNAME' || 'APP_ADGUARDVPN_CLI_USERNAME'] }}
+          ADGUARD_PASSWORD: ${{ secrets[inputs.adguard_account == 'test_2fa' && 'APP_ADGUARDVPN_CLI_TEST_PASSWORD' || 'APP_ADGUARDVPN_CLI_PASSWORD'] }}
+          ADGUARD_TOTP_SECRET: ${{ inputs.adguard_account == 'test_2fa' && secrets.APP_ADGUARDVPN_CLI_TEST_TOTP_SECRET || '' }}
         run: |
           WARP=warp-cli
           ADGUARD=adguardvpn-cli
@@ -733,7 +366,7 @@ jobs:
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
             --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
-            --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
+            --env ADGUARD_ACCOUNT --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
             --env WARP_ENABLED=1 \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:test -euxc '
@@ -753,6 +386,19 @@ jobs:
               adguardvpn-cli config set-show-notifications off
               # adguardvpn-cli config set-dns 127.0.0.1
               adguardvpn-cli logout || true
+              adguardvpn-cli --version
+              adguardvpn-cli login --help
+              if [ "$ADGUARD_ACCOUNT" = test_2fa ]; then
+                echo "2FA test account selected; native CLI TOTP interface is not verified." >&2
+                exit 2
+              fi
+              if ! adguardvpn-cli login --help | grep -q -- --username ||
+                 ! adguardvpn-cli login --help | grep -q -- --password; then
+                echo "Native username/password login is not advertised by this CLI." >&2
+                exit 2
+              fi
+              : "${ADGUARD_USERNAME:?Missing selected account username}"
+              : "${ADGUARD_PASSWORD:?Missing selected account password}"
               adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
               if [ "${WARP_ENABLED:-0}" = 1 ]; then
                 adguardvpn-cli config set-bound-if-override CloudflareWARP

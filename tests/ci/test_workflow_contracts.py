@@ -101,10 +101,22 @@ def validate_warp_adguard_contract(root):
         "APP_WARP_CLI_CLIENT_SECRET",
         "APP_ADGUARDVPN_CLI_USERNAME",
         "APP_ADGUARDVPN_CLI_PASSWORD",
+        "APP_ADGUARDVPN_CLI_TEST_USERNAME",
+        "APP_ADGUARDVPN_CLI_TEST_PASSWORD",
+        "APP_ADGUARDVPN_CLI_TEST_TOTP_SECRET",
     }
     expected_triggers = (
         "\n'on':\n"
         "  workflow_dispatch:\n"
+        "    inputs:\n"
+        "      adguard_account:\n"
+        "        description: AdGuard VPN test account\n"
+        "        type: choice\n"
+        "        required: true\n"
+        "        default: default\n"
+        "        options:\n"
+        "          - default\n"
+        "          - test_2fa\n"
         "  push:\n"
         "    branches:\n"
         "      - main\n"
@@ -123,9 +135,17 @@ def validate_warp_adguard_contract(root):
     assert "--mount=type=secret,id=github_token,required=false" in adguard_dockerfile
     assert "curl --config /tmp/adguard-github.curlrc" in adguard_dockerfile
     assert "set +x" in adguard_dockerfile and "rm -f /tmp/adguard-github.curlrc" in adguard_dockerfile
-    assert set(re.findall(r"\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}", workflow)) == required_secrets
+    assert set(re.findall(r"\bAPP_(?:WARP_CLI|ADGUARDVPN_CLI)_[A-Z_]+\b", workflow)) == required_secrets
     for name in required_secrets:
-        assert workflow.count("${{ secrets." + name + " }}") == 1, f"Secret should be scoped only to integration test: {name}"
+        assert workflow.count(name) == 2, f"Secret should be scoped to relevant integration steps: {name}"
+    assert workflow.count("ADGUARD_ACCOUNT: ${{ inputs.adguard_account || 'default' }}") == 2
+    for field in ("USERNAME", "PASSWORD"):
+        assert workflow.count(
+            "secrets[inputs.adguard_account == 'test_2fa' && 'APP_ADGUARDVPN_CLI_TEST_"
+            + field + "' || 'APP_ADGUARDVPN_CLI_" + field + "']"
+        ) == 2
+    assert workflow.count("secrets.APP_ADGUARDVPN_CLI_TEST_TOTP_SECRET") == 2
+    assert "--env ADGUARD_TOTP_SECRET" not in workflow
     for removed_step in ("Check runner capabilities", "Prepare runtime secret files", "Remove runtime secrets"):
         assert removed_step not in workflow, f"Obsolete workflow step remains: {removed_step}"
     assert "Cleanup integration containers" in workflow
@@ -133,30 +153,20 @@ def validate_warp_adguard_contract(root):
     assert "actions/checkout@main" in workflow
     assert not re.search(r"\b(?:docker\s+(?:login|push)|gh\s+release|git\s+push)\b", workflow)
     assert "DOCKER_USERNAME" not in workflow and "DOCKER_PASSWORD" not in workflow
-    assert "env: &vpn_secrets" in workflow and workflow.count("env: *vpn_secrets") == 2
     assert "needs: runner-image" in workflow
     assert "needs.runner-image.outputs.RUNNER_IMAGE" in workflow
     assert "steps.checkout.outcome == 'success'" in workflow
-    assert workflow.count("continue-on-error: true") == 2
-    assert workflow.count("steps.setup_dnscrypt.outcome == 'success'") == 1
-    assert workflow.count("steps.inspect_chrony.outcome == 'success'") == 1
-    assert "steps.verify_dnscrypt.outcome" not in workflow
-    assert workflow.count("if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}") == 3
+    assert workflow.count("if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}") == 2
     assert "if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}" in workflow
     assert "if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}" in workflow
-    assert "steps.build_warp.outcome == 'success'" in workflow
-    assert "steps.build_adguard.outcome == 'success'" in workflow
-    setup_offset = workflow.index("Setup runner-local DNSCrypt Proxy 2")
-    chrony_offset = workflow.index("Inspect native Runner Chrony configuration")
     warp_build_offset = workflow.index("Build Cloudflare WARP image")
     adguard_build_offset = workflow.index("Build AdGuard VPN CLI image")
-    verify_offset = workflow.index("Verify DNSCrypt from Docker bridge")
     warp_test_offset = workflow.index("Test WARP standalone (60s)")
     adguard_test_offset = workflow.index("Test AdGuard VPN standalone (60s)")
     ordinary_offset = workflow.index("Test AdGuard VPN without WARP")
     combined_offset = workflow.index("Test AdGuard VPN with WARP")
-    assert setup_offset < chrony_offset < warp_build_offset < warp_test_offset < adguard_build_offset
-    assert adguard_build_offset < adguard_test_offset < ordinary_offset < verify_offset < combined_offset
+    assert warp_build_offset < warp_test_offset < adguard_build_offset
+    assert adguard_build_offset < adguard_test_offset < ordinary_offset < combined_offset
     step_names = re.findall(r"^      - name: (.+)$", workflow, re.MULTILINE)
     for build, standalone in (
         ("Build Cloudflare WARP image", "Test WARP standalone (60s)"),
@@ -197,7 +207,8 @@ def validate_warp_adguard_contract(root):
         for extra in ("docker inspect", "docker exec", "nsenter", "grep -Fx 'AdGuard CLI login succeeded.'"):
             assert extra not in source
     assert "--cap-add NET_ADMIN --cap-add NET_RAW" in standalone[0]
-    assert "--env ADGUARD_USERNAME --env ADGUARD_PASSWORD" in standalone[1]
+    assert "--env ADGUARD_ACCOUNT --env ADGUARD_USERNAME --env ADGUARD_PASSWORD" in standalone[1]
+    assert "--env ADGUARD_ACCOUNT --env ADGUARD_USERNAME --env ADGUARD_PASSWORD" in combined
     assert "--env WARP_ENABLED=0" in standalone[1]
     assert "--network container:warp-cli" in combined
     assert "--env WARP_ENABLED=1" in combined
@@ -234,6 +245,10 @@ def validate_warp_adguard_contract(root):
         assert retired not in warp_command
     assert "WARP_COMMAND" not in workflow and "ADGUARD_COMMAND" not in workflow
     assert 'adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"' in adguard_command
+    assert "adguardvpn-cli --version" in adguard_command
+    assert "adguardvpn-cli login --help" in adguard_command
+    assert '[ "$ADGUARD_ACCOUNT" = test_2fa ]' in adguard_command
+    assert "native CLI TOTP interface is not verified" in adguard_command
     assert "set +x" not in adguard_command
     assert "adguardvpn-cli logout || true" in adguard_command
     assert "rm -rf /root/.local/share/adguardvpn-cli" in adguard_command
@@ -245,40 +260,11 @@ def validate_warp_adguard_contract(root):
     assert "if adguardvpn-cli login" not in adguard_command
     assert "AdGuard CLI login succeeded." not in workflow
 
-    dnscrypt_setup = inline_run(workflow, "Setup runner-local DNSCrypt Proxy 2")
-    chrony_inspect = inline_run(workflow, "Inspect native Runner Chrony configuration")
-    dnscrypt_verify = inline_run(workflow, "Verify DNSCrypt from Docker bridge")
-    assert 'DNSCRYPT_VERSION="2.1.21"' in dnscrypt_setup
-    assert 'dnscrypt-proxy-linux_x86_64-${DNSCRYPT_VERSION}.tar.gz' in dnscrypt_setup
-    assert 'DNSCRYPT_BINARY_PATH="/usr/sbin/dnscrypt-proxy"' in dnscrypt_setup
-    assert 'server_names = ["google", "google-alt"]' in dnscrypt_setup
-    assert "doh_servers = true" in dnscrypt_setup
-    assert "dnscrypt_servers = false" in dnscrypt_setup
-    assert "ignore_system_dns = true" in dnscrypt_setup
-    assert "DNS=127.0.0.1" in dnscrypt_setup
-    assert "FallbackDNS=" in dnscrypt_setup
-    assert "Domains=~." in dnscrypt_setup
-    assert "systemctl restart systemd-resolved.service" in dnscrypt_setup
-    assert 'config["dns"] = [gateway]' in dnscrypt_setup
-    assert "systemctl restart docker.service" in dnscrypt_setup
-    assert "Google-reported ECS prefix" in dnscrypt_setup
-    assert not re.search(r"^\s*edns_client_subnet\s*=", dnscrypt_setup, re.MULTILINE)
-    assert "chronyc tracking" in chrony_inspect
-    assert "chronyc sources -v" in chrony_inspect
-    assert "chronyc sourcestats -v" in chrony_inspect
-    assert "systemctl restart" not in chrony_inspect
-    assert "apt-get install" not in chrony_inspect
-    assert "docker run --rm --network bridge" in dnscrypt_verify
-    assert 'nameserver ${bridge_gateway}' in dnscrypt_verify
-    assert "getent hosts example.com" in dnscrypt_verify
-    for source in (dnscrypt_setup, chrony_inspect, dnscrypt_verify):
-        assert "APP_" not in source
+    assert "dnscrypt" not in workflow.lower()
+    assert "chrony" not in workflow.lower()
 
     for source, shell in (
         *((source, "bash") for source in (*standalone, ordinary, combined, cleanup)),
-        (dnscrypt_setup, "bash"),
-        (chrony_inspect, "bash"),
-        (dnscrypt_verify, "bash"),
     ):
         result = subprocess.run([shell, "-n"], input=source, text=True, capture_output=True)
         assert result.returncode == 0, result.stderr
