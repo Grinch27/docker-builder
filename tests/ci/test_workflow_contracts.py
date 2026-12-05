@@ -252,7 +252,12 @@ def validate_warp_adguard_contract(root):
     assert login_started.search(b"+ adguardvpn-cli login --username *** --password ***\n")
     assert not login_started.search(b"+ adguardvpn-cli logout\n")
     assert not login_started.search(b"+ exec adguardvpn-cli connect --location Dallas --no-fork --verbose\n")
-    assert "submit_at = time.monotonic() + 5" in python_source
+    assert patterns["mfa_prompt"].search(b"Incorrect 2FA code: ")
+    assert not patterns["mfa_prompt"].search(b"Username/password login is deprecated")
+    assert "probe_at = time.monotonic() + 1" in python_source
+    assert "probe_count >= 30" in python_source
+    assert "probe_at += 1" in python_source
+    assert 'os.write(master, b"\\n")' in python_source
     assert "not detached and not submitted" in python_source
     assert email_challenge.search(b"This is an unusual login. To verify it is your account, please enter the code sent to your email address")
     assert not email_challenge.search(b"Enter your MFA code: ")
