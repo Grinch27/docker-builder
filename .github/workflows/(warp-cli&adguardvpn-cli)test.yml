@@ -2,6 +2,11 @@ name: "(warp-cli&adguardvpn-cli)test"
 
 'on':
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/(warp-cli&adguardvpn-cli)test.yml'
 
 run-name: >-
   WARP & AdGuard VPN -

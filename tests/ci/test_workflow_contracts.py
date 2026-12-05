@@ -93,9 +93,16 @@ def validate_warp_adguard_contract(root):
         "APP_ADGUARDVPN_CLI_USERNAME",
         "APP_ADGUARDVPN_CLI_PASSWORD",
     }
-    assert "workflow_dispatch:" in workflow, "WARP/AdGuard test must be manually dispatched"
-    assert not re.search(r"^\s+(?:push|pull_request|schedule):", workflow, re.MULTILINE), \
-        "WARP/AdGuard test must not run automatically"
+    expected_triggers = (
+        "\n'on':\n"
+        "  workflow_dispatch:\n"
+        "  push:\n"
+        "    branches:\n"
+        "      - main\n"
+        "    paths:\n"
+        f"      - '.github/workflows/{WARP_WORKFLOW_NAME}'\n\n"
+    )
+    assert expected_triggers in workflow, "WARP/AdGuard triggers must be manual or main pushes changing only the specified workflow path"
     assert "permissions: write-all" in workflow
     assert set(re.findall(r"\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}", workflow)) == required_secrets
     for name in required_secrets:
