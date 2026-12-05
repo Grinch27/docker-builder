@@ -55,6 +55,22 @@ jobs:
     if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     timeout-minutes: 45
+    env:
+      TOTP_PY: |
+        import base64
+        import hmac
+        import os
+        import struct
+        import time
+
+        secret = "".join(os.environ["ADGUARD_TOTP"].split()).upper()
+        if not secret:
+            raise ValueError("Missing TOTP secret")
+        key = base64.b32decode(secret + "=" * (-len(secret) % 8))
+        digest = hmac.digest(key, struct.pack(">Q", int(time.time()) // 30), "sha1")
+        offset = digest[-1] & 15
+        value = struct.unpack(">I", digest[offset:offset + 4])[0]
+        print(f"{(value & 0x7fffffff) % 1000000:06d}")
     steps:
       - name: Checkout source
         id: checkout
@@ -185,8 +201,8 @@ jobs:
               adguardvpn-cli config set-change-system-dns off
               adguardvpn-cli config set-crash-reporting off
               adguardvpn-cli config set-telemetry off
-              adguardvpn-cli config set-protocol quic
-              # adguardvpn-cli config set-protocol http2
+              # Compare HTTP2 with the observed QUIC UDP timeouts.
+              adguardvpn-cli config set-protocol http2
               adguardvpn-cli config set-debug-logging on
               adguardvpn-cli config set-show-hints off
               adguardvpn-cli config set-show-notifications off
@@ -207,9 +223,7 @@ jobs:
           rc=124
           for ((second=0; second<120; second++)); do
             screen="$(tmux -L adguard-login capture-pane -p -J -t login -S -100)"
-            if [[ -n "$totp" ]]; then
-              screen="${screen//"$totp"/[TOTP]}"
-            fi
+            [[ -z "$totp" ]] || screen="${screen//"$totp"/[TOTP]}"
             if [[ "$(tmux -L adguard-login display-message -p -t login '#{pane_dead}')" == 1 ]]; then
               rc="$(tmux -L adguard-login display-message -p -t login '#{pane_dead_status}')"
               break
@@ -219,24 +233,7 @@ jobs:
               exit 1
             fi
             if [[ -z "$totp" ]] && grep -Eiq 'Incorrect 2FA code[[:space:]]*:|(^|[[:space:]])(2FA|MFA|TOTP|authenticator) code[[:space:]]*:' <<< "$screen"; then
-              echo "MFA prompt observed; generating TOTP."
-              totp="$(python3 - <<'PY'
-          import base64
-          import hmac
-          import os
-          import struct
-          import time
-
-          secret = "".join(os.environ["ADGUARD_TOTP"].split()).upper()
-          if not secret:
-              raise ValueError("Missing TOTP secret")
-          key = base64.b32decode(secret + "=" * (-len(secret) % 8))
-          digest = hmac.digest(key, struct.pack(">Q", int(time.time()) // 30), "sha1")
-          offset = digest[-1] & 15
-          value = struct.unpack(">I", digest[offset:offset + 4])[0]
-          print(f"{(value & 0x7fffffff) % 1000000:06d}")
-          PY
-              )"
+              totp="$(python3 -c "$TOTP_PY")"
               tmux -L adguard-login send-keys -t login -l -- "$totp"
               tmux -L adguard-login send-keys -t login Enter
               echo "TOTP submitted to tmux terminal."
@@ -261,7 +258,6 @@ jobs:
         if: ${{ !cancelled() && steps.adguard_standalone.outcome == 'success' }}
         timeout-minutes: 2
         run: |
-          WARP=warp-cli
           ADGUARD=adguardvpn-cli
           TRACE_HOST=connectivity.cloudflareclient.com
           TRACE_URL="https://$TRACE_HOST/cdn-cgi/trace"
@@ -406,8 +402,8 @@ jobs:
               adguardvpn-cli config set-change-system-dns off
               adguardvpn-cli config set-crash-reporting off
               adguardvpn-cli config set-telemetry off
-              adguardvpn-cli config set-protocol quic
-              # adguardvpn-cli config set-protocol http2
+              # Compare HTTP2 with the observed QUIC UDP timeouts.
+              adguardvpn-cli config set-protocol http2
               adguardvpn-cli config set-debug-logging on
               adguardvpn-cli config set-show-hints off
               adguardvpn-cli config set-show-notifications off
@@ -428,9 +424,7 @@ jobs:
           rc=124
           for ((second=0; second<120; second++)); do
             screen="$(tmux -L adguard-login capture-pane -p -J -t login -S -100)"
-            if [[ -n "$totp" ]]; then
-              screen="${screen//"$totp"/[TOTP]}"
-            fi
+            [[ -z "$totp" ]] || screen="${screen//"$totp"/[TOTP]}"
             if [[ "$(tmux -L adguard-login display-message -p -t login '#{pane_dead}')" == 1 ]]; then
               rc="$(tmux -L adguard-login display-message -p -t login '#{pane_dead_status}')"
               break
@@ -440,24 +434,7 @@ jobs:
               exit 1
             fi
             if [[ -z "$totp" ]] && grep -Eiq 'Incorrect 2FA code[[:space:]]*:|(^|[[:space:]])(2FA|MFA|TOTP|authenticator) code[[:space:]]*:' <<< "$screen"; then
-              echo "MFA prompt observed; generating TOTP."
-              totp="$(python3 - <<'PY'
-          import base64
-          import hmac
-          import os
-          import struct
-          import time
-
-          secret = "".join(os.environ["ADGUARD_TOTP"].split()).upper()
-          if not secret:
-              raise ValueError("Missing TOTP secret")
-          key = base64.b32decode(secret + "=" * (-len(secret) % 8))
-          digest = hmac.digest(key, struct.pack(">Q", int(time.time()) // 30), "sha1")
-          offset = digest[-1] & 15
-          value = struct.unpack(">I", digest[offset:offset + 4])[0]
-          print(f"{(value & 0x7fffffff) % 1000000:06d}")
-          PY
-              )"
+              totp="$(python3 -c "$TOTP_PY")"
               tmux -L adguard-login send-keys -t login -l -- "$totp"
               tmux -L adguard-login send-keys -t login Enter
               echo "TOTP submitted to tmux terminal."
