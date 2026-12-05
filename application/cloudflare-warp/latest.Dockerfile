@@ -1,4 +1,4 @@
-# 待确认：ubuntu:devel 与 WARP 的依赖、隧道、双架构和长期稳定性须实测。
+# 待确认：ubuntu:devel 与 cloudflare-mesh（2026.9+ headless 包）的依赖、隧道、双架构和长期稳定性须实测。
 # 歧义：“最新”指 CODENAME 对应的 Cloudflare 官方稳定仓库在下载阶段重新执行时的候选版本，不含 beta。
 # 后续研究：Cloudflare 支持新的 Ubuntu 版本后评估默认 CODENAME。
 # 潜在优化：下载工具和 Cloudflare 仓库仅留在 download 阶段；deb 不进入最终镜像层。
@@ -39,15 +39,15 @@ RUN set -eu; \
       -o Dir::Etc::sourceparts=- update; \
     install -d -m 0755 -o _apt -g root /out; \
     cd /out; \
-    apt-get download cloudflare-warp; \
-    set -- ./cloudflare-warp_*.deb; \
+    apt-get download cloudflare-mesh; \
+    set -- ./cloudflare-mesh_*.deb; \
     test "$#" -eq 1; \
     test -s "$1"; \
-    test "$(dpkg-deb -f "$1" Package)" = cloudflare-warp; \
+    test "$(dpkg-deb -f "$1" Package)" = cloudflare-mesh; \
     test "$(dpkg-deb -f "$1" Architecture)" = "$(dpkg --print-architecture)"; \
     dpkg-deb -f "$1" Package Version Architecture Depends; \
-    mv "$1" /out/cloudflare-warp.deb; \
-    chmod 0644 /out/cloudflare-warp.deb; \
+    mv "$1" /out/cloudflare-mesh.deb; \
+    chmod 0644 /out/cloudflare-mesh.deb; \
     rm -rf /var/lib/apt/lists/*
 
 FROM ${base_image} AS runtime
@@ -57,21 +57,21 @@ RUN --mount=type=bind,from=download,source=/out,target=/mnt/warp,readonly \
     set -eu; \
     . /etc/os-release; \
     test "$ID" = ubuntu; \
-    cp /mnt/warp/cloudflare-warp.deb /tmp/cloudflare-warp.deb; \
-    test "$(dpkg-deb -f /tmp/cloudflare-warp.deb Package)" = cloudflare-warp; \
-    test "$(dpkg-deb -f /tmp/cloudflare-warp.deb Architecture)" = "$(dpkg --print-architecture)"; \
-    warp_version="$(dpkg-deb -f /tmp/cloudflare-warp.deb Version)"; \
+    cp /mnt/warp/cloudflare-mesh.deb /tmp/cloudflare-mesh.deb; \
+    test "$(dpkg-deb -f /tmp/cloudflare-mesh.deb Package)" = cloudflare-mesh; \
+    test "$(dpkg-deb -f /tmp/cloudflare-mesh.deb Architecture)" = "$(dpkg --print-architecture)"; \
+    warp_version="$(dpkg-deb -f /tmp/cloudflare-mesh.deb Version)"; \
     export DEBIAN_FRONTEND=noninteractive; \
     apt-get -o APT::Update::Error-Mode=any update; \
     apt-get install -y --no-install-recommends --no-install-suggests \
-      /tmp/cloudflare-warp.deb; \
-    test "$(dpkg-query -W -f='${Version}' cloudflare-warp)" = "$warp_version"; \
-    test "$(dpkg-query -W -f='${Status}' cloudflare-warp)" = 'install ok installed'; \
+      /tmp/cloudflare-mesh.deb; \
+    test "$(dpkg-query -W -f='${Version}' cloudflare-mesh)" = "$warp_version"; \
+    test "$(dpkg-query -W -f='${Status}' cloudflare-mesh)" = 'install ok installed'; \
     test -z "$(dpkg --audit)"; \
     warp-cli --version; \
     test -x /bin/warp-svc; \
     install -d -m 0700 /var/lib/cloudflare-warp; \
-    rm -f /tmp/cloudflare-warp.deb; \
+    rm -f /tmp/cloudflare-mesh.deb; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*
 

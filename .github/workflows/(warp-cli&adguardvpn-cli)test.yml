@@ -79,14 +79,53 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: |
           set -euo pipefail
+          docker pull --platform linux/amd64 ubuntu:devel
+          base_image="$(docker image inspect --format '{{index .RepoDigests 0}}' ubuntu:devel)"
+          echo "base_image=$base_image" >> "$GITHUB_OUTPUT"
           docker buildx build \
             --platform linux/amd64 \
             --pull \
             --load \
             --file application/cloudflare-warp/latest.Dockerfile \
-            --build-arg base_image=ubuntu:devel \
+            --build-arg base_image="$base_image" \
             --tag local/cloudflare-warp:latest \
             application/cloudflare-warp
+
+      - name: Compare WARP GUI and headless images
+        if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          git fetch --no-tags --depth=1 origin 1f42ad118eed20a2223bc94fee856a0297cce2e3
+          git show 1f42ad118eed20a2223bc94fee856a0297cce2e3:application/cloudflare-warp/latest.Dockerfile \
+            > "$RUNNER_TEMP/cloudflare-warp-baseline.Dockerfile"
+          docker buildx build \
+            --platform linux/amd64 \
+            --pull \
+            --load \
+            --file "$RUNNER_TEMP/cloudflare-warp-baseline.Dockerfile" \
+            --build-arg base_image="${{ steps.build_warp.outputs.base_image }}" \
+            --tag local/cloudflare-warp:gui-baseline \
+            application/cloudflare-warp
+
+          gui_size="$(docker image inspect --format '{{.Size}}' local/cloudflare-warp:gui-baseline)"
+          mesh_size="$(docker image inspect --format '{{.Size}}' local/cloudflare-warp:latest)"
+          gui_count="$(docker run --rm --entrypoint dpkg-query local/cloudflare-warp:gui-baseline -W -f='${db:Status-Status}\n' | grep -cx installed)"
+          mesh_count="$(docker run --rm --entrypoint dpkg-query local/cloudflare-warp:latest -W -f='${db:Status-Status}\n' | grep -cx installed)"
+          gui_version="$(docker run --rm --entrypoint dpkg-query local/cloudflare-warp:gui-baseline -W -f='${Version}' cloudflare-warp)"
+          mesh_version="$(docker run --rm --entrypoint dpkg-query local/cloudflare-warp:latest -W -f='${Version}' cloudflare-mesh)"
+          {
+            echo '### Cloudflare One Client image comparison (linux/amd64)'
+            echo '| Package | Version | Image size (bytes) | Installed Debian packages |'
+            echo '|---|---|---:|---:|'
+            printf '| cloudflare-warp | %s | %s | %s |\n' "$gui_version" "$gui_size" "$gui_count"
+            printf '| cloudflare-mesh | %s | %s | %s |\n' "$mesh_version" "$mesh_size" "$mesh_count"
+            printf '\nSize reduction: %s bytes; installed package reduction: %s.\n' \
+              "$((gui_size - mesh_size))" "$((gui_count - mesh_count))"
+            if [[ "$gui_version" != "$mesh_version" ]]; then
+              echo 'Note: package versions differ; reduction is an observed build difference, not an isolated GUI-only delta.'
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          docker image rm local/cloudflare-warp:gui-baseline
 
       - name: Test WARP standalone (60s)
         id: warp_standalone
