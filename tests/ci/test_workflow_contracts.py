@@ -101,7 +101,6 @@ def validate_warp_adguard_contract(root):
         "APP_WARP_CLI_CLIENT_SECRET",
         "APP_ADGUARDVPN_CLI_USERNAME",
         "APP_ADGUARDVPN_CLI_PASSWORD",
-        "APP_ADGUARDVPN_CLI_TOTP",
     }
     expected_triggers = (
         "\n'on':\n"
@@ -127,7 +126,7 @@ def validate_warp_adguard_contract(root):
     assert set(re.findall(r"\bAPP_(?:WARP_CLI|ADGUARDVPN_CLI)_[A-Z_]+\b", workflow)) == required_secrets
     for name in required_secrets:
         assert workflow.count(name) == 2, f"Secret should be scoped to relevant integration steps: {name}"
-    for field in ("USERNAME", "PASSWORD", "TOTP"):
+    for field in ("USERNAME", "PASSWORD"):
         assert workflow.count(
             "ADGUARD_" + field + ": ${{ secrets.APP_ADGUARDVPN_CLI_" + field + " }}"
         ) == 2
@@ -236,27 +235,14 @@ def validate_warp_adguard_contract(root):
     assert "adguardvpn-cli login --help" not in workflow
     for source in (standalone[1], combined):
         assert "local/adguardvpn-cli:test -c 'exec sleep infinity'" in source
-        assert 'python3 -c "$ADGUARD_LOGIN_PY" docker exec -it adguardvpn-cli /bin/sh -ec' in source
-        assert 'exec adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"' in source
+        locations = "timeout 30s docker exec adguardvpn-cli adguardvpn-cli list-locations || true"
+        login = 'timeout 120s docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"'
+        assert locations in source and login in source
+        assert source.index(locations) < source.index(login)
         assert "docker exec -d adguardvpn-cli /bin/sh -ec" in source
         assert "exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2" in source
-    python_source = workflow.split("      ADGUARD_LOGIN_PY: |\n", 1)[1].split("\n    steps:", 1)[0]
-    python_source = textwrap.dedent(python_source)
-    compile(python_source, "<inline AdGuard PTY>", "exec")
-    assert "pty.fork()" in python_source
-    assert "generate_totp()" in python_source
-    assert 'k != "ADGUARD_TOTP"' in python_source
-    assert "os.waitstatus_to_exitcode(status)" in python_source
-    assert "probe_count" not in python_source
+    assert "ADGUARD_LOGIN_PY" not in workflow
     assert "detach-keys" not in workflow
-    patterns = {}
-    exec(python_source.split("pid, master = pty.fork()", 1)[0], patterns)
-    assert patterns["mfa_prompt"].search(b"Incorrect 2FA code: ")
-    assert patterns["mfa_prompt"].search(b"Enter your MFA code: ")
-    assert not patterns["mfa_prompt"].search(b"Verification code: ")
-    assert not patterns["mfa_prompt"].search(b"Username/password login is deprecated")
-    assert patterns["email_challenge"].search(b"This is an unusual login. To verify it is your account, please enter the code sent to your email address")
-    assert not patterns["email_challenge"].search(b"Enter your MFA code: ")
     assert "ADGUARD_LOGIN_COMPLETE" not in workflow
     assert "WARP_ENABLED" not in workflow
     assert "set-bound-if-override" not in workflow

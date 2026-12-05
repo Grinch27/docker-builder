@@ -55,93 +55,6 @@ jobs:
     if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     timeout-minutes: 45
-    env:
-      ADGUARD_LOGIN_PY: |
-        # Requirements: run login in a separate docker exec TTY; use its real exit status.
-        # Assumptions: Base32 secret, SHA1, six digits, 30-second period.
-        # Unknown: hosted runner may encounter email verification instead of authenticator MFA.
-        # Verification: no repeated blank input, one TOTP only for an explicit MFA prompt.
-        import base64
-        import errno
-        import hmac
-        import os
-        import pty
-        import re
-        import select
-        import signal
-        import struct
-        import sys
-        import time
-
-        def generate_totp():
-            secret = "".join(os.environ["ADGUARD_TOTP"].split()).upper()
-            key = base64.b32decode(secret + "=" * (-len(secret) % 8))
-            if not key:
-                raise ValueError("Missing TOTP secret")
-            counter = int(time.time()) // 30
-            digest = hmac.digest(key, struct.pack(">Q", counter), "sha1")
-            offset = digest[-1] & 15
-            value = struct.unpack(">I", digest[offset:offset + 4])[0]
-            return f"{(value & 0x7fffffff) % 1000000:06d}"
-
-        email_challenge = re.compile(
-            rb"(?i)\b(?:unusual login|code sent to your email address|"
-            rb"(?:email|e-mail)\s+(?:verification\s+)?code)\b"
-        )
-        mfa_prompt = re.compile(
-            rb"(?im)(?:\bIncorrect 2FA code[ \t]*:|"
-            rb"^[ \t]*(?:(?:please )?(?:enter|input|provide|type) "
-            rb"(?:(?:your|the) )?)?(?:2fa|mfa|totp|authenticator(?: app)?)"
-            rb"(?: verification)? code[ \t]*:)"
-        )
-
-        pid, master = pty.fork()
-        if pid == 0:
-            try:
-                os.execvpe(sys.argv[1], sys.argv[1:],
-                           {k: v for k, v in os.environ.items() if k != "ADGUARD_TOTP"})
-            finally:
-                os._exit(127)
-
-        submitted = False
-        reaped = False
-        output = b""
-        deadline = time.monotonic() + 120
-        try:
-            while time.monotonic() < deadline:
-                if not select.select([master], [], [], 0.2)[0]:
-                    continue
-                try:
-                    data = os.read(master, 4096)
-                except OSError as exc:
-                    if exc.errno == errno.EIO:
-                        break
-                    raise
-                if not data:
-                    break
-                sys.stdout.buffer.write(data)
-                sys.stdout.buffer.flush()
-                output = (output + data)[-8192:]
-                normalized = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output).replace(b"\r", b"")
-                if email_challenge.search(normalized):
-                    raise RuntimeError("AdGuard email verification required; TOTP is not applicable")
-                if not submitted and mfa_prompt.search(normalized):
-                    os.write(master, (generate_totp() + "\r").encode("ascii"))
-                    submitted = True
-                    print("TOTP submitted to docker exec TTY.", flush=True)
-            else:
-                raise TimeoutError("AdGuard login timed out" + (" after TOTP submission" if submitted else " without MFA prompt"))
-            _, status = os.waitpid(pid, 0)
-            reaped = True
-            sys.exit(os.waitstatus_to_exitcode(status))
-        finally:
-            os.close(master)
-            if not reaped:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                os.waitpid(pid, 0)
     steps:
       - name: Checkout source
         id: checkout
@@ -249,7 +162,6 @@ jobs:
         env:
           ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
           ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-          ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
         run: |
           docker run -d \
             --name adguardvpn-cli \
@@ -281,9 +193,8 @@ jobs:
               adguardvpn-cli logout || true
               adguardvpn-cli --version
             '
-          python3 -c "$ADGUARD_LOGIN_PY" docker exec -it adguardvpn-cli /bin/sh -ec '
-              exec adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
-            '
+          timeout 30s docker exec adguardvpn-cli adguardvpn-cli list-locations || true
+          timeout 120s docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
           docker exec -d adguardvpn-cli /bin/sh -ec '
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2
             '
@@ -333,7 +244,6 @@ jobs:
           CF_Access_Client_Secret: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
           ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
           ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-          ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
         run: |
           WARP=warp-cli
           ADGUARD=adguardvpn-cli
@@ -454,9 +364,8 @@ jobs:
               adguardvpn-cli logout || true
               adguardvpn-cli --version
             '
-          python3 -c "$ADGUARD_LOGIN_PY" docker exec -it adguardvpn-cli /bin/sh -ec '
-              exec adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
-            '
+          timeout 30s docker exec adguardvpn-cli adguardvpn-cli list-locations || true
+          timeout 120s docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
           docker exec -d adguardvpn-cli /bin/sh -ec '
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2
             '
