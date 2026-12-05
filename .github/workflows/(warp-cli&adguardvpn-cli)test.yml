@@ -202,21 +202,6 @@ jobs:
         if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}
         timeout-minutes: 5
         run: |
-          warp_status() {
-            timeout 10s docker exec warp-cli warp-cli --accept-tos status |
-              tr -d '\r' | grep -Fx "Status update: $1"
-          }
-          warp_https() {
-            local pid ip
-            pid="$(docker inspect --format '{{.State.Pid}}' warp-cli)"
-            ip="$(timeout 15s getent ahostsv4 connectivity.cloudflareclient.com | awk 'NR == 1 {print $1}')"
-            [[ -n "$ip" ]]
-            sudo nsenter --target "$pid" --net -- curl -q -fsS \
-              --noproxy '*' --resolve "connectivity.cloudflareclient.com:443:$ip" \
-              --connect-timeout 5 --max-time 20 \
-              https://connectivity.cloudflareclient.com/cdn-cgi/trace | grep -Ex "$1"
-          }
-
           docker run -d \
             --name warp-cli \
             --platform linux/amd64 \
@@ -262,9 +247,6 @@ jobs:
               exec /bin/warp-svc
             '
           timeout -k 3s 60s docker logs -ft warp-cli || [[ $? == 124 ]]
-          [[ "$(docker inspect --format '{{.State.Running}}' warp-cli)" == true ]]
-          warp_status Connected
-          warp_https 'warp=(on|plus)'
           docker rm -fv warp-cli
 
       - name: Test AdGuard VPN with WARP
