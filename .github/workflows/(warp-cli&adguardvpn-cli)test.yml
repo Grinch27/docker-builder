@@ -92,10 +92,6 @@ jobs:
         id: warp_standalone
         if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}
         timeout-minutes: 5
-        env:
-          WARP_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
-          CF_Access_Client_Id: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
-          CF_Access_Client_Secret: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
         run: |
           docker run -d \
             --name warp-cli \
@@ -108,9 +104,9 @@ jobs:
             --cap-add NET_ADMIN --cap-add NET_RAW \
             --sysctl net.ipv6.conf.all.disable_ipv6=0 \
             --sysctl net.ipv6.conf.default.disable_ipv6=0 \
-            --env WARP_ORGANIZATION \
-            --env CF_Access_Client_Id \
-            --env CF_Access_Client_Secret \
+            --env WARP_ORGANIZATION="${{ secrets.APP_WARP_CLI_ORGANIZATION }}" \
+            --env CF_Access_Client_Id="${{ secrets.APP_WARP_CLI_CLIENT_ID }}" \
+            --env CF_Access_Client_Secret="${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}" \
             --entrypoint /bin/sh \
             local/cloudflare-warp:latest -euxc '
               umask 077
@@ -141,13 +137,8 @@ jobs:
               set -x
               exec /bin/warp-svc
             '
-          if timeout --kill-after=2s 60s docker logs --follow --timestamps warp-cli; then
-            exit_code="$(timeout 5s docker wait warp-cli)"
-            [[ "$exit_code" == 0 ]] || exit "$exit_code"
-          else
-            rc=$?
-            [[ "$rc" == 124 ]] || exit "$rc"
-          fi
+          timeout -k 2s 60s docker logs --follow --timestamps warp-cli || [[ $? == 124 ]]
+          [[ "$(docker inspect --format '{{.State.Running}}' warp-cli)" == true ]]
           docker rm -fv warp-cli
 
       - name: Build AdGuard VPN CLI image
