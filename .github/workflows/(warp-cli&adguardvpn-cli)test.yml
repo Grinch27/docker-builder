@@ -211,12 +211,12 @@ jobs:
           # tmux is a Linux terminal multiplexer (separate package) providing a PTY for interactive Docker commands.
           env -u ADGUARD_TOTP tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
             exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
-          ' \; set-option -w remain-on-exit on \; set-hook -w pane-died 'wait-for -S login-done'
+          ' \; set-option -w remain-on-exit on
           sleep 3
           totp="$(python3 -c "$TOTP_PY")"
           tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
           echo "TOTP submitted to tmux terminal."
-          timeout 120s tmux -L adguard-login wait-for login-done
+          sleep 3
           rc="$(tmux -L adguard-login display-message -p -t login '#{pane_dead_status}')"
           tmux -L adguard-login kill-server
           echo "AdGuard login exit status: $rc"
@@ -385,12 +385,12 @@ jobs:
           # tmux is a Linux terminal multiplexer (separate package) providing a PTY for interactive Docker commands.
           env -u ADGUARD_TOTP tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
             exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
-          ' \; set-option -w remain-on-exit on \; set-hook -w pane-died 'wait-for -S login-done'
+          ' \; set-option -w remain-on-exit on
           sleep 3
           totp="$(python3 -c "$TOTP_PY")"
           tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
           echo "TOTP submitted to tmux terminal."
-          timeout 120s tmux -L adguard-login wait-for login-done
+          sleep 3
           rc="$(tmux -L adguard-login display-message -p -t login '#{pane_dead_status}')"
           tmux -L adguard-login kill-server
           echo "AdGuard login exit status: $rc"
