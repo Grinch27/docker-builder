@@ -227,7 +227,7 @@ jobs:
       - name: Connect AdGuard VPN (60s)
         id: adguard_standalone
         if: ${{ !cancelled() && steps.adguard_prepare.outcome == 'success' }}
-        timeout-minutes: 2
+        timeout-minutes: 3
         run: |
           docker run -i \
             --name adguardvpn-cli \
