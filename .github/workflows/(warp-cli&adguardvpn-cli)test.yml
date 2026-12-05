@@ -195,7 +195,7 @@ jobs:
               adguardvpn-cli --version
             '
           # timeout 30s docker exec adguardvpn-cli adguardvpn-cli list-locations || true
-          # tmux creates an independent PTY, observes the MFA prompt, sends one generated TOTP plus Enter, and returns the login exit status.
+          # tmux is a Linux terminal multiplexer providing a PTY for interactive Docker commands; install if unavailable.
           if ! command -v tmux >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y tmux
@@ -203,22 +203,15 @@ jobs:
           env -u ADGUARD_TOTP tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
             exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
           ' \; set-option -w remain-on-exit on
-          previous=""
           totp=""
-          for second in $(seq 1 120); do
+          rc=124
+          for ((second=0; second<120; second++)); do
             screen="$(tmux -L adguard-login capture-pane -p -J -t login -S -100)"
             if [[ -n "$totp" ]]; then
               screen="${screen//"$totp"/[TOTP]}"
             fi
-            if [[ "$screen" != "$previous" ]]; then
-              printf '%s\n' "$screen"
-              previous="$screen"
-            fi
             if [[ "$(tmux -L adguard-login display-message -p -t login '#{pane_dead}')" == 1 ]]; then
               rc="$(tmux -L adguard-login display-message -p -t login '#{pane_dead_status}')"
-              tmux -L adguard-login kill-server
-              echo "AdGuard login exit status: ${rc:-unknown}"
-              [[ "$rc" == 0 ]] || exit "${rc:-1}"
               break
             fi
             if grep -Eiq 'unusual login|code sent to your email address|email verification' <<< "$screen"; then
@@ -226,6 +219,7 @@ jobs:
               exit 1
             fi
             if [[ -z "$totp" ]] && grep -Eiq 'Incorrect 2FA code[[:space:]]*:|(^|[[:space:]])(2FA|MFA|TOTP|authenticator) code[[:space:]]*:' <<< "$screen"; then
+              echo "MFA prompt observed; generating TOTP."
               totp="$(python3 - <<'PY'
           import base64
           import hmac
@@ -247,15 +241,13 @@ jobs:
               tmux -L adguard-login send-keys -t login Enter
               echo "TOTP submitted to tmux terminal."
             fi
-            if [[ "$second" == 120 ]]; then
-              echo "AdGuard login timed out."
-              exit 1
-            fi
             sleep 1
           done
-          docker exec -d adguardvpn-cli /bin/sh -ec '
-              exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2
-            '
+          printf '%s\n' "$screen"
+          tmux -L adguard-login kill-server
+          echo "AdGuard login exit status: ${rc:-unknown}"
+          [[ "$rc" == 0 ]] || exit "${rc:-1}"
+          docker exec -d adguardvpn-cli /bin/sh -ec 'exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2'
           if timeout --kill-after=2s 60s docker logs --follow --timestamps adguardvpn-cli; then
             exit_code="$(timeout 5s docker wait adguardvpn-cli)"
             [[ "$exit_code" == 0 ]] || exit "$exit_code"
@@ -424,7 +416,7 @@ jobs:
               adguardvpn-cli --version
             '
           # timeout 30s docker exec adguardvpn-cli adguardvpn-cli list-locations || true
-          # tmux creates an independent PTY, observes the MFA prompt, sends one generated TOTP plus Enter, and returns the login exit status.
+          # tmux is a Linux terminal multiplexer providing a PTY for interactive Docker commands; install if unavailable.
           if ! command -v tmux >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y tmux
@@ -432,22 +424,15 @@ jobs:
           env -u ADGUARD_TOTP tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
             exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
           ' \; set-option -w remain-on-exit on
-          previous=""
           totp=""
-          for second in $(seq 1 120); do
+          rc=124
+          for ((second=0; second<120; second++)); do
             screen="$(tmux -L adguard-login capture-pane -p -J -t login -S -100)"
             if [[ -n "$totp" ]]; then
               screen="${screen//"$totp"/[TOTP]}"
             fi
-            if [[ "$screen" != "$previous" ]]; then
-              printf '%s\n' "$screen"
-              previous="$screen"
-            fi
             if [[ "$(tmux -L adguard-login display-message -p -t login '#{pane_dead}')" == 1 ]]; then
               rc="$(tmux -L adguard-login display-message -p -t login '#{pane_dead_status}')"
-              tmux -L adguard-login kill-server
-              echo "AdGuard login exit status: ${rc:-unknown}"
-              [[ "$rc" == 0 ]] || exit "${rc:-1}"
               break
             fi
             if grep -Eiq 'unusual login|code sent to your email address|email verification' <<< "$screen"; then
@@ -455,6 +440,7 @@ jobs:
               exit 1
             fi
             if [[ -z "$totp" ]] && grep -Eiq 'Incorrect 2FA code[[:space:]]*:|(^|[[:space:]])(2FA|MFA|TOTP|authenticator) code[[:space:]]*:' <<< "$screen"; then
+              echo "MFA prompt observed; generating TOTP."
               totp="$(python3 - <<'PY'
           import base64
           import hmac
@@ -476,15 +462,13 @@ jobs:
               tmux -L adguard-login send-keys -t login Enter
               echo "TOTP submitted to tmux terminal."
             fi
-            if [[ "$second" == 120 ]]; then
-              echo "AdGuard login timed out."
-              exit 1
-            fi
             sleep 1
           done
-          docker exec -d adguardvpn-cli /bin/sh -ec '
-              exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2
-            '
+          printf '%s\n' "$screen"
+          tmux -L adguard-login kill-server
+          echo "AdGuard login exit status: ${rc:-unknown}"
+          [[ "$rc" == 0 ]] || exit "${rc:-1}"
+          docker exec -d adguardvpn-cli /bin/sh -ec 'exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2'
           observe_container "$ADGUARD" 180
           adguard_connected
           adguard_https
