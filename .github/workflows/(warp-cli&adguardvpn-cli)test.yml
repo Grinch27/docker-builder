@@ -264,7 +264,8 @@ jobs:
           docker cp \
             adguardvpn-cli:/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf \
             "$RUNNER_TEMP/adguardvpn-cli.conf"
-          chmod 600 "$RUNNER_TEMP/adguardvpn-cli.conf"
+          sudo chown 0:0 "$RUNNER_TEMP/adguardvpn-cli.conf"
+          sudo chmod 600 "$RUNNER_TEMP/adguardvpn-cli.conf"
           tmux -L adguard-login kill-server 2>/dev/null || true
           docker rm -v adguardvpn-cli
 
