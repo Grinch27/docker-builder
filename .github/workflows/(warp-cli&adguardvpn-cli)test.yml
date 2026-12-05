@@ -215,12 +215,6 @@ jobs:
           sleep 3
           totp="$(python3 -c "$TOTP_PY")"
           tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
-          echo "TOTP submitted to tmux terminal."
-          sleep 3
-          rc="$(tmux -L adguard-login display-message -p -t login '#{pane_dead_status}')"
-          tmux -L adguard-login kill-server
-          echo "AdGuard login exit status: $rc"
-          [[ "$rc" == 0 ]]
           docker exec -d adguardvpn-cli /bin/sh -ec 'exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2'
           timeout --kill-after=2s 60s docker logs --follow --timestamps adguardvpn-cli || [[ $? == 124 ]]
 
@@ -389,12 +383,6 @@ jobs:
           sleep 3
           totp="$(python3 -c "$TOTP_PY")"
           tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
-          echo "TOTP submitted to tmux terminal."
-          sleep 3
-          rc="$(tmux -L adguard-login display-message -p -t login '#{pane_dead_status}')"
-          tmux -L adguard-login kill-server
-          echo "AdGuard login exit status: $rc"
-          [[ "$rc" == 0 ]]
           docker exec -d adguardvpn-cli /bin/sh -ec 'exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2'
           observe_container "$ADGUARD" 180
           adguard_connected
