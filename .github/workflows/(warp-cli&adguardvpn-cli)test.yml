@@ -212,7 +212,7 @@ jobs:
         run: |
           umask 077
           docker exec adguardvpn-cli adguardvpn-cli config show \
-            > "$RUNNER_TEMP/adguardvpn-cli.config.before"
+            | tee "$RUNNER_TEMP/adguardvpn-cli.config.before"
           docker stop adguardvpn-cli
           docker cp \
             adguardvpn-cli:/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf \
@@ -259,7 +259,7 @@ jobs:
           ' < "$RUNNER_TEMP/adguardvpn-cli.conf"
 
           docker exec adguardvpn-cli adguardvpn-cli config show \
-            > "$RUNNER_TEMP/adguardvpn-cli.config.after"
+            | tee "$RUNNER_TEMP/adguardvpn-cli.config.after"
 
           python3 - "$RUNNER_TEMP/adguardvpn-cli.config.before" \
             "$RUNNER_TEMP/adguardvpn-cli.config.after" <<'PY'
@@ -268,17 +268,17 @@ jobs:
           from pathlib import Path
 
           fields = (
-              ("Mode", ("mode",), "socks", {"tun", "socks"}),
-              ("SOCKS port", ("socks port",), "14664", {"1080", "14664"}),
-              ("SOCKS host", ("socks host",), "127.0.0.1", {"127.0.0.1", "0.0.0.0", "::1", "::"}),
-              ("Tunnel routing mode", ("tunnel routing mode", "tun routing mode"), "none", {"auto", "script", "none"}),
-              ("Change system DNS", ("change system dns", "set system dns"), "off", {"on", "off"}),
-              ("Crash reporting", ("crash reporting", "send crash", "send crash reports"), "off", {"on", "off"}),
-              ("Telemetry", ("telemetry", "send telemetry", "send anonymized usage data", "anonymized usage data"), "off", {"on", "off"}),
-              ("Protocol", ("protocol",), "http2", {"auto", "http2", "quic"}),
-              ("Debug logging", ("debug logging",), "on", {"on", "off"}),
-              ("Show hints", ("show hints",), "off", {"on", "off"}),
-              ("Show notifications", ("show notifications",), "off", {"on", "off"}),
+              (("mode",), "socks"),
+              (("socks port",), "14664"),
+              (("socks host",), "127.0.0.1"),
+              (("tunnel routing mode", "tun routing mode"), "none"),
+              (("change system dns", "set system dns"), "off"),
+              (("crash reporting", "send crash", "send crash reports"), "off"),
+              (("telemetry", "send telemetry", "send anonymized usage data", "anonymized usage data"), "off"),
+              (("protocol",), "http2"),
+              (("debug logging",), "on"),
+              (("show hints",), "off"),
+              (("show notifications",), "off"),
           )
 
           def read_fields(path):
@@ -286,33 +286,24 @@ jobs:
               for line in Path(path).read_text(encoding="utf-8").splitlines():
                   key, sep, value = line.partition(":")
                   if sep:
-                      key = key.strip().casefold()
                       value = value.strip().casefold()
                       match = re.fullmatch(r"default\s*\(([^()]+)\)", value)
                       if match:
                           value = match.group(1).strip()
-                      result.setdefault(key, []).append(value)
+                      result.setdefault(key.strip().casefold(), []).append(value)
               return result
 
-          def safe_value(config, aliases, allowed):
-              values = [value for key in aliases for value in config.get(key, [])]
-              if not values:
-                  return "[not shown]"
-              if len(values) != 1 or values[0] not in allowed:
-                  return "[unrecognized]"
-              return values[0]
+          def matches(config, aliases, expected):
+              return [v for key in aliases for v in config.get(key, [])] == [expected]
 
           before, after = map(read_fields, sys.argv[1:])
-          passed = 0
-          for label, aliases, expected, allowed in fields:
-              original = safe_value(before, aliases, allowed)
-              imported = safe_value(after, aliases, allowed)
-              ok = original == imported == expected
-              passed += ok
-              print(f"{label}: before={original}, after={imported}, expected={expected} [{'PASS' if ok else 'FAIL'}]")
-          print(f"Expected configuration: {passed}/{len(fields)} PASS")
-          if passed != len(fields):
-              sys.exit(1)
+          failed = [
+              aliases[0] for aliases, expected in fields
+              if not all(matches(config, aliases, expected) for config in (before, after))
+          ]
+          print(f"Expected configuration: {len(fields) - len(failed)}/{len(fields)} PASS")
+          if failed:
+              sys.exit("Unexpected or missing settings: " + ", ".join(failed))
           PY
 
           echo "AdGuard VPN configuration import: PASS"
