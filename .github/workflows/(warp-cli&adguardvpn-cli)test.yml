@@ -216,7 +216,7 @@ jobs:
           totp="$(python3 -c "$TOTP_PY")"
           tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
           sleep 3
-          docker exec -d adguardvpn-cli /bin/sh -ec 'exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2'
+          timeout 60s docker exec adguardvpn-cli adguardvpn-cli connect --location Dallas --no-fork --verbose || [[ $? == 124 ]]
 
       - name: Test AdGuard VPN without WARP
         id: adguard_without_warp
