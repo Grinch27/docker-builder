@@ -59,11 +59,11 @@ jobs:
       TOTP_PY: |
         import base64
         import hmac
-        import os
+        import sys
         import struct
         import time
 
-        secret = "".join(os.environ["ADGUARD_TOTP"].split()).upper()
+        secret = "".join(sys.stdin.read().split()).upper()
         key = base64.b32decode(secret + "=" * (-len(secret) % 8))
         digest = hmac.digest(key, struct.pack(">Q", int(time.time()) // 30), "sha1")
         offset = digest[-1] & 15
@@ -74,10 +74,9 @@ jobs:
         id: checkout
         uses: actions/checkout@main
 
-      # Temporarily focus on standalone AdGuard authentication and connectivity.
       - name: Build Cloudflare WARP image
         id: build_warp
-        if: ${{ false && !cancelled() && steps.checkout.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: |
           set -euo pipefail
           docker buildx build \
@@ -91,7 +90,7 @@ jobs:
 
       - name: Test WARP standalone (60s)
         id: warp_standalone
-        if: ${{ false && !cancelled() && steps.build_warp.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}
         timeout-minutes: 5
         env:
           WARP_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
@@ -164,7 +163,7 @@ jobs:
             --secret id=github_token,env=GITHUB_TOKEN \
             --load \
             --file application/adguardvpn-cli/release.Dockerfile \
-            --build-arg base_image=alpine:latest \
+            --build-arg base_image=alpine:edge \
             --build-arg build_arg=update_channel=release \
             --tag local/adguardvpn-cli:release \
             application/adguardvpn-cli
@@ -173,10 +172,6 @@ jobs:
         id: adguard_prepare
         if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}
         timeout-minutes: 10
-        env:
-          ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
-          ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-          ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
         run: |
           umask 077
           docker run -d \
@@ -188,6 +183,9 @@ jobs:
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
             --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
+            --env ADGUARD_USERNAME="${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}" \
+            --env ADGUARD_PASSWORD="${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}" \
+            --env ADGUARD_TOTP="${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}" \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:release -c 'exec sleep infinity'
           docker exec adguardvpn-cli /bin/sh -euxc '
@@ -209,11 +207,9 @@ jobs:
               adguardvpn-cli --version
             '
 
-          env -u ADGUARD_TOTP tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
-            exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
-          ' \; set-option -w remain-on-exit on
+          tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 "exec docker exec -it adguardvpn-cli /bin/sh -c 'exec adguardvpn-cli login --username \"\$ADGUARD_USERNAME\" --password \"\$ADGUARD_PASSWORD\"'" \; set-option -w remain-on-exit on
           sleep 3
-          totp="$(python3 -c "$TOTP_PY")"
+          totp="$(docker exec adguardvpn-cli printenv ADGUARD_TOTP | python3 -c "$TOTP_PY")"
           tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
           sleep 3
 
@@ -222,6 +218,7 @@ jobs:
             adguardvpn-cli:/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf \
             "$RUNNER_TEMP/adguardvpn-cli.conf"
           chmod 600 "$RUNNER_TEMP/adguardvpn-cli.conf"
+          tmux -L adguard-login kill-server 2>/dev/null || true
           docker rm -v adguardvpn-cli
 
       - name: Connect AdGuard VPN (60s)
@@ -229,76 +226,143 @@ jobs:
         if: ${{ !cancelled() && steps.adguard_prepare.outcome == 'success' }}
         timeout-minutes: 3
         run: |
-          docker run -i \
-            --name adguardvpn-cli \
-            --platform linux/amd64 \
-            --network bridge \
-            --mac-address 02:00:00:00:81:19 \
-            --cap-drop ALL \
-            --security-opt no-new-privileges:true \
-            --device /dev/net/tun:/dev/net/tun \
-            --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
-            --entrypoint /bin/sh \
-            local/adguardvpn-cli:release -ec '
-            umask 077
-            rm -rf /root/.local/share/adguardvpn-cli
-            mkdir -p /root/.local/share/adguardvpn-cli
-            cat > /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
-            adguardvpn-cli config show
-            timeout -k 3s 60s adguardvpn-cli connect --location Dallas --no-fork --verbose || true
-            adguardvpn-cli logout || true
-          ' < "$RUNNER_TEMP/adguardvpn-cli.conf"
+          # Keep the 60-second foreground connection; probe from the runner.
+          test_adguard() {
+            local network="$1" bound_if="$2" logout="$3" job pid result rc=0 passed=0
+            local -a network_args=(--network "$network")
+            if [[ "$network" == bridge ]]; then
+              network_args+=(--mac-address 02:00:00:00:81:19)
+            fi
+            docker run --rm -i \
+              --name adguardvpn-cli \
+              --platform linux/amd64 \
+              "${network_args[@]}" \
+              --cap-drop ALL \
+              --security-opt no-new-privileges:true \
+              --device /dev/net/tun:/dev/net/tun \
+              --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
+              --entrypoint /bin/sh \
+              local/adguardvpn-cli:release -ec '
+                umask 077
+                rm -rf /root/.local/share/adguardvpn-cli
+                mkdir -p /root/.local/share/adguardvpn-cli
+                cat > /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
+                adguardvpn-cli config set-bound-if-override "$1"
+                started=$(date +%s)
+                rc=0
+                timeout -k 3s 60s adguardvpn-cli connect --location Dallas --no-fork --verbose || rc=$?
+                elapsed=$(($(date +%s) - started))
+                if [ "$2" = yes ]; then
+                  adguardvpn-cli logout || true
+                fi
+                case "$rc" in 0|124|143) ;; *) exit "$rc" ;; esac
+                [ "$elapsed" -ge 59 ]
+              ' sh "$bound_if" "$logout" < "$RUNNER_TEMP/adguardvpn-cli.conf" &
+            job=$!
+            for attempt in {1..10}; do
+              kill -0 "$job" 2>/dev/null || break
+              pid="$(docker inspect --format '{{.State.Pid}}' adguardvpn-cli 2>/dev/null)" || pid=0
+              if [[ "$pid" =~ ^[1-9][0-9]*$ ]] &&
+                result="$(sudo nsenter --target "$pid" --net -- curl -q -fsS \
+                  --proxy socks5h://127.0.0.1:14664 --noproxy '' \
+                  --connect-timeout 2 --max-time 3 --output /dev/null \
+                  --write-out '%{http_code} %{ssl_verify_result}' \
+                  https://connectivity.cloudflareclient.com/cdn-cgi/trace)" &&
+                [[ "$result" == '200 0' ]]; then
+                passed=1
+                break
+              fi
+              sleep 1
+            done
+            wait "$job" || rc=$?
+            [[ "$rc" == 0 && "$passed" == 1 ]]
+            printf '%s\n' 'AdGuard SOCKS HTTPS: HTTP 200, TLS verified'
+          }
+          test_adguard bridge "" no
 
       - name: Test AdGuard VPN with WARP
-        if: ${{ false && !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_standalone.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_standalone.outcome == 'success' }}
         timeout-minutes: 12
         env:
           WARP_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
           CF_Access_Client_Id: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
           CF_Access_Client_Secret: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
-          ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
-          ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-          ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
         run: |
-          WARP=warp-cli
-          ADGUARD=adguardvpn-cli
-          TRACE_HOST=connectivity.cloudflareclient.com
-          TRACE_URL="https://$TRACE_HOST/cdn-cgi/trace"
-          observe_container() {
-            local container="$1" duration="$2" state rc=0
-            timeout --kill-after=2s "${duration}s" docker logs --follow --timestamps "$container" || rc=$?
-            state="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$container")"
-            printf '%s running/exit: %s\n' "$container" "$state"
-            [[ "$state" == 'true 0' && "$rc" == 124 ]]
+          warp_status() {
+            timeout 10s docker exec warp-cli warp-cli --accept-tos status |
+              tr -d '\r' | grep -Fx "Status update: $1"
           }
-          warp_connected() {
-            timeout 15s docker exec "$WARP" warp-cli --accept-tos status 2>/dev/null |
-              tr -d '\r' | grep -x 'Status update: Connected'
+          wait_warp() {
+            local attempt
+            for attempt in {1..30}; do
+              if warp_status "$1"; then
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
           }
           warp_https() {
             local pid ip
-            pid="$(docker inspect --format '{{.State.Pid}}' "$WARP")"
-            ip="$(timeout 15s getent ahostsv4 "$TRACE_HOST" | awk 'NR == 1 {print $1}' || true)"
-            if [[ -z "$ip" ]]; then
-              printf 'Runner DNS lookup failed for %s within 15 seconds\n' "$TRACE_HOST" >&2
-              return 1
+            pid="$(docker inspect --format '{{.State.Pid}}' warp-cli)"
+            ip="$(timeout 15s getent ahostsv4 connectivity.cloudflareclient.com | awk 'NR == 1 {print $1}')"
+            [[ -n "$ip" ]]
+            sudo nsenter --target "$pid" --net -- curl -q -fsS \
+              --noproxy '*' --resolve "connectivity.cloudflareclient.com:443:$ip" \
+              --connect-timeout 5 --max-time 20 \
+              https://connectivity.cloudflareclient.com/cdn-cgi/trace | grep -Ex "$1"
+          }
+
+          # Keep the 60-second foreground connection; probe from the runner.
+          test_adguard() {
+            local network="$1" bound_if="$2" logout="$3" job pid result rc=0 passed=0
+            local -a network_args=(--network "$network")
+            if [[ "$network" == bridge ]]; then
+              network_args+=(--mac-address 02:00:00:00:81:19)
             fi
-            sudo nsenter --target "$pid" --net -- curl -q --fail --silent --show-error \
-              --noproxy '*' --resolve "$TRACE_HOST:443:$ip" --connect-timeout 5 \
-              --max-time 20 "$TRACE_URL" | grep -E '^warp=(on|plus)$'
-          }
-          adguard_connected() {
-            timeout 15s docker exec "$ADGUARD" adguardvpn-cli status |
-              tr -d '\r' | tee /dev/stderr | grep -x 'AdGuard Connected'
-          }
-          adguard_https() {
-            local pid result
-            pid="$(docker inspect --format '{{.State.Pid}}' "$ADGUARD")"
-            result="$(sudo nsenter --target "$pid" --net -- curl -q --fail --silent --show-error \
-              --proxy socks5h://127.0.0.1:14664 --noproxy '' --connect-timeout 5 \
-              --max-time 20 --output /dev/null --write-out '%{http_code} %{ssl_verify_result}' \
-              "$TRACE_URL")"
-            [[ "$result" == '200 0' ]]
+            docker run --rm -i \
+              --name adguardvpn-cli \
+              --platform linux/amd64 \
+              "${network_args[@]}" \
+              --cap-drop ALL \
+              --security-opt no-new-privileges:true \
+              --device /dev/net/tun:/dev/net/tun \
+              --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
+              --entrypoint /bin/sh \
+              local/adguardvpn-cli:release -ec '
+                umask 077
+                rm -rf /root/.local/share/adguardvpn-cli
+                mkdir -p /root/.local/share/adguardvpn-cli
+                cat > /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
+                adguardvpn-cli config set-bound-if-override "$1"
+                started=$(date +%s)
+                rc=0
+                timeout -k 3s 60s adguardvpn-cli connect --location Dallas --no-fork --verbose || rc=$?
+                elapsed=$(($(date +%s) - started))
+                if [ "$2" = yes ]; then
+                  adguardvpn-cli logout || true
+                fi
+                case "$rc" in 0|124|143) ;; *) exit "$rc" ;; esac
+                [ "$elapsed" -ge 59 ]
+              ' sh "$bound_if" "$logout" < "$RUNNER_TEMP/adguardvpn-cli.conf" &
+            job=$!
+            for attempt in {1..10}; do
+              kill -0 "$job" 2>/dev/null || break
+              pid="$(docker inspect --format '{{.State.Pid}}' adguardvpn-cli 2>/dev/null)" || pid=0
+              if [[ "$pid" =~ ^[1-9][0-9]*$ ]] &&
+                result="$(sudo nsenter --target "$pid" --net -- curl -q -fsS \
+                  --proxy socks5h://127.0.0.1:14664 --noproxy '' \
+                  --connect-timeout 2 --max-time 3 --output /dev/null \
+                  --write-out '%{http_code} %{ssl_verify_result}' \
+                  https://connectivity.cloudflareclient.com/cdn-cgi/trace)" &&
+                [[ "$result" == '200 0' ]]; then
+                passed=1
+                break
+              fi
+              sleep 1
+            done
+            wait "$job" || rc=$?
+            [[ "$rc" == 0 && "$passed" == 1 ]]
             printf '%s\n' 'AdGuard SOCKS HTTPS: HTTP 200, TLS verified'
           }
 
@@ -306,6 +370,7 @@ jobs:
             --name warp-cli \
             --platform linux/amd64 \
             --network bridge \
+            --mac-address 02:00:00:00:81:19 \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
@@ -336,7 +401,8 @@ jobs:
                 xml_field auth_client_id "$CF_Access_Client_Id"
                 xml_field auth_client_secret "$CF_Access_Client_Secret"
                 printf "%s\n" \
-                  "<key>auto_connect</key><integer>1</integer>" \
+                  "<key>auto_connect</key><integer>0</integer>" \
+                  "<key>switch_locked</key><false/>" \
                   "<key>onboarding</key><false/>" \
                   "<key>service_mode</key><string>warp</string>" \
                   "</dict>"
@@ -346,53 +412,21 @@ jobs:
               set -x
               exec /bin/warp-svc
             '
-          observe_container "$WARP" 180
-          warp_connected
-          warp_https
-          docker run -d \
-            --name adguardvpn-cli \
-            --platform linux/amd64 \
-            --network container:warp-cli \
-            --cap-drop ALL \
-            --security-opt no-new-privileges:true \
-            --device /dev/net/tun:/dev/net/tun \
-            --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
-            --env ADGUARD_USERNAME --env ADGUARD_PASSWORD \
-            --entrypoint /bin/sh \
-            local/adguardvpn-cli:release -c 'exec sleep infinity'
-          docker exec adguardvpn-cli /bin/sh -euxc '
-              uname -a
-              rm -rf /root/.local/share/adguardvpn-cli
-              adguardvpn-cli config set-mode socks
-              adguardvpn-cli config set-socks-port 14664
-              adguardvpn-cli config set-socks-host 127.0.0.1
-              adguardvpn-cli config set-tun-routing-mode none
-              adguardvpn-cli config set-change-system-dns off
-              adguardvpn-cli config set-crash-reporting off
-              adguardvpn-cli config set-telemetry off
-              adguardvpn-cli config set-protocol quic
-              adguardvpn-cli config set-debug-logging on
-              adguardvpn-cli config set-show-hints off
-              adguardvpn-cli config set-show-notifications off
-              # adguardvpn-cli config set-dns 127.0.0.1
-              adguardvpn-cli logout || true
-              adguardvpn-cli --version
-            '
-          # timeout 30s docker exec adguardvpn-cli adguardvpn-cli list-locations || true
-          # tmux is a Linux terminal multiplexer (separate package) providing a PTY for interactive Docker commands.
-          env -u ADGUARD_TOTP tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 '
-            exec docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"
-          ' \; set-option -w remain-on-exit on
-          sleep 3
-          totp="$(python3 -c "$TOTP_PY")"
-          tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
-          sleep 3
-          docker exec -d adguardvpn-cli /bin/sh -ec 'exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2'
-          observe_container "$ADGUARD" 180
-          adguard_connected
-          adguard_https
-          adguard_connected
-          warp_connected
+          # Allow the managed client to register before explicitly disabling WARP.
+          wait_warp Connected
+          docker exec warp-cli warp-cli --accept-tos disconnect
+          wait_warp Disconnected
+          warp_https 'warp=off'
+          echo 'WARP OFF: Connect AdGuard VPN (60s)'
+          test_adguard container:warp-cli "" no
+          warp_status Disconnected
+
+          docker exec warp-cli warp-cli --accept-tos connect
+          wait_warp Connected
+          warp_https 'warp=(on|plus)'
+          echo 'WARP ON: Connect AdGuard VPN (60s)'
+          test_adguard container:warp-cli CloudflareWARP yes
+          warp_status Connected
 
       - name: Cleanup integration containers
         if: always()
