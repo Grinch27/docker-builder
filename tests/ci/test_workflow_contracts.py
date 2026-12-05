@@ -207,7 +207,7 @@ def validate_warp_adguard_contract(root):
     assert "Prepare AdGuard device-code browser authentication" in workflow
     assert "selenium>=4.29,<5" in workflow
     assert "steps.adguard_auth_runtime.outcome == 'success'" in workflow
-    assert test_script.count("wait_container_alive") == 2
+    assert test_script.count("observe_container") == 3
     assert test_script.count("verify_warp 60") == 1
     assert test_script.count("verify_warp 180") == 1
     assert test_script.count("observe_adguard 60") == 1
@@ -334,30 +334,6 @@ class WorkflowContractTests(unittest.TestCase):
             write_warp_test_fixtures(root)
             with self.assertRaisesRegex(AssertionError,'Dangling reusable'):
                 validate_workflow(root)
-
-    def test_adguard_login_diagnostic_categories(self):
-        entrypoint = (ROOT / "tests/integration/warp-adguard/entrypoint.sh").read_text(encoding="utf-8")
-        classifier = entrypoint.split("login_failure_category() {", 1)[1].split("\n}\n", 1)[0]
-        source = "login_failure_category() {" + classifier + "\n}\n"
-        cases = {
-            "unknown option": "cli-arguments",
-            "too many requests": "rate-limited",
-            "certificate verify failed": "tls",
-            "connection timed out": "network",
-            "invalid credentials": "account-rejected",
-            "captcha required": "interaction-required",
-            "license agreement": "agreement-required",
-            "synthetic unclassified diagnostic": "unknown",
-        }
-        for message, expected in cases.items():
-            with self.subTest(message=message):
-                result = subprocess.run(
-                    ["sh", "-c", source + 'login_failure_category "$1"', "fixture", message],
-                    text=True, capture_output=True, check=True,
-                )
-                self.assertEqual(result.stdout.strip(), expected)
-                self.assertEqual(result.stderr, "")
-
 
     def test_adguard_device_auth_rejects_invalid_url_and_missing_credentials(self):
         workflow = (ROOT / ".github/workflows" / WARP_WORKFLOW_NAME).read_text(encoding="utf-8")

@@ -33,7 +33,6 @@ env:
   GIT_TERMINAL_PROMPT: "0"
   # Docker/BuildKit
   DOCKER_BUILDKIT: "1"
-  COMPOSE_DOCKER_CLI_BUILD: "1"
 
 jobs:
   runner-image:
@@ -503,36 +502,13 @@ jobs:
           export LC_ALL=C
 
           ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-          COMPOSE_FILE="$ROOT/simple-compose.yml"
-          AUTH_SCRIPT="$ROOT/adguard_device_auth.py"
-          AUTH_PYTHON="${ADGUARD_AUTH_PYTHON:-python3}"
           WARP=warp-adguard-simple-warp
           ADGUARD=warp-adguard-simple-adguard
           TRACE_HOST=connectivity.cloudflareclient.com
           TRACE_URL="https://$TRACE_HOST/cdn-cgi/trace"
 
           compose() {
-            docker compose --project-name warp-adguard-simple-test --file "$COMPOSE_FILE" "$@"
-          }
-
-          running() {
-            local state
-            state="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$1")"
-            printf '%s running/exit: %s\n' "$1" "$state"
-            [[ "$state" == 'true 0' ]]
-          }
-
-          wait_container_alive() {
-            local container="$1" duration="$2" elapsed=0 state
-            while (( elapsed < duration )); do
-              state="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$container" 2>/dev/null || true)"
-              if [[ "$state" != 'true 0' ]]; then
-                printf '%s stopped before %ss: %s\n' "$container" "$duration" "${state:-not-found}" >&2
-                return 1
-              fi
-              sleep 5
-              elapsed=$((elapsed + 5))
-            done
+            docker compose --project-name warp-adguard-simple-test --file "$ROOT/simple-compose.yml" "$@"
           }
 
           login_result() {
@@ -589,7 +565,7 @@ jobs:
               return 1
             }
             if [[ -n "$auth_url" ]]; then
-              printf '%s\n' "$auth_url" | "$AUTH_PYTHON" "$AUTH_SCRIPT"
+              printf '%s\n' "$auth_url" | "$RUNNER_TEMP/adguard-auth-venv/bin/python" "$ROOT/adguard_device_auth.py"
             fi
             wait_for_adguard_login || {
               login_result
@@ -634,10 +610,20 @@ jobs:
           }
 
           observe_container() {
-            local container="$1" duration="$2"
+            local container="$1" duration="$2" elapsed=0 state
             printf '%s: observing for %ss\n' "$container" "$duration"
-            wait_container_alive "$container" "$duration"
-            running "$container"
+            while (( elapsed < duration )); do
+              state="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$container" 2>/dev/null || true)"
+              if [[ "$state" != 'true 0' ]]; then
+                printf '%s stopped before %ss: %s\n' "$container" "$duration" "${state:-not-found}" >&2
+                return 1
+              fi
+              sleep 5
+              elapsed=$((elapsed + 5))
+            done
+            state="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$container")"
+            printf '%s running/exit: %s\n' "$container" "$state"
+            [[ "$state" == 'true 0' ]]
           }
 
           verify_warp() {
@@ -697,7 +683,6 @@ jobs:
           esac
           VPN_TEST
 
-          chmod 0644 "$RUNNER_TEMP/warp-adguard-test/simple-entrypoint.sh"
 
       - name: Setup runner-local DNSCrypt Proxy 2
         id: setup_dnscrypt
@@ -1071,7 +1056,6 @@ jobs:
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/adguard-auth-venv"
           "$RUNNER_TEMP/adguard-auth-venv/bin/python" -m pip install --disable-pip-version-check 'selenium>=4.29,<5'
-          printf 'ADGUARD_AUTH_PYTHON=%s\n' "$RUNNER_TEMP/adguard-auth-venv/bin/python" >> "$GITHUB_ENV"
 
       - name: Build AdGuard VPN CLI image
         id: build_adguard
@@ -1102,7 +1086,6 @@ jobs:
         run: bash "$RUNNER_TEMP/warp-adguard-test/test.sh" without-warp
 
       - name: Verify DNSCrypt from Docker bridge
-        id: verify_dnscrypt
         continue-on-error: true
         if: >-
           ${{ !cancelled() &&
@@ -1163,7 +1146,6 @@ jobs:
               "${tested_images}" "${bridge_gateway}"
 
       - name: Test AdGuard VPN with WARP
-        id: adguard_with_warp
         if: ${{ !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success' }}
         timeout-minutes: 12
         env: *vpn_secrets
