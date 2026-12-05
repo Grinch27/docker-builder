@@ -7,6 +7,8 @@ name: "(warp-cli&adguardvpn-cli)test"
       - main
     paths:
       - '.github/workflows/(warp-cli&adguardvpn-cli)test.yml'
+      - 'application/cloudflare-warp/latest.Dockerfile'
+      - 'application/adguardvpn-cli/release.Dockerfile'
 
 run-name: >-
   WARP & AdGuard VPN -
@@ -1060,11 +1062,14 @@ jobs:
       - name: Build AdGuard VPN CLI image
         id: build_adguard
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           docker buildx build \
             --platform linux/amd64 \
             --pull \
+            --secret id=github_token,env=GITHUB_TOKEN \
             --load \
             --file application/adguardvpn-cli/release.Dockerfile \
             --build-arg base_image=alpine:latest \

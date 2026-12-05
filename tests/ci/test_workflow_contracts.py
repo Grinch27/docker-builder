@@ -115,10 +115,19 @@ def validate_warp_adguard_contract(root):
         "      - main\n"
         "    paths:\n"
         f"      - '.github/workflows/{WARP_WORKFLOW_NAME}'\n"
+        "      - 'application/cloudflare-warp/latest.Dockerfile'\n"
+        "      - 'application/adguardvpn-cli/release.Dockerfile'\n"
         "\n"
     )
     assert expected_triggers in workflow, "WARP/AdGuard trigger must reference the self-contained workflow"
     assert "permissions: write-all" in workflow
+    assert "GITHUB_TOKEN: ${{ github.token }}" in workflow
+    assert "--secret id=github_token,env=GITHUB_TOKEN" in workflow
+    adguard_dockerfile = (root / "application/adguardvpn-cli/release.Dockerfile").read_text(encoding="utf-8")
+    assert "# syntax=docker/dockerfile:1.7" in adguard_dockerfile
+    assert "--mount=type=secret,id=github_token,required=false" in adguard_dockerfile
+    assert "curl --config /tmp/adguard-github.curlrc" in adguard_dockerfile
+    assert "set +x" in adguard_dockerfile and "rm -f /tmp/adguard-github.curlrc" in adguard_dockerfile
     assert set(re.findall(r"\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}", workflow)) == required_secrets
     for name in required_secrets:
         assert workflow.count("${{ secrets." + name + " }}") == 1, f"Secret should be scoped only to integration test: {name}"

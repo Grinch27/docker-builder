@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 ARG base_image=alpine:latest
 FROM ${base_image}
 
@@ -6,7 +7,7 @@ FROM ${base_image}
 
 ARG build_arg="" \
     flag_split=","
-RUN set -x \
+RUN --mount=type=secret,id=github_token,required=false set -x \
     # ===== apk dependencies =====
     && apk update \
     && apk add --no-cache \
@@ -42,8 +43,18 @@ RUN set -x \
     # ===== Setup AdGuardVPNCLI =====
     && tag_target=${update_channel} \
     # https://api.github.com/repos/AdguardTeam/AdGuardVPNCLI/tags
-    && tag_download=$(curl -fsSL "https://api.github.com/repos/AdguardTeam/AdGuardVPNCLI/tags" | \
-        jq -r --arg tag_target "$tag_target" '.[] | select(.name | contains($tag_target)) | .name' | head -n 1) \
+    && set +x \
+    && tag_download=$( \
+        if [ -s /run/secrets/github_token ]; then \
+            token="$(cat /run/secrets/github_token)"; \
+            printf 'header = "Accept: application/vnd.github+json"\nheader = "Authorization: Bearer %s"\n' "$token" > /tmp/adguard-github.curlrc; \
+            unset token; \
+            curl --config /tmp/adguard-github.curlrc -fsSL "https://api.github.com/repos/AdguardTeam/AdGuardVPNCLI/tags"; \
+        else \
+            curl -fsSL "https://api.github.com/repos/AdguardTeam/AdGuardVPNCLI/tags"; \
+        fi | jq -r --arg tag_target "$tag_target" '.[] | select(.name | contains($tag_target)) | .name' | head -n 1) \
+    && rm -f /tmp/adguard-github.curlrc \
+    && set -x \
     && test -n "${tag_download}" \
     # Beta and release mirror tags have channel suffixes absent from asset filenames.
     && asset_version=${tag_download#v} \
