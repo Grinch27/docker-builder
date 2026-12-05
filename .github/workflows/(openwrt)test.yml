@@ -1,0 +1,51 @@
+# Requirements: build the selected rootfs and run OpenWrt as PID 1 in Docker.
+# Unknowns: host kernel compatibility, startup privileges and service readiness.
+# Optimization: one native amd64 build; reuse the image for both startup profiles.
+# Risks/verification: use an isolated bridge, no host devices, socket or publication.
+name: "(openwrt)test"
+
+'on':
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'application/openwrt/**'
+      - '.github/workflows/(openwrt)test.yml'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  runner-image:
+    name: ubuntu-latest - runner-image
+    runs-on: ubuntu-latest
+    outputs:
+      RUNNER_IMAGE: ${{ steps.resolve-runner-image.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Resolve runner-image
+        id: resolve-runner-image
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+
+  test:
+    name: OpenWrt Docker runtime
+    needs: runner-image
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@main
+        with:
+          persist-credentials: false
+
+      - name: Build OpenWrt
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64 --load \
+            --file application/openwrt/main.Dockerfile \
+            --tag local/openwrt:test application/openwrt
+
+      - name: Start OpenWrt and test runtime
+        run: bash application/openwrt/test-runtime.sh
