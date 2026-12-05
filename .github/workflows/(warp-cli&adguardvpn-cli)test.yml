@@ -245,6 +245,7 @@ jobs:
           ' < "$RUNNER_TEMP/adguardvpn-cli.conf"
           rm -f "$RUNNER_TEMP/adguardvpn-cli.conf"
 
+          docker exec adguardvpn-cli adguardvpn-cli config show
           docker exec adguardvpn-cli adguardvpn-cli connect --location Dallas --no-fork --verbose
 
       - name: Test AdGuard VPN with WARP
