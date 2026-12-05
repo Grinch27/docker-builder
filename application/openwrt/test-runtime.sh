@@ -87,12 +87,12 @@ for ((attempt = 0; attempt < 20; attempt++)); do
 done
 
 check UCI 'uci -q get network.lan.proto'
-check netifd 'pidof netifd >/dev/null; ubus call network.interface dump >/dev/null'
+check netifd 'pidof netifd >/dev/null; test "$(ubus call network.interface.lan status | jsonfilter -e "@.up")" = true; ip -4 addr show dev br-lan'
 check dnsmasq 'pidof dnsmasq; nslookup localhost 127.0.0.1'
 check APK 'apk --version; apk info >/dev/null'
-check LuCI 'pidof rpcd; pidof nginx; curl -kfsSL --max-time 15 https://127.0.0.1/cgi-bin/luci/ -o /tmp/luci-test.html; test -s /tmp/luci-test.html; grep -qi luci /tmp/luci-test.html'
+check LuCI 'pidof rpcd; pidof nginx; lan_ip=$(ubus call network.interface.lan status | jsonfilter -e "@[\"ipv4-address\"][0].address"); test -n "$lan_ip"; echo "LuCI LAN address: $lan_ip"; curl --noproxy "*" --interface "$lan_ip" -kfsSL --max-time 15 "https://$lan_ip/cgi-bin/luci/" -o /tmp/luci-test.html; test -s /tmp/luci-test.html; grep -qi luci /tmp/luci-test.html'
 if ((failed)); then
-  docker exec "$container" /bin/sh -c "ip addr; ip route; ubus call network.interface dump; ubus call service list '{\"name\":\"dnsmasq\"}'; logread -e dnsmasq; logread -e netifd; logread -e nginx; ls -l /etc/nginx/conf.d /var/run/*luci*; curl -ksSL --max-time 10 -o /dev/null -w 'LuCI HTTPS status: %{http_code}\\n' https://127.0.0.1/cgi-bin/luci/" || true
+  docker exec "$container" /bin/sh -c 'logread -e dnsmasq; logread -e nginx; ss -lntup 2>/dev/null || netstat -lntup; grep -E "^[[:space:]]*(allow|deny|listen|server_name|include)[[:space:]]" /etc/nginx/uci.conf /var/lib/nginx/lan*.conf 2>/dev/null || true' || true
 fi
 docker logs --tail 100 "$container"
 exit "$failed"
