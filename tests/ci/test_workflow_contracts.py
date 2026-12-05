@@ -183,7 +183,7 @@ def validate_warp_adguard_contract(root):
     ):
         assert retired not in workflow
     for source, service in zip(standalone, ("warp-cli", "adguardvpn-cli")):
-        assert "docker run -d" in source
+        assert ("docker run -d" if service == "warp-cli" else "docker run -it") in source
         assert "--name " + service in source
         assert "--network bridge" in source
         assert "--cap-drop ALL" in source
@@ -236,8 +236,16 @@ def validate_warp_adguard_contract(root):
     assert "adguardvpn-cli --version" in adguard_command
     assert "adguardvpn-cli login --help" not in adguard_command
     assert "Native username/password login is not advertised" not in adguard_command
-    assert "docker run -dit" in standalone[1]
-    assert "docker run -dit" in combined
+    for source in (standalone[1], combined):
+        assert 'python3 -c "$ADGUARD_LOGIN_PY" docker run -it --detach-keys=ctrl-p,ctrl-q' in source
+    assert 'printf "%s\\n" ADGUARD_LOGIN_COMPLETE' in adguard_command
+    python_source = workflow.split("      ADGUARD_LOGIN_PY: |\n", 1)[1].split("\n    steps:", 1)[0]
+    python_source = textwrap.dedent(python_source)
+    compile(python_source, "<inline AdGuard PTY>", "exec")
+    assert "pty.openpty()" in python_source
+    assert "generate_totp()" in python_source
+    assert 'k != "ADGUARD_TOTP"' in python_source
+    assert "ADGUARD_LOGIN_COMPLETE" in python_source
     assert "set +x" not in adguard_command
     assert "adguardvpn-cli logout || true" in adguard_command
     assert "rm -rf /root/.local/share/adguardvpn-cli" in adguard_command

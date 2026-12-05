@@ -55,6 +55,101 @@ jobs:
     if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     timeout-minutes: 45
+    env:
+      ADGUARD_LOGIN_PY: |
+        # Requirements: authenticate in the original Docker TTY, then detach.
+        # Assumptions: Base32 secret, SHA1, six digits, 30-second period.
+        # Unknown: exact upstream MFA prompt wording; do not answer unrelated prompts.
+        # Verification: require login success marker, real exit code and subsequent VPN tests.
+        import base64
+        import errno
+        import hmac
+        import os
+        import pty
+        import re
+        import select
+        import struct
+        import subprocess
+        import sys
+        import time
+        import tty
+
+        def generate_totp():
+            secret = "".join(os.environ["ADGUARD_TOTP"].split()).upper()
+            key = base64.b32decode(secret + "=" * (-len(secret) % 8))
+            if not key:
+                raise ValueError("Missing TOTP secret")
+            counter = int(time.time()) // 30
+            digest = hmac.digest(key, struct.pack(">Q", counter), "sha1")
+            offset = digest[-1] & 15
+            value = struct.unpack(">I", digest[offset:offset + 4])[0]
+            return f"{(value & 0x7fffffff) % 1000000:06d}"
+
+        prompt = re.compile(
+            rb"(?im)(?:^|\n)[ \t]*(?:(?:please\s+)?"
+            rb"(?:enter|input|provide|type)\s+(?:(?:your|the)\s+)?"
+            rb"(?:2fa|mfa|totp|verification|authentication|one-time(?: password)?)"
+            rb"(?:\s+(?:verification|authentication))?\s+code[^\n]*"
+            rb"|(?:2fa|mfa|totp|verification|authentication)\s+code[ \t]*:)[ \t]*$"
+        )
+        ready = re.compile(rb"(?m)^ADGUARD_LOGIN_COMPLETE[ \t]*$")
+        master, slave = pty.openpty()
+        tty.setraw(slave)
+        process = None
+        submitted = False
+        detached = False
+        output = b""
+        deadline = time.monotonic() + 150
+        try:
+            process = subprocess.Popen(
+                sys.argv[1:],
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                env={k: v for k, v in os.environ.items() if k != "ADGUARD_TOTP"},
+            )
+            os.close(slave)
+            slave = None
+            while time.monotonic() < deadline:
+                if not select.select([master], [], [], 1)[0]:
+                    if process.poll() is not None:
+                        break
+                    continue
+                try:
+                    data = os.read(master, 4096)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if not data:
+                    break
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+                output = (output + data)[-8192:]
+                normalized = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output)
+                normalized = normalized.replace(b"\r", b"")
+                if not submitted and prompt.search(normalized):
+                    os.write(master, (generate_totp() + "\n").encode("ascii"))
+                    submitted = True
+                    print("TOTP submitted.", flush=True)
+                if not detached and ready.search(normalized):
+                    os.write(master, b"\x10\x11")
+                    detached = True
+                    deadline = min(deadline, time.monotonic() + 15)
+            else:
+                raise TimeoutError("AdGuard login or Docker detach timed out")
+            rc = process.wait(timeout=5)
+            if rc:
+                sys.exit(rc)
+            if not detached:
+                raise RuntimeError("AdGuard login did not complete")
+        finally:
+            if slave is not None:
+                os.close(slave)
+            os.close(master)
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait()
     steps:
       - name: Checkout source
         id: checkout
@@ -161,10 +256,9 @@ jobs:
         env:
           ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
           ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-          # Reserved until a supported native TOTP input is confirmed.
           ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
         run: |
-          docker run -dit \
+          python3 -c "$ADGUARD_LOGIN_PY" docker run -it --detach-keys=ctrl-p,ctrl-q \
             --name adguardvpn-cli \
             --platform linux/amd64 \
             --network bridge \
@@ -199,6 +293,7 @@ jobs:
               if [ "${WARP_ENABLED:-0}" = 1 ]; then
                 adguardvpn-cli config set-bound-if-override CloudflareWARP
               fi
+              printf "%s\n" ADGUARD_LOGIN_COMPLETE
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose
             '
           if timeout --kill-after=2s 60s docker logs --follow --timestamps adguardvpn-cli; then
@@ -247,7 +342,6 @@ jobs:
           CF_Access_Client_Secret: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
           ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
           ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-          # Reserved until a supported native TOTP input is confirmed.
           ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
         run: |
           WARP=warp-cli
@@ -339,7 +433,7 @@ jobs:
           observe_container "$WARP" 180
           warp_connected
           warp_https
-          docker run -dit \
+          python3 -c "$ADGUARD_LOGIN_PY" docker run -it --detach-keys=ctrl-p,ctrl-q \
             --name adguardvpn-cli \
             --platform linux/amd64 \
             --network container:warp-cli \
@@ -374,6 +468,7 @@ jobs:
               if [ "${WARP_ENABLED:-0}" = 1 ]; then
                 adguardvpn-cli config set-bound-if-override CloudflareWARP
               fi
+              printf "%s\n" ADGUARD_LOGIN_COMPLETE
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose
             '
           observe_container "$ADGUARD" 180
