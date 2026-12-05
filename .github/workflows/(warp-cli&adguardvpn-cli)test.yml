@@ -68,7 +68,7 @@ jobs:
           install -d -m 0700 "$RUNNER_TEMP/warp-adguard-test"
           umask 022
           cat > "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" <<'VPN_COMPOSE'
-          # Fresh containers; temporary AdGuard auth state is shared only within this run and removed by cleanup.
+          # Fresh containers: direct account/password login for every AdGuard instance.
           # Unknown: default bridge DNS and QUIC behavior require an actual Runner test.
           name: warp-adguard-simple-test
 
@@ -140,8 +140,11 @@ jobs:
                 - /dev/net/tun:/dev/net/tun
               environment:
                 WARP_ENABLED: "${WARP_ENABLED:-0}"
-              volumes:
-                - adguard-data:/root/.local/share/adguardvpn-cli
+              secrets:
+                - source: adguard_username
+                  mode: 0o400
+                - source: adguard_password
+                  mode: 0o400
               entrypoint: []
               command:
                 - /bin/sh
@@ -161,28 +164,26 @@ jobs:
                       adguardvpn-cli config set-debug-logging off
                   } >/dev/null 2>&1
 
-                  if status=$$(adguardvpn-cli status 2>&1) &&
-                     ! printf '%s\n' "$$status" | grep -qiE 'not logged in|authentication required|login required|unauthorized|session expired|invalid session'; then
-                      printf '%s\n' 'AdGuard CLI session reused.'
+                  test -s /run/secrets/adguard_username
+                  test -s /run/secrets/adguard_password
+                  printf 'AdGuard CLI version: %s\n' "$$(adguardvpn-cli --version)"
+                  if adguardvpn-cli login --username "$$(cat /run/secrets/adguard_username)" --password "$$(cat /run/secrets/adguard_password)" > /run/adguard-login.log 2>&1; then
+                      rm -f /run/adguard-login.log
+                      printf '%s\n' 'AdGuard CLI login succeeded.'
                   else
-                      printf '%s\n' 'AdGuard CLI browser login started.'
-                      if adguardvpn-cli login > /run/adguard-login.log 2>&1; then
-                          rm -f /run/adguard-login.log
-                          printf '%s\n' 'AdGuard CLI login succeeded.'
-                      else
-                          rc=$$?
-                          rm -f /run/adguard-login.log
-                          printf 'AdGuard CLI login failed (exit %s).\n' "$$rc" >&2
-                          exit "$$rc"
+                      rc=$$?
+                      category=unknown
+                      if grep -qiE 'unknown (option|argument|flag)|unrecognized (option|argument|flag)|unexpected argument|invalid option' /run/adguard-login.log; then
+                          category=cli-arguments
                       fi
+                      rm -f /run/adguard-login.log
+                      printf 'AdGuard CLI login failed (exit %s, category=%s).\n' "$$rc" "$$category" >&2
+                      exit "$$rc"
                   fi
                   if [ "$${WARP_ENABLED:-0}" = 1 ]; then
                       adguardvpn-cli config set-bound-if-override CloudflareWARP >/dev/null 2>&1
                   fi
                   exec adguardvpn-cli connect --location Dallas --no-fork --verbose
-
-          volumes:
-            adguard-data: {}
 
           secrets:
             warp_organization:
@@ -191,271 +192,20 @@ jobs:
               environment: APP_WARP_CLI_CLIENT_ID
             warp_client_secret:
               environment: APP_WARP_CLI_CLIENT_SECRET
+            adguard_username:
+              environment: APP_ADGUARDVPN_CLI_USERNAME
+            adguard_password:
+              environment: APP_ADGUARDVPN_CLI_PASSWORD
           VPN_COMPOSE
 
 
-          cat > "$RUNNER_TEMP/warp-adguard-test/adguard_device_auth.py" <<'VPN_AUTH'
-          #!/usr/bin/env python3
-          # Requirements: use AdGuard VPN CLI 1.8.x device-code web authentication.
-          # Unknowns: account MFA/CAPTCHA policy and hosted auth-page selectors.
-          # Follow-up: refine selectors only from non-sensitive runtime evidence; never persist browser state.
-          # Risk: the device URL is a temporary credential; read from stdin and never print it.
-          # Verification: input guards, Python syntax, then the real GitHub Actions login flow.
-
-          import os
-          import re
-          import shutil
-          import sys
-          import tempfile
-          from urllib.parse import parse_qs, urlparse
-
-
-          def valid_device_url(value):
-              parsed = urlparse(value)
-              code = parse_qs(parsed.query).get("user_code", [""])[0]
-              return (
-                  parsed.scheme == "https"
-                  and parsed.netloc == "auth.adguard.io"
-                  and parsed.path == "/device_code"
-                  and bool(re.fullmatch(r"[A-Za-z0-9-]+", code))
-              )
-
-
-          def main():
-              device_url = sys.stdin.readline().strip()
-              if not valid_device_url(device_url):
-                  print("AdGuard browser authentication failed: invalid-device-url", file=sys.stderr)
-                  return 2
-
-              username = os.environ.get("APP_ADGUARDVPN_CLI_USERNAME", "")
-              password = os.environ.get("APP_ADGUARDVPN_CLI_PASSWORD", "")
-              if not username or not password:
-                  print("AdGuard browser authentication failed: missing-credentials", file=sys.stderr)
-                  return 2
-
-              try:
-                  from selenium import webdriver
-                  from selenium.common.exceptions import TimeoutException, WebDriverException
-                  from selenium.webdriver.chrome.options import Options
-                  from selenium.webdriver.chrome.service import Service
-                  from selenium.webdriver.common.by import By
-                  from selenium.webdriver.common.keys import Keys
-                  from selenium.webdriver.support.ui import WebDriverWait
-              except ImportError:
-                  print("AdGuard browser authentication failed: selenium-unavailable", file=sys.stderr)
-                  return 2
-
-              chrome_binary = os.environ.get("CHROME_BIN") or shutil.which("google-chrome")
-              chromedriver_path = os.environ.get("CHROMEDRIVER_PATH") or shutil.which("chromedriver")
-              if not chrome_binary or not os.path.isfile(chrome_binary):
-                  print("AdGuard browser authentication failed: chrome-binary-not-found", file=sys.stderr)
-                  return 2
-              if not chromedriver_path or not os.path.isfile(chromedriver_path):
-                  print("AdGuard browser authentication failed: chromedriver-not-found", file=sys.stderr)
-                  return 2
-
-              email_selectors = (
-                  "input[type='email']",
-                  "input[autocomplete='username']",
-                  "input[name*='email' i]",
-                  "input[name*='login' i]",
-                  "input[placeholder*='email' i]",
-              )
-              password_selectors = ("input[type='password']", "input[autocomplete='current-password']")
-              otp_selectors = (
-                  "input[autocomplete='one-time-code']",
-                  "input[name*='otp' i]",
-                  "input[id*='otp' i]",
-              )
-
-              profile = tempfile.TemporaryDirectory(prefix="adguard-auth-")
-              driver = None
-              try:
-                  options = Options()
-                  for argument in (
-                      "--headless=new",
-                      "--no-sandbox",
-                      "--disable-dev-shm-usage",
-                      "--disable-gpu",
-                      "--disable-logging",
-                      "--incognito",
-                  ):
-                      options.add_argument(argument)
-                  options.add_argument(f"--user-data-dir={profile.name}")
-                  options.binary_location = chrome_binary
-                  service = Service(executable_path=chromedriver_path, log_output=os.devnull)
-                  driver = webdriver.Chrome(service=service, options=options)
-                  driver.set_page_load_timeout(60)
-                  driver.get(device_url)
-                  wait = WebDriverWait(driver, 60)
-
-                  def visible(selectors):
-                      for selector in selectors:
-                          for element in driver.find_elements(By.CSS_SELECTOR, selector):
-                              if element.is_displayed() and element.is_enabled():
-                                  return element
-                      return None
-
-                  def button(pattern):
-                      matcher = re.compile(pattern, re.IGNORECASE)
-                      for element in driver.find_elements(
-                          By.CSS_SELECTOR, "button, input[type='submit'], [role='button']"
-                      ):
-                          label = (
-                              element.text
-                              or element.get_attribute("aria-label")
-                              or element.get_attribute("value")
-                              or ""
-                          )
-                          if element.is_displayed() and element.is_enabled() and matcher.search(label):
-                              return element
-                      return None
-
-                  def state():
-                      try:
-                          body = driver.find_element(By.TAG_NAME, "body").text.lower()
-                      except WebDriverException:
-                          body = ""
-                      if re.search(r"captcha|verify you are human|robot check", body):
-                          return "captcha", None
-                      if visible(otp_selectors):
-                          return "two-factor", None
-                      approval = button(r"authorize|approve|allow|confirm device")
-                      if approval:
-                          return "approval", approval
-                      email_present = visible(email_selectors)
-                      password_present = visible(password_selectors)
-                      if email_present is None and password_present is None:
-                          password_option = button(r"use password|password")
-                          if password_option:
-                              return "password-choice", password_option
-                          if re.search(
-                              r"two.factor|two factor|one.time code|authenticator|security code|verification code",
-                              body,
-                          ):
-                              return "two-factor", None
-                      if re.search(
-                          r"incorrect password|invalid password|wrong password|invalid credentials|email or password",
-                          body,
-                      ):
-                          return "credentials-rejected", None
-                      if re.search(
-                          r"device authorized|authorization successful|successfully logged in|you can close this page",
-                          body,
-                      ):
-                          return "success", None
-                      return "pending", None
-
-                  current_state, control = state()
-                  if current_state == "password-choice":
-                      control.click()
-                      wait.until(lambda _: visible(email_selectors) or visible(password_selectors))
-                      current_state, control = state()
-                  if current_state == "approval":
-                      control.click()
-                      print("AdGuard device authorization submitted.")
-                      return 0
-                  if current_state == "success":
-                      print("AdGuard device authorization already completed.")
-                      return 0
-                  if current_state in ("captcha", "two-factor", "credentials-rejected"):
-                      print(f"AdGuard browser authentication failed: {current_state}", file=sys.stderr)
-                      return 1
-
-                  email = visible(email_selectors)
-                  password_input = visible(password_selectors)
-                  if email is None and password_input is None:
-                      open_login = button(r"email|sign in|log in|continue")
-                      if open_login:
-                          open_login.click()
-                      email = wait.until(lambda _: visible(email_selectors))
-                  if email is not None:
-                      email.clear()
-                      email.send_keys(username)
-
-                  password_input = password_input or visible(password_selectors)
-                  if password_input is None:
-                      password_option = button(r"use password|password")
-                      if password_option:
-                          password_option.click()
-                      else:
-                          submit = visible(("button[type='submit']", "input[type='submit']")) or button(
-                              r"continue|next|sign in|log in"
-                          )
-                          if submit:
-                              submit.click()
-                      password_input = wait.until(
-                          lambda _: visible(password_selectors)
-                          or state()[0] in ("captcha", "two-factor", "credentials-rejected")
-                      )
-
-                  if not hasattr(password_input, "send_keys"):
-                      current_state, _ = state()
-                      print(f"AdGuard browser authentication failed: {current_state}", file=sys.stderr)
-                      return 1
-
-                  password_input.clear()
-                  password_input.send_keys(password)
-                  submit = visible(("button[type='submit']", "input[type='submit']")) or button(
-                      r"sign in|log in|continue|next"
-                  )
-                  if submit:
-                      submit.click()
-                  else:
-                      password_input.send_keys(Keys.RETURN)
-
-                  def non_pending(_):
-                      result, control = state()
-                      return (result, control) if result != "pending" else False
-
-                  current_state, approval = wait.until(non_pending)
-                  if current_state == "approval":
-                      approval.click()
-                      print("AdGuard device authorization submitted.")
-                      return 0
-                  if current_state == "success":
-                      print("AdGuard device authorization completed.")
-                      return 0
-
-                  print(f"AdGuard browser authentication failed: {current_state}", file=sys.stderr)
-                  return 1
-
-              except TimeoutException:
-                  print("AdGuard browser authentication failed: flow-timeout", file=sys.stderr)
-                  return 1
-              except WebDriverException as exc:
-                  detail = str(exc).lower()
-                  if "only supports chrome version" in detail or "current browser version" in detail:
-                      category = "chromedriver-version-mismatch"
-                  elif "cannot find chrome binary" in detail:
-                      category = "chrome-binary-not-found"
-                  elif "devtoolsactiveport" in detail or "chrome failed to start" in detail:
-                      category = "chrome-start-failed"
-                  elif "net::err_" in detail or "disconnected" in detail:
-                      category = "browser-navigation-failed"
-                  else:
-                      category = "webdriver-session-failed"
-                  print(f"AdGuard browser authentication failed: {category}", file=sys.stderr)
-                  return 1
-              finally:
-                  if driver is not None:
-                      try:
-                          driver.quit()
-                      except WebDriverException:
-                          pass
-                  profile.cleanup()
-
-
-          if __name__ == "__main__":
-              raise SystemExit(main())
-          VPN_AUTH
 
           cat > "$RUNNER_TEMP/warp-adguard-test/test.sh" <<'VPN_TEST'
           #!/usr/bin/env bash
           # Requirements: one 60-second standalone observation immediately after each build; retain 180-second combined observations.
           # Reuse status and connectivity reporting for standalone and combined tests; ordinary tests reuse the AdGuard instance.
           # Unknown: auto-connect and release CLI runtime behavior; actual Runner result is required.
-          # Authentication is separate from the observation window; follow-up: compare actual startup latency.
+          # Direct account/password authentication is included in the observation window; no browser fallback.
           # Risks: no raw auth/config/trace logs; only test containers are removed.
           set -euo pipefail
           export LC_ALL=C
@@ -471,67 +221,8 @@ jobs:
           }
 
           login_result() {
-            local logs
-            logs="$(docker logs "$ADGUARD" 2>&1 || true)"
-            printf '%s\n' "$logs" |
-              grep -E '^AdGuard CLI (session reused\.|browser login started\.|login succeeded\.|login failed \(exit [0-9]+\)\.)$' || true
-          }
-
-          wait_for_adguard_auth_url() {
-            local attempt logs url state
-            for ((attempt=0; attempt<30; attempt++)); do
-              logs="$(docker logs "$ADGUARD" 2>&1 || true)"
-              if [[ "$logs" == *"AdGuard CLI session reused."* || "$logs" == *"AdGuard CLI login succeeded."* ]]; then
-                return 0
-              fi
-              if [[ "$logs" == *"AdGuard CLI login failed"* ]]; then
-                return 1
-              fi
-              url="$(docker exec "$ADGUARD" sh -c 'grep -oE "https://auth\.adguard\.io/device_code\?user_code=[A-Za-z0-9-]+" /run/adguard-login.log 2>/dev/null | head -n 1' 2>/dev/null || true)"
-              if [[ -n "$url" ]]; then
-                printf '%s\n' "$url"
-                return 0
-              fi
-              state="$(docker inspect --format '{{.State.Running}}' "$ADGUARD" 2>/dev/null || true)"
-              [[ "$state" == 'true' ]] || return 1
-              sleep 2
-            done
-            return 1
-          }
-
-          wait_for_adguard_login() {
-            local attempt logs state
-            for ((attempt=0; attempt<90; attempt++)); do
-              logs="$(docker logs "$ADGUARD" 2>&1 || true)"
-              if [[ "$logs" == *"AdGuard CLI session reused."* || "$logs" == *"AdGuard CLI login succeeded."* ]]; then
-                return 0
-              fi
-              if [[ "$logs" == *"AdGuard CLI login failed"* ]]; then
-                return 1
-              fi
-              state="$(docker inspect --format '{{.State.Running}}' "$ADGUARD" 2>/dev/null || true)"
-              [[ "$state" == 'true' ]] || return 1
-              sleep 2
-            done
-            return 1
-          }
-
-          authenticate_adguard() {
-            local auth_url
-            auth_url="$(wait_for_adguard_auth_url)" || {
-              login_result
-              printf '%s\n' 'AdGuard device-code URL was not available.' >&2
-              return 1
-            }
-            if [[ -n "$auth_url" ]]; then
-              printf '%s\n' "$auth_url" | "$RUNNER_TEMP/adguard-auth-venv/bin/python" "$ROOT/adguard_device_auth.py"
-            fi
-            wait_for_adguard_login || {
-              login_result
-              printf '%s\n' 'AdGuard CLI did not complete device-code login.' >&2
-              return 1
-            }
-            login_result
+            docker logs "$ADGUARD" 2>&1 |
+              grep -E '^AdGuard CLI (version: [[:alnum:]. _+-]+|login succeeded\.|login failed \(exit [0-9]+, category=[a-z-]+\)\.)$' || true
           }
 
           warp_connected() {
@@ -592,8 +283,12 @@ jobs:
           }
 
           observe_adguard() {
-            authenticate_adguard
-            observe_container "$ADGUARD" "$1"
+            observe_container "$ADGUARD" "$1" || {
+              login_result
+              return 1
+            }
+            login_result
+            docker logs "$ADGUARD" 2>&1 | grep -Fx 'AdGuard CLI login succeeded.' >/dev/null
           }
 
           verify_adguard_network() {
@@ -1007,46 +702,6 @@ jobs:
           APP_ADGUARDVPN_CLI_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
         run: bash "$RUNNER_TEMP/warp-adguard-test/test.sh" warp-standalone
 
-      - name: Prepare AdGuard device-code browser authentication
-        id: adguard_auth_runtime
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        timeout-minutes: 5
-        run: |
-          set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/adguard-auth-venv"
-          "$RUNNER_TEMP/adguard-auth-venv/bin/python" -m pip install --disable-pip-version-check 'selenium>=4.29,<5'
-          chrome_bin="${CHROME_BIN:-}"
-          if [[ -z "$chrome_bin" ]]; then
-            for candidate in google-chrome google-chrome-stable chromium chromium-browser; do
-              if command -v "$candidate" >/dev/null 2>&1; then
-                chrome_bin="$(command -v "$candidate")"
-                break
-              fi
-            done
-          fi
-          if [[ -z "$chrome_bin" || ! -x "$chrome_bin" ]]; then
-            printf '%s\n' 'Chrome browser binary is unavailable on this Runner.' >&2
-            exit 1
-          fi
-          driver_bin="${CHROMEWEBDRIVER:+$CHROMEWEBDRIVER/chromedriver}"
-          if [[ ! -x "$driver_bin" ]]; then
-            driver_bin="$(command -v chromedriver || true)"
-          fi
-          if [[ -z "$driver_bin" || ! -x "$driver_bin" ]]; then
-            printf '%s\n' 'ChromeDriver binary is unavailable on this Runner.' >&2
-            exit 1
-          fi
-          chrome_version="$("$chrome_bin" --product-version)"
-          driver_version="$("$driver_bin" --version | awk '{print $2}')"
-          if [[ "${chrome_version%%.*}" != "${driver_version%%.*}" ]]; then
-            printf 'Chrome/ChromeDriver major versions do not match: %s / %s\n' "$chrome_version" "$driver_version" >&2
-            exit 1
-          fi
-          "$chrome_bin" --headless=new --no-sandbox --disable-dev-shm-usage --disable-gpu --dump-dom about:blank >/dev/null
-          printf 'CHROME_BIN=%s\n' "$chrome_bin" >> "$GITHUB_ENV"
-          printf 'CHROMEDRIVER_PATH=%s\n' "$driver_bin" >> "$GITHUB_ENV"
-          printf 'Chrome browser: %s\nChromeDriver: %s\n' "$chrome_version" "$driver_version"
-
       - name: Build AdGuard VPN CLI image
         id: build_adguard
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
@@ -1067,7 +722,7 @@ jobs:
 
       - name: Test AdGuard VPN standalone (60s)
         id: adguard_standalone
-        if: ${{ !cancelled() && steps.prepare_vpn_runtime.outcome == 'success' && steps.build_adguard.outcome == 'success' && steps.adguard_auth_runtime.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.prepare_vpn_runtime.outcome == 'success' && steps.build_adguard.outcome == 'success' }}
         timeout-minutes: 10
         env: *vpn_secrets
         run: bash "$RUNNER_TEMP/warp-adguard-test/test.sh" adguard-standalone

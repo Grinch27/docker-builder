@@ -146,9 +146,9 @@ def validate_warp_adguard_contract(root):
     assert workflow.count("steps.setup_dnscrypt.outcome == 'success'") == 1
     assert workflow.count("steps.inspect_chrony.outcome == 'success'") == 1
     assert "steps.verify_dnscrypt.outcome" not in workflow
-    assert workflow.count("if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}") == 4
+    assert workflow.count("if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}") == 3
     assert "if: ${{ !cancelled() && steps.prepare_vpn_runtime.outcome == 'success' && steps.build_warp.outcome == 'success' }}" in workflow
-    assert "if: ${{ !cancelled() && steps.prepare_vpn_runtime.outcome == 'success' && steps.build_adguard.outcome == 'success' && steps.adguard_auth_runtime.outcome == 'success' }}" in workflow
+    assert "if: ${{ !cancelled() && steps.prepare_vpn_runtime.outcome == 'success' && steps.build_adguard.outcome == 'success' }}" in workflow
     assert "steps.build_warp.outcome == 'success'" in workflow
     assert "steps.build_adguard.outcome == 'success'" in workflow
     setup_offset = workflow.index("Setup runner-local DNSCrypt Proxy 2")
@@ -157,12 +157,11 @@ def validate_warp_adguard_contract(root):
     adguard_build_offset = workflow.index("Build AdGuard VPN CLI image")
     verify_offset = workflow.index("Verify DNSCrypt from Docker bridge")
     warp_test_offset = workflow.index('bash "$RUNNER_TEMP/warp-adguard-test/test.sh" warp-standalone')
-    auth_offset = workflow.index("Prepare AdGuard device-code browser authentication")
     adguard_test_offset = workflow.index('bash "$RUNNER_TEMP/warp-adguard-test/test.sh" adguard-standalone')
     ordinary_offset = workflow.index('bash "$RUNNER_TEMP/warp-adguard-test/test.sh" without-warp')
     combined_offset = workflow.index('bash "$RUNNER_TEMP/warp-adguard-test/test.sh" with-warp')
-    assert setup_offset < chrony_offset < warp_build_offset < warp_test_offset < auth_offset
-    assert auth_offset < adguard_build_offset < adguard_test_offset < ordinary_offset < verify_offset < combined_offset
+    assert setup_offset < chrony_offset < warp_build_offset < warp_test_offset < adguard_build_offset
+    assert adguard_build_offset < adguard_test_offset < ordinary_offset < verify_offset < combined_offset
     step_names = re.findall(r"^      - name: (.+)$", workflow, re.MULTILINE)
     for build, standalone in (
         ("Build Cloudflare WARP image", "Test WARP standalone (60s)"),
@@ -184,12 +183,11 @@ def validate_warp_adguard_contract(root):
     assert "NET_ADMIN" in compose and "NET_RAW" in compose
     assert "3proxy" not in compose and "grinch27/curl" not in compose
     assert not re.search(r"^\s*(?:dns|ports|privileged):", compose, re.MULTILINE)
-    warp_secrets = {"APP_WARP_CLI_ORGANIZATION", "APP_WARP_CLI_CLIENT_ID", "APP_WARP_CLI_CLIENT_SECRET"}
-    assert "file:" not in compose and compose.count("mode: 0o400") == 3
-    assert set(re.findall(r"^    environment: (APP_[A-Z_]+)$", compose, re.MULTILINE)) == warp_secrets
-    assert "APP_ADGUARDVPN_CLI_" not in compose
-    assert "adguard-data:/root/.local/share/adguardvpn-cli" in compose
-    assert "volumes:\n  adguard-data: {}" in compose
+    assert "file:" not in compose and compose.count("mode: 0o400") == 5
+    assert set(re.findall(r"^    environment: (APP_[A-Z_]+)$", compose, re.MULTILINE)) == required_secrets
+    assert "adguard-data:" not in compose
+    assert "- source: adguard_username" in compose
+    assert "- source: adguard_password" in compose
 
     assert "simple-entrypoint.sh" not in workflow
     assert "VPN_ENTRYPOINT" not in workflow
@@ -210,14 +208,11 @@ def validate_warp_adguard_contract(root):
         assert result.returncode == 0, result.stderr
     entrypoint = "\n".join(textwrap.dedent(command).replace("$$", "$") for command in commands)
     test_script = inline_vpn_source(workflow, "VPN_TEST")
-    assert "if adguardvpn-cli login > /run/adguard-login.log 2>&1; then" in entrypoint
-    assert "adguardvpn-cli status" in entrypoint
+    assert 'adguardvpn-cli login --username "$(cat /run/secrets/adguard_username)" --password "$(cat /run/secrets/adguard_password)"' in entrypoint
     assert 'exit "$rc"' in entrypoint
-    assert "login_pid" not in entrypoint
-    assert "AdGuard CLI browser login started." in entrypoint
-    assert "AdGuard CLI session reused." in entrypoint
-    assert "adguardvpn-cli login --username" not in entrypoint
+    assert "AdGuard CLI login succeeded." in entrypoint
     assert "adguardvpn-cli logout" not in entrypoint
+    assert "/run/adguard-login.log" in entrypoint
     assert "set-protocol quic" in entrypoint
     assert "set-debug-logging off" in entrypoint
     assert "set-bound-if-override CloudflareWARP" in entrypoint
@@ -228,26 +223,9 @@ def validate_warp_adguard_contract(root):
     assert "WARP=warp-cli" in test_script and "ADGUARD=adguardvpn-cli" in test_script
     assert test_script.count("compose up -d --no-deps warp-cli") == 2
     assert test_script.count("compose up -d --no-deps adguardvpn-cli") == 2
-    assert "adguard_device_auth.py" in test_script and "authenticate_adguard" in test_script
-    auth_script = inline_vpn_source(workflow, "VPN_AUTH")
-    compile(auth_script, "inline VPN_AUTH", "exec")
-    assert "APP_ADGUARDVPN_CLI_USERNAME" in auth_script
-    assert "APP_ADGUARDVPN_CLI_PASSWORD" in auth_script
-    assert "print(device_url" not in auth_script
-    assert "otp_selectors" in auth_script and "use password|password" in auth_script
-    assert "CHROME_BIN" in auth_script and "CHROMEDRIVER_PATH" in auth_script
-    assert "options.binary_location = chrome_binary" in auth_script
-    assert "Service(executable_path=chromedriver_path" in auth_script
-    assert "webdriver-session-failed" in auth_script
-    assert "Prepare AdGuard device-code browser authentication" in workflow
-    assert "CHROMEWEBDRIVER" in workflow and "ChromeDriver major versions do not match" in workflow
-    browser_setup = inline_run(workflow, "Prepare AdGuard device-code browser authentication")
-    for variable in ("CHROME_BIN", "CHROMEDRIVER_PATH"):
-        assert f"printf '{variable}=%s\\n'" in browser_setup
-        assert f"printf '{variable}=%s\\\\n'" not in browser_setup
-    assert "--dump-dom about:blank" in workflow
-    assert "selenium>=4.29,<5" in workflow
-    assert "steps.adguard_auth_runtime.outcome == 'success'" in workflow
+    for retired in ("VPN_AUTH", "adguard_device_auth.py", "selenium", "ChromeDriver", "device_code", "adguard_auth_runtime"):
+        assert retired not in workflow
+    assert "AdGuard CLI login succeeded." in test_script
     assert test_script.count("observe_container") == 3
     assert test_script.count("verify_warp 60") == 1
     assert test_script.count("verify_warp 180") == 1
@@ -374,35 +352,6 @@ class WorkflowContractTests(unittest.TestCase):
             write_warp_test_fixtures(root)
             with self.assertRaisesRegex(AssertionError,'Dangling reusable'):
                 validate_workflow(root)
-
-    def test_adguard_device_auth_rejects_invalid_url_and_missing_credentials(self):
-        workflow = (ROOT / ".github/workflows" / WARP_WORKFLOW_NAME).read_text(encoding="utf-8")
-        auth_script = inline_vpn_source(workflow, "VPN_AUTH")
-        environment = os.environ.copy()
-        environment.pop("APP_ADGUARDVPN_CLI_USERNAME", None)
-        environment.pop("APP_ADGUARDVPN_CLI_PASSWORD", None)
-
-        invalid = subprocess.run(
-            [sys.executable, "-c", auth_script],
-            input="https://example.com/\n",
-            text=True,
-            capture_output=True,
-            env=environment,
-        )
-        self.assertEqual(invalid.returncode, 2)
-        self.assertIn("invalid-device-url", invalid.stderr)
-        self.assertNotIn("example.com", invalid.stderr)
-
-        missing = subprocess.run(
-            [sys.executable, "-c", auth_script],
-            input="https://auth.adguard.io/device_code?user_code=ABCD-1234\n",
-            text=True,
-            capture_output=True,
-            env=environment,
-        )
-        self.assertEqual(missing.returncode, 2)
-        self.assertIn("missing-credentials", missing.stderr)
-        self.assertNotIn("ABCD-1234", missing.stderr)
 
     def test_warp_adguard_workflow_isolated_and_secret_only(self):
         validate_warp_adguard_contract(ROOT)
