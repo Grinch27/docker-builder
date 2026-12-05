@@ -68,7 +68,7 @@ jobs:
           install -d -m 0700 "$RUNNER_TEMP/warp-adguard-test"
           umask 022
           cat > "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" <<'VPN_COMPOSE'
-          # Fresh containers: direct account/password login for every AdGuard instance.
+          # Temporary username masking experiment; no AdGuard password or authentication request.
           # Unknown: default bridge DNS and QUIC behavior require an actual Runner test.
           name: warp-adguard-simple-test
 
@@ -91,13 +91,10 @@ jobs:
               sysctls:
                 net.ipv6.conf.all.disable_ipv6: "0"
                 net.ipv6.conf.default.disable_ipv6: "0"
-              secrets:
-                - source: warp_organization
-                  mode: 0o400
-                - source: warp_client_id
-                  mode: 0o400
-                - source: warp_client_secret
-                  mode: 0o400
+              environment:
+                WARP_ORGANIZATION: "${APP_WARP_CLI_ORGANIZATION:-}"
+                CF_Access_Client_Id: "${APP_WARP_CLI_CLIENT_ID:-}"
+                CF_Access_Client_Secret: "${APP_WARP_CLI_CLIENT_SECRET:-}"
               logging:
                 driver: local
                 options:
@@ -113,14 +110,14 @@ jobs:
                   umask 077
                   export LC_ALL=C
                   xml_secret() {
-                      value=$$(cat "/run/secrets/$$1") || return 1
+                      value=$$1
                       [ -n "$$value" ] || return 1
                       case "$$value" in *[![:print:]]*) return 1 ;; esac
                       printf '%s' "$$value" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
                   }
-                  organization=$$(xml_secret warp_organization)
-                  client_id=$$(xml_secret warp_client_id)
-                  client_secret=$$(xml_secret warp_client_secret)
+                  organization=$$(xml_secret "$$WARP_ORGANIZATION")
+                  client_id=$$(xml_secret "$$CF_Access_Client_Id")
+                  client_secret=$$(xml_secret "$$CF_Access_Client_Secret")
                   state_dir=/var/lib/cloudflare-warp
                   mkdir -p "$$state_dir"
                   chmod 700 "$$state_dir"
@@ -154,11 +151,8 @@ jobs:
                 - /dev/net/tun:/dev/net/tun
               environment:
                 WARP_ENABLED: "${WARP_ENABLED:-0}"
-              secrets:
-                - source: adguard_username
-                  mode: 0o400
-                - source: adguard_password
-                  mode: 0o400
+                ADGUARD_USERNAME: "${APP_ADGUARDVPN_CLI_USERNAME:-}"
+                # ADGUARD_PASSWORD deliberately not passed during this experiment.
               logging:
                 driver: local
                 options:
@@ -169,54 +163,14 @@ jobs:
               entrypoint: []
               command:
                 - /bin/sh
-                - -euc
+                - -euxc
                 - |
-                  umask 077
-                  export LC_ALL=C
-                  {
-                      adguardvpn-cli config set-mode socks
-                      adguardvpn-cli config set-socks-port 14664
-                      adguardvpn-cli config set-socks-host 127.0.0.1
-                      adguardvpn-cli config set-tun-routing-mode none
-                      adguardvpn-cli config set-change-system-dns off
-                      adguardvpn-cli config set-crash-reporting off
-                      adguardvpn-cli config set-telemetry off
-                      adguardvpn-cli config set-protocol quic
-                      adguardvpn-cli config set-debug-logging off
-                  } >/dev/null 2>&1
-
-                  test -s /run/secrets/adguard_username
-                  test -s /run/secrets/adguard_password
-                  printf 'AdGuard CLI version: %s\n' "$$(adguardvpn-cli --version)"
-                  if adguardvpn-cli login --username "$$(cat /run/secrets/adguard_username)" --password "$$(cat /run/secrets/adguard_password)" > /run/adguard-login.log 2>&1; then
-                      rm -f /run/adguard-login.log
-                      printf '%s\n' 'AdGuard CLI login succeeded.'
-                  else
-                      rc=$$?
-                      category=unknown
-                      if grep -qiE 'unknown (option|argument|flag)|unrecognized (option|argument|flag)|unexpected argument|invalid option' /run/adguard-login.log; then
-                          category=cli-arguments
-                      fi
-                      rm -f /run/adguard-login.log
-                      printf 'AdGuard CLI login failed (exit %s, category=%s).\n' "$$rc" "$$category" >&2
-                      exit "$$rc"
-                  fi
-                  if [ "$${WARP_ENABLED:-0}" = 1 ]; then
-                      adguardvpn-cli config set-bound-if-override CloudflareWARP >/dev/null 2>&1
-                  fi
-                  exec adguardvpn-cli connect --location Dallas --no-fork --verbose
-
-          secrets:
-            warp_organization:
-              environment: APP_WARP_CLI_ORGANIZATION
-            warp_client_id:
-              environment: APP_WARP_CLI_CLIENT_ID
-            warp_client_secret:
-              environment: APP_WARP_CLI_CLIENT_SECRET
-            adguard_username:
-              environment: APP_ADGUARDVPN_CLI_USERNAME
-            adguard_password:
-              environment: APP_ADGUARDVPN_CLI_PASSWORD
+                  uname -a
+                  adguardvpn-cli --version
+                  # Test the native Actions log mask without a password or login request.
+                  : "$${ADGUARD_USERNAME:?Missing username}"
+                  printf 'ADGUARD_USERNAME_MASK_PROBE=%s\n' "$$ADGUARD_USERNAME"
+                  # adguardvpn-cli login --username "$$ADGUARD_USERNAME" --password "$$ADGUARD_PASSWORD"
           VPN_COMPOSE
 
 
@@ -583,15 +537,13 @@ jobs:
           APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
           APP_WARP_CLI_CLIENT_ID: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
           APP_WARP_CLI_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
-          APP_ADGUARDVPN_CLI_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
-          APP_ADGUARDVPN_CLI_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
+          # APP_ADGUARDVPN_CLI_PASSWORD intentionally disabled for username-only test.
         run: |
           filter_logs() {
             local container="$1" line value sensitive
             local -a secrets=(
               "${APP_WARP_CLI_ORGANIZATION:-}" "${APP_WARP_CLI_CLIENT_ID:-}"
               "${APP_WARP_CLI_CLIENT_SECRET:-}" "${APP_ADGUARDVPN_CLI_USERNAME:-}"
-              "${APP_ADGUARDVPN_CLI_PASSWORD:-}"
             )
             sensitive='auth|token|password|passwd|secret|credential|cookie|private.?key|session.?id'
             shopt -s nocasematch
@@ -644,46 +596,16 @@ jobs:
         id: adguard_standalone
         if: ${{ !cancelled() && steps.prepare_vpn_runtime.outcome == 'success' && steps.build_adguard.outcome == 'success' }}
         timeout-minutes: 10
-        env: *vpn_secrets
+        env:
+          APP_ADGUARDVPN_CLI_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
         run: |
-          filter_logs() {
-            local container="$1" line value sensitive
-            local -a secrets=(
-              "${APP_WARP_CLI_ORGANIZATION:-}" "${APP_WARP_CLI_CLIENT_ID:-}"
-              "${APP_WARP_CLI_CLIENT_SECRET:-}" "${APP_ADGUARDVPN_CLI_USERNAME:-}"
-              "${APP_ADGUARDVPN_CLI_PASSWORD:-}"
-            )
-            sensitive='auth|token|password|passwd|secret|credential|cookie|private.?key|session.?id'
-            shopt -s nocasematch
-            while IFS= read -r line || [[ -n "$line" ]]; do
-              if [[ "$line" =~ $sensitive ]]; then
-                line='[authentication-related line omitted]'
-              else
-                for value in "${secrets[@]}"; do
-                  if [[ -n "$value" && "$line" == *"$value"* ]]; then
-                    line='[authentication-related line omitted]'
-                    break
-                  fi
-                done
-              fi
-              line="${line//[[:cntrl:]]/ }"
-              printf '[%s] %s\n' "$container" "${line//::/: :}"
-            done
-          }
-
-          ADGUARD_NETWORK_MODE=bridge WARP_ENABLED=0 docker compose --file "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" up -d --no-deps adguardvpn-cli
-          # A 60s log timeout is normal; an early container exit retains its native exit code.
-          if timeout --kill-after=2s 60s docker logs --follow --timestamps adguardvpn-cli 2>&1 | filter_logs adguardvpn-cli; then
-            exit_code="$(timeout 5s docker wait adguardvpn-cli)"
-            if [[ "$exit_code" != 0 ]]; then exit "$exit_code"; fi
-          else
-            result=("${PIPESTATUS[@]}")
-            [[ "${result[0]}" == 124 && "${result[1]}" == 0 ]]
-          fi
+          # No password, no login, no custom log filter.
+          docker compose --file "$RUNNER_TEMP/warp-adguard-test/simple-compose.yml" up --no-deps --exit-code-from adguardvpn-cli adguardvpn-cli
 
       - name: Test AdGuard VPN without WARP
         id: adguard_without_warp
-        if: ${{ !cancelled() && steps.adguard_standalone.outcome == 'success' }}
+        # Username-only experiment is not a successful VPN login.
+        if: ${{ false }}
         timeout-minutes: 2
         run: |
           WARP=warp-cli
@@ -771,7 +693,8 @@ jobs:
               "${tested_images}" "${bridge_gateway}"
 
       - name: Test AdGuard VPN with WARP
-        if: ${{ !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success' }}
+        # Resume only after the username mask experiment is reviewed.
+        if: ${{ false }}
         timeout-minutes: 12
         env: *vpn_secrets
         run: |
@@ -784,7 +707,6 @@ jobs:
             local -a secrets=(
               "${APP_WARP_CLI_ORGANIZATION:-}" "${APP_WARP_CLI_CLIENT_ID:-}"
               "${APP_WARP_CLI_CLIENT_SECRET:-}" "${APP_ADGUARDVPN_CLI_USERNAME:-}"
-              "${APP_ADGUARDVPN_CLI_PASSWORD:-}"
             )
             sensitive='auth|token|password|passwd|secret|credential|cookie|private.?key|session.?id'
             shopt -s nocasematch
