@@ -17,11 +17,6 @@ run-name: >-
 
 permissions: write-all
 
-# The test account has a finite simultaneous-connection allowance.
-concurrency:
-  group: warp-adguard-integration
-  cancel-in-progress: false
-
 defaults:
   run:
     shell: bash
