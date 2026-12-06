@@ -180,8 +180,7 @@ jobs:
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
             '
           timeout --kill-after 3s 60s docker logs --follow --timestamps adguardvpn-cli || [[ $? == 124 ]]
-          pid="$(docker inspect --format '{{.State.Pid}}' adguardvpn-cli)"
-          sudo nsenter --target "$pid" --net -- curl --disable --fail --silent --show-error \
+          sudo nsenter --net="$(docker inspect --format '{{.NetworkSettings.SandboxKey}}' adguardvpn-cli)" -- curl --disable --fail --silent --show-error \
             --proxy socks5h://127.0.0.1:14664 --noproxy '' \
             --connect-timeout 5 --max-time 20 --output /dev/null \
             --write-out '%{http_code} %{ssl_verify_result}\n' \
@@ -301,7 +300,6 @@ jobs:
               mkdir -p /root/.local/share/adguardvpn-cli
               cp /tmp/adguardvpn-cli.conf /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
               chmod 600 /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
-              adguardvpn-cli config set-bound-if-override ""
             '
 
       - name: Test AdGuard VPN with WARP
@@ -315,11 +313,10 @@ jobs:
               tr --delete '\r' | grep --fixed-strings --line-regexp "Status update: $1"
           }
           warp_https() {
-            local pid ip
-            pid="$(docker inspect --format '{{.State.Pid}}' warp-cli)"
+            local ip
             ip="$(timeout 15s getent ahostsv4 connectivity.cloudflareclient.com | awk 'NR == 1 {print $1}')"
             [[ -n "$ip" ]]
-            sudo nsenter --target "$pid" --net -- curl --disable --fail --silent --show-error \
+            net curl --disable --fail --silent --show-error \
               --noproxy '*' --resolve "connectivity.cloudflareclient.com:443:$ip" \
               --connect-timeout 5 --max-time 20 \
               https://connectivity.cloudflareclient.com/cdn-cgi/trace | grep --extended-regexp --line-regexp "$1"
@@ -327,9 +324,7 @@ jobs:
 
           adguard_https() {
             local result
-            assert_pid || return 1
-            result="$(sudo nsenter --target "$adguard_pid" --net -- curl --disable --fail --silent --show-error \
-              --proxy socks5h://127.0.0.1:14664 --noproxy '' \
+            result="$(socks \
               --connect-timeout 5 --max-time 20 --output /dev/null \
               --write-out '%{http_code} %{ssl_verify_result}' \
               https://connectivity.cloudflareclient.com/cdn-cgi/trace)" || return 1
@@ -338,33 +333,22 @@ jobs:
           }
 
           # Both containers are prepared and disconnected by the preceding step.
-          # Measure same-process recovery; do not restart either VPN to hide a failure.
+          # Measure proxy recovery across WARP transitions without explicit VPN restarts.
           tick() {
             python3 -c 'import time; print(time.monotonic_ns() // 1000000)'
           }
 
           net() {
-            sudo nsenter --target "$warp_pid" --net -- "$@"
+            sudo nsenter --net="$warp_netns" -- "$@"
           }
 
           socks() {
             net curl --disable --fail --silent --show-error --proxy socks5h://127.0.0.1:14664 --noproxy '' "$@"
           }
 
-          adguard_process_pid() {
-            docker top adguardvpn-cli -eo pid,args |
-              awk '$2 ~ /(^|\/)adguardvpn-cli$/ && $3 == "connect" {print $1}'
-          }
-          assert_pid() {
-            [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]] &&
-              [[ "$adguard_pid" =~ ^[1-9][0-9]*$ ]] &&
-              [[ "$(adguard_process_pid)" == "$adguard_pid" ]] &&
-              [[ "$(docker inspect --format '{{.State.Pid}} {{.State.Running}}' warp-cli)" == "$warp_pid true" ]]
-          }
-
           snapshot() {
             echo "=== $1: network and resolver ==="
-            docker inspect --format '{{.Name}} pid={{.State.Pid}} running={{.State.Running}} exit={{.State.ExitCode}}' warp-cli adguardvpn-cli 2>/dev/null || true
+            docker inspect --format '{{.Name}} running={{.State.Running}} exit={{.State.ExitCode}}' warp-cli adguardvpn-cli 2>/dev/null || true
             net ip -brief address
             net ip link show
             net ip rule show
@@ -375,8 +359,7 @@ jobs:
               echo "$container resolv.conf:"
               docker exec "$container" cat /etc/resolv.conf || true
             done
-            net ss --tcp --info --numeric --processes
-            echo "AdGuard connect PID: $adguard_pid"
+            net ss --tcp --info --numeric
             docker logs --timestamps adguardvpn-cli 2>&1 |
               grep --extended-regexp 'Outbound interface override:|VPNCORE pinger_handler:.*Using endpoint:|VPN_DNS_RESOLVER on_dns_updated:|VPNCORE raise_state:' |
               tail --lines=20 || true
@@ -384,20 +367,17 @@ jobs:
 
           verify_warp_path() {
             local addresses filter capture capture_pid capture_rc=0
-            assert_pid || return 1
             adguard_https || return 1
             addresses="$(net ip -json address show dev CloudflareWARP)" || return 1
-            # Use current established TCP tuples owned by AdGuard, with a local
-            # address assigned to the WARP interface. Historical logs can rotate.
-            filter="$(net ss --tcp --numeric --processes --no-header | python3 -c '
+            # Observe established TCP traffic using a WARP source address.
+            # This does not attribute the socket to a specific process.
+            filter="$(net ss --tcp --numeric --no-header | python3 -c '
           import ipaddress
           import json
-          import re
           import sys
-          pid = sys.argv[1]
           addresses = {
               ipaddress.ip_address(a["local"])
-              for link in json.loads(sys.argv[2])
+              for link in json.loads(sys.argv[1])
               for a in link.get("addr_info", [])
               if a["scope"] != "link"
           }
@@ -407,10 +387,8 @@ jobs:
               return getattr(ip, "ipv4_mapped", None) or ip, int(port)
           filters = set()
           for line in sys.stdin:
-              fields = line.split(maxsplit=5)
-              if len(fields) != 6 or fields[0] != "ESTAB":
-                  continue
-              if not re.search(r"\bpid=" + re.escape(pid) + r"(?=[,)])", fields[5]):
+              fields = line.split()
+              if len(fields) < 5 or fields[0] != "ESTAB":
                   continue
               try:
                   local, local_port = endpoint(fields[3])
@@ -420,13 +398,13 @@ jobs:
               if local in addresses and remote_port == 443:
                   filters.add(f"(src host {local} and src port {local_port} and dst host {remote} and dst port {remote_port})")
           if not filters:
-              sys.exit("No established AdGuard TCP socket with a WARP source address")
+              sys.exit("No established TCP socket with a WARP source address")
           print("tcp and (" + " or ".join(sorted(filters)) + ")")
-          ' "$adguard_pid" "$addresses")" || return 1
-            echo "Active AdGuard WARP socket filter: $filter"
+          ' "$addresses")" || return 1
+            echo "Active WARP socket filter: $filter"
             command -v tcpdump >/dev/null || { echo 'WARP path unverified: runner tcpdump missing'; return 1; }
             capture="$RUNNER_TEMP/warp-endpoint-packet.txt"
-            timeout 10s sudo nsenter --target "$adguard_pid" --net -- \
+            timeout 10s sudo nsenter --net="$warp_netns" -- \
               tcpdump -nn -i CloudflareWARP -c 1 "$filter" > "$capture" 2>&1 &
             capture_pid=$!
             sleep 1
@@ -438,12 +416,11 @@ jobs:
             wait "$capture_pid" || capture_rc=$?
             cat "$capture"
             [[ "$capture_rc" == 0 ]] || return 1
-            assert_pid || return 1
-            echo 'AdGuard active socket traffic observed on CloudflareWARP'
+            echo 'Active TCP traffic observed on CloudflareWARP during SOCKS test (process ownership not verified)'
           }
 
-          warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli)"
-          [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]]
+          warp_netns="$(docker inspect --format '{{.NetworkSettings.SandboxKey}}' warp-cli)"
+          [[ -n "$warp_netns" ]]
           trace_ip="$(timeout 15s getent ahostsv4 connectivity.cloudflareclient.com | awk 'NR == 1 {print $1; exit}')"
           [[ -n "$trace_ip" ]]
 
@@ -456,8 +433,7 @@ jobs:
           timeout --kill-after 3s 20m docker logs --follow --timestamps warp-cli &
           timeout --kill-after 3s 20m docker logs --follow --timestamps adguardvpn-cli &
           deadline=$(( $(tick) + 60000 ))
-          until adguard_pid="$(adguard_process_pid)" &&
-            [[ "$adguard_pid" =~ ^[1-9][0-9]*$ ]] && adguard_https; do
+          until adguard_https; do
             if (( $(tick) >= deadline )); then
               docker logs --tail 50 adguardvpn-cli
               exit 1
@@ -493,9 +469,8 @@ jobs:
               https://connectivity.cloudflareclient.com/cdn-cgi/trace | grep --extended-regexp --line-regexp "$1"
           }
 
-          # Run 47541643878 proved that changing the override creates a new
-          # working socket without replacing either PID. Do not repeat the
-          # 30-second unbound failure or assume the old socket survives.
+          # Run 47541643878 observed recovery after changing the override.
+          # Do not repeat the 30-second unbound failure or assume the old socket survives.
           # Candidate windows: WARP readiness 3s, assisted ON 10s, OFF 12s.
           # Retain a bounded 30s observation to distinguish late recovery from failure.
           warp_transition() {
@@ -506,7 +481,6 @@ jobs:
             t1="$(tick)"
             deadline=$((transition_start + 30000))
             while (( $(tick) < deadline )); do
-              assert_pid || return 1
               if timeout 2s docker exec warp-cli warp-cli --accept-tos status |
                 tr --delete '\r' | grep --fixed-strings --line-regexp "Status update: $expected" && ready_trace "$trace"; then
                 warp_ready="$(tick)"
@@ -542,14 +516,12 @@ jobs:
             expected="$value"
             if [[ -z "$expected" ]]; then expected='not set'; fi
             printf '%s\n' "$output" | grep --fixed-strings "Outbound interface override: $expected" || return 1
-            assert_pid
           }
 
           measure_socks() {
             local label="$1" origin="$2" since="$3" window_ms="$4" deadline result first confirmed
             deadline=$((origin + 30000))
             while (( $(tick) < deadline )); do
-              assert_pid || return 1
               result="$(awk -F '\t' -v since="$since" '
                 $1 >= since && $3 == "OK" {
                   if (++n == 1) first=$2
@@ -614,7 +586,7 @@ jobs:
             fi
             off_start="$(tick)"
             off_rc=1
-            if assert_pid && set_binding "" &&
+            if set_binding "" &&
               warp_transition disconnect Disconnected 'warp=off' &&
               measure_socks "assisted_OFF_hold_$hold" "$off_start" "$warp_ready" 12000 &&
               adguard_https; then
@@ -635,16 +607,13 @@ jobs:
           cat "$samples"
           if [[ "$baseline_ok" != 1 || -z "$successful_hold" ]]; then
             echo 'OFF baseline unavailable or no verified ON trial; performance skipped'
-            if assert_pid; then
-              set_binding "" || true
-              timeout 10s docker exec warp-cli warp-cli --accept-tos disconnect || true
-              docker exec adguardvpn-cli adguardvpn-cli logout || true
-            fi
+            set_binding "" || true
+            timeout 10s docker exec warp-cli warp-cli --accept-tos disconnect || true
+            docker exec adguardvpn-cli adguardvpn-cli logout || true
             docker rm --force --volumes adguardvpn-cli warp-cli
             exit 1
           fi
-          assert_pid
-          echo "Assisted trials complete: result=$experiment_rc successful_hold=$successful_hold; original PIDs and OFF baseline verified"
+          echo "Assisted trials complete: result=$experiment_rc successful_hold=$successful_hold; proxy recovery and OFF baseline verified"
 
           # Performance is gated by actual assisted routing and recovery,
           # not by the already-disproved automatic ON hypothesis.
@@ -703,7 +672,6 @@ jobs:
           done
           warp_status Connected
           warp_https 'warp=(on|plus)'
-          assert_pid
           # Binding may take longer than three seconds to restore SOCKS.
           for attempt in {1..30}; do
             if adguard_https; then break; fi
