@@ -134,7 +134,7 @@ jobs:
               adguardvpn-cli --version
             '
 
-          tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 "exec docker exec --interactive --tty adguardvpn-cli /bin/sh -euc 'exec adguardvpn-cli login --username \"\$ADGUARD_USERNAME\" --password \"\$ADGUARD_PASSWORD\"'" \; set-option -w remain-on-exit on
+          tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 "exec docker exec --interactive --tty adguardvpn-cli /bin/sh -euxc 'exec adguardvpn-cli login --username \"\$ADGUARD_USERNAME\" --password \"\$ADGUARD_PASSWORD\"'" \; set-option -w remain-on-exit on
           sleep 3
           totp="$(docker exec adguardvpn-cli printenv ADGUARD_TOTP | python3 -c "$TOTP_PY")"
           tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
