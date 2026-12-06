@@ -226,10 +226,9 @@ jobs:
             --env CF_Access_Client_Id \
             --env CF_Access_Client_Secret \
             --entrypoint /bin/sh \
-            local/cloudflare-warp:latest -euxc '
+            local/cloudflare-warp:latest -euc '
               umask 077
               export LC_ALL=C
-              set +x
               xml_escape() {
                 [ -n "$1" ] || return 1
                 case "$1" in *[![:print:]]*) return 1 ;; esac
