@@ -113,7 +113,7 @@ jobs:
             --env ADGUARD_PASSWORD="${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}" \
             --env ADGUARD_TOTP="${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}" \
             --entrypoint /bin/sh \
-            local/adguardvpn-cli:release -c 'exec sleep infinity'
+            local/adguardvpn-cli:release -euxc 'exec sleep infinity'
           docker exec adguardvpn-cli /bin/sh -euxc '
               uname -a
               rm -rf /root/.local/share/adguardvpn-cli
@@ -134,7 +134,7 @@ jobs:
               adguardvpn-cli --version
             '
 
-          tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 "exec docker exec --interactive --tty adguardvpn-cli /bin/sh -c 'exec adguardvpn-cli login --username \"\$ADGUARD_USERNAME\" --password \"\$ADGUARD_PASSWORD\"'" \; set-option -w remain-on-exit on
+          tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 "exec docker exec --interactive --tty adguardvpn-cli /bin/sh -euc 'exec adguardvpn-cli login --username \"\$ADGUARD_USERNAME\" --password \"\$ADGUARD_PASSWORD\"'" \; set-option -w remain-on-exit on
           sleep 3
           totp="$(docker exec adguardvpn-cli printenv ADGUARD_TOTP | python3 -c "$TOTP_PY")"
           tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
@@ -166,7 +166,7 @@ jobs:
             --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
             --volume "$RUNNER_TEMP/adguardvpn-cli.conf:/tmp/adguardvpn-cli.conf:ro" \
             --entrypoint /bin/sh \
-            local/adguardvpn-cli:release -ec '
+            local/adguardvpn-cli:release -euxc '
               umask 077
               mkdir -p /root/.local/share/adguardvpn-cli
               cp /tmp/adguardvpn-cli.conf /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
@@ -296,7 +296,7 @@ jobs:
               --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
               --volume "$RUNNER_TEMP/adguardvpn-cli.conf:/tmp/adguardvpn-cli.conf:ro" \
               --entrypoint /bin/sh \
-              local/adguardvpn-cli:release -ec '
+              local/adguardvpn-cli:release -euxc '
                 umask 077
                 mkdir -p /root/.local/share/adguardvpn-cli
                 cp /tmp/adguardvpn-cli.conf /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
