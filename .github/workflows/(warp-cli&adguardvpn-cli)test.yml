@@ -233,7 +233,8 @@ jobs:
             --env CF_Access_Client_Id \
             --env CF_Access_Client_Secret \
             --entrypoint /bin/sh \
-            local/cloudflare-warp:latest -euxc '
+            local/cloudflare-warp:latest -euxc 'exec sleep infinity'
+          docker exec warp-cli /bin/sh -euxc '
               umask 077
               export LC_ALL=C
               xml_escape() {
@@ -258,8 +259,9 @@ jobs:
           </dict>
           EOF
               chmod 600 /var/lib/cloudflare-warp/mdm.xml
-              exec /bin/warp-svc
             '
+          docker exec --detach warp-cli /bin/sh -euxc 'exec /bin/warp-svc > /proc/1/fd/1 2>/proc/1/fd/2'
+          timeout 30s bash -c 'until docker exec warp-cli warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done'
           docker exec warp-cli warp-cli --accept-tos disconnect
           docker exec warp-cli warp-cli --accept-tos connect
           timeout --kill-after 3s 60s docker logs --follow --timestamps warp-cli || [[ $? == 124 ]]
@@ -292,14 +294,16 @@ jobs:
             --sysctl net.ipv6.conf.default.disable_ipv6=0 \
             --volume "$RUNNER_TEMP/mdm.xml:/tmp/mdm.xml:ro" \
             --entrypoint /bin/sh \
-            local/cloudflare-warp:latest -euxc '
+            local/cloudflare-warp:latest -euxc 'exec sleep infinity'
+          docker exec warp-cli /bin/sh -euxc '
               umask 077
               mkdir --parents /var/lib/cloudflare-warp
               chmod 700 /var/lib/cloudflare-warp
               cp /tmp/mdm.xml /var/lib/cloudflare-warp/mdm.xml
               chmod 600 /var/lib/cloudflare-warp/mdm.xml
-              exec /bin/warp-svc
             '
+          docker exec --detach warp-cli /bin/sh -euxc 'exec /bin/warp-svc > /proc/1/fd/1 2>/proc/1/fd/2'
+          timeout 30s bash -c 'until docker exec warp-cli warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done'
           docker exec warp-cli warp-cli --accept-tos disconnect
           # docker exec warp-cli warp-cli --accept-tos connect
           docker run --detach \
@@ -312,17 +316,14 @@ jobs:
             --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
             --volume "$RUNNER_TEMP/adguardvpn-cli.conf:/tmp/adguardvpn-cli.conf:ro" \
             --entrypoint /bin/sh \
-            local/adguardvpn-cli:release -euxc '
+            local/adguardvpn-cli:release -euxc 'exec sleep infinity'
+          docker exec adguardvpn-cli /bin/sh -euxc '
               umask 077
               mkdir -p /root/.local/share/adguardvpn-cli
               cp /tmp/adguardvpn-cli.conf /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
               chmod 600 /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
               adguardvpn-cli config set-bound-if-override ""
-              exec sleep infinity
             '
-          until [[ "$(docker exec adguardvpn-cli cat /proc/1/comm)" == sleep ]]; do
-            sleep 1
-          done
 
       - name: Test AdGuard VPN with WARP
         id: warp-cli_and_adguardvpn-cli_test
@@ -375,8 +376,13 @@ jobs:
             docker top adguardvpn-cli -eo pid,args |
               awk '$2 ~ /(^|\/)adguardvpn-cli$/ && $3 == "connect" {print $1}'
           }
+          warp_process_pid() {
+            docker top warp-cli -eo pid,comm | awk '$2 == "warp-svc" {print $1}'
+          }
           assert_pid() {
-            [[ "$adguard_pid" =~ ^[1-9][0-9]*$ ]] &&
+            [[ "$warp_svc_pid" =~ ^[1-9][0-9]*$ ]] &&
+              [[ "$(warp_process_pid)" == "$warp_svc_pid" ]] &&
+              [[ "$adguard_pid" =~ ^[1-9][0-9]*$ ]] &&
               [[ "$(adguard_process_pid)" == "$adguard_pid" ]] &&
               [[ "$(docker inspect --format '{{.State.Pid}} {{.State.Running}}' warp-cli)" == "$warp_pid true" ]]
           }
@@ -461,6 +467,8 @@ jobs:
           }
 
           warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli)"
+          warp_svc_pid="$(warp_process_pid)"
+          [[ "$warp_svc_pid" =~ ^[1-9][0-9]*$ ]]
           trace_ip="$(timeout 15s getent ahostsv4 connectivity.cloudflareclient.com | awk 'NR == 1 {print $1; exit}')"
           [[ -n "$trace_ip" ]]
 
