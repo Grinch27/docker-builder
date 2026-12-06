@@ -66,15 +66,15 @@ jobs:
         import base64
         import hmac
         import sys
-        import struct
         import time
 
-        secret = "".join(sys.stdin.read().split()).upper()
-        key = base64.b32decode(secret + "=" * (-len(secret) % 8))
-        digest = hmac.digest(key, struct.pack(">Q", int(time.time()) // 30), "sha1")
-        offset = digest[-1] & 15
-        value = struct.unpack(">I", digest[offset:offset + 4])[0]
-        print(f"{(value & 0x7fffffff) % 1000000:06d}")
+        secret = "".join(sys.stdin.read().split())
+        key = base64.b32decode(secret + "=" * (-len(secret) % 8), casefold=True)
+        counter = (int(time.time()) // 30).to_bytes(8, "big")
+        digest = hmac.digest(key, counter, "sha1")
+        offset = digest[-1] & 0x0f
+        value = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
+        print(f"{value % 1_000_000:06d}")
     steps:
       - name: Checkout source
         id: source_checkout
