@@ -206,6 +206,10 @@ jobs:
         id: warp-cli_test
         if: ${{ !cancelled() && steps.warp-cli_build.outcome == 'success' }}
         timeout-minutes: 5
+        env:
+          WARP_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
+          CF_Access_Client_Id: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
+          CF_Access_Client_Secret: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
         run: |
           docker run --detach \
             --name warp-cli \
@@ -218,34 +222,35 @@ jobs:
             --cap-add NET_ADMIN --cap-add NET_RAW \
             --sysctl net.ipv6.conf.all.disable_ipv6=0 \
             --sysctl net.ipv6.conf.default.disable_ipv6=0 \
-            --env WARP_ORGANIZATION="${{ secrets.APP_WARP_CLI_ORGANIZATION }}" \
-            --env CF_Access_Client_Id="${{ secrets.APP_WARP_CLI_CLIENT_ID }}" \
-            --env CF_Access_Client_Secret="${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}" \
+            --env WARP_ORGANIZATION \
+            --env CF_Access_Client_Id \
+            --env CF_Access_Client_Secret \
             --entrypoint /bin/sh \
             local/cloudflare-warp:latest -euxc '
               umask 077
               export LC_ALL=C
               set +x
-              xml_field() {
-                [ -n "$2" ] || return 1
-                case "$2" in *[![:print:]]*) return 1 ;; esac
-                printf "<key>%s</key><string>" "$1"
-                printf "%s" "$2" | sed --expression "s/&/\\&amp;/g" --expression "s/</\\&lt;/g" --expression "s/>/\\&gt;/g"
-                printf "</string>\n"
+              xml_escape() {
+                [ -n "$1" ] || return 1
+                case "$1" in *[![:print:]]*) return 1 ;; esac
+                printf "%s" "$1" | sed --expression "s/&/\\&amp;/g; s/</\\&lt;/g; s/>/\\&gt;/g"
               }
+              WARP_ORGANIZATION="$(xml_escape "$WARP_ORGANIZATION")"
+              CF_Access_Client_Id="$(xml_escape "$CF_Access_Client_Id")"
+              CF_Access_Client_Secret="$(xml_escape "$CF_Access_Client_Secret")"
               mkdir --parents /var/lib/cloudflare-warp
               chmod 700 /var/lib/cloudflare-warp
-              {
-                printf "%s\n" "<dict>"
-                xml_field organization "$WARP_ORGANIZATION"
-                xml_field auth_client_id "$CF_Access_Client_Id"
-                xml_field auth_client_secret "$CF_Access_Client_Secret"
-                printf "%s\n" \
-                  "<key>auto_connect</key><integer>1</integer>" \
-                  "<key>onboarding</key><false/>" \
-                  "<key>service_mode</key><string>warp</string>" \
-                  "</dict>"
-              } > /var/lib/cloudflare-warp/mdm.xml
+              cat > /var/lib/cloudflare-warp/mdm.xml <<EOF
+          <dict>
+            <key>organization</key><string>$WARP_ORGANIZATION</string>
+            <key>auth_client_id</key><string>$CF_Access_Client_Id</string>
+            <key>auth_client_secret</key><string>$CF_Access_Client_Secret</string>
+            <key>auto_connect</key><integer>0</integer>
+            <key>switch_locked</key><false/>
+            <key>onboarding</key><false/>
+            <key>service_mode</key><string>warp</string>
+          </dict>
+          EOF
               chmod 600 /var/lib/cloudflare-warp/mdm.xml
               unset WARP_ORGANIZATION CF_Access_Client_Id CF_Access_Client_Secret
               set -x
@@ -254,6 +259,11 @@ jobs:
           docker exec warp-cli warp-cli --accept-tos disconnect
           docker exec warp-cli warp-cli --accept-tos connect
           timeout --kill-after 3s 60s docker logs --follow --timestamps warp-cli || [[ $? == 124 ]]
+          docker cp \
+            warp-cli:/var/lib/cloudflare-warp/mdm.xml \
+            "$RUNNER_TEMP/mdm.xml"
+          sudo chown 0:0 "$RUNNER_TEMP/mdm.xml"
+          sudo chmod 600 "$RUNNER_TEMP/mdm.xml"
           docker rm --force --volumes warp-cli
 
       - name: Create integration containers
@@ -262,6 +272,7 @@ jobs:
         timeout-minutes: 3
         run: |
           set -euo pipefail
+          test -s "$RUNNER_TEMP/mdm.xml"
           test -s "$RUNNER_TEMP/adguardvpn-cli.conf"
           docker run --detach \
             --name warp-cli \
@@ -275,38 +286,14 @@ jobs:
             --cap-add NET_ADMIN --cap-add NET_RAW \
             --sysctl net.ipv6.conf.all.disable_ipv6=0 \
             --sysctl net.ipv6.conf.default.disable_ipv6=0 \
-            --env WARP_ORGANIZATION="${{ secrets.APP_WARP_CLI_ORGANIZATION }}" \
-            --env CF_Access_Client_Id="${{ secrets.APP_WARP_CLI_CLIENT_ID }}" \
-            --env CF_Access_Client_Secret="${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}" \
+            --volume "$RUNNER_TEMP/mdm.xml:/tmp/mdm.xml:ro" \
             --entrypoint /bin/sh \
             local/cloudflare-warp:latest -euxc '
               umask 077
-              export LC_ALL=C
-              set +x
-              xml_field() {
-                [ -n "$2" ] || return 1
-                case "$2" in *[![:print:]]*) return 1 ;; esac
-                printf "<key>%s</key><string>" "$1"
-                printf "%s" "$2" | sed --expression "s/&/\\&amp;/g" --expression "s/</\\&lt;/g" --expression "s/>/\\&gt;/g"
-                printf "</string>\n"
-              }
               mkdir --parents /var/lib/cloudflare-warp
               chmod 700 /var/lib/cloudflare-warp
-              {
-                printf "%s\n" "<dict>"
-                xml_field organization "$WARP_ORGANIZATION"
-                xml_field auth_client_id "$CF_Access_Client_Id"
-                xml_field auth_client_secret "$CF_Access_Client_Secret"
-                printf "%s\n" \
-                  "<key>auto_connect</key><integer>0</integer>" \
-                  "<key>switch_locked</key><false/>" \
-                  "<key>onboarding</key><false/>" \
-                  "<key>service_mode</key><string>warp</string>" \
-                  "</dict>"
-              } > /var/lib/cloudflare-warp/mdm.xml
+              cp /tmp/mdm.xml /var/lib/cloudflare-warp/mdm.xml
               chmod 600 /var/lib/cloudflare-warp/mdm.xml
-              unset WARP_ORGANIZATION CF_Access_Client_Id CF_Access_Client_Secret
-              set -x
               exec /bin/warp-svc
             '
           docker exec warp-cli warp-cli --accept-tos disconnect
