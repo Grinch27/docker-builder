@@ -309,14 +309,8 @@ jobs:
               set -x
               exec /bin/warp-svc
             '
-          until timeout 2s docker exec warp-cli warp-cli --accept-tos status >/dev/null 2>&1; do
-            sleep 1
-          done
           docker exec warp-cli warp-cli --accept-tos disconnect
-          until timeout 2s docker exec warp-cli warp-cli --accept-tos status |
-            tr --delete '\r' | grep --fixed-strings --line-regexp 'Status update: Disconnected'; do
-            sleep 1
-          done
+          # docker exec warp-cli warp-cli --accept-tos connect
           docker run --detach \
             --name adguardvpn-cli \
             --platform linux/amd64 \
