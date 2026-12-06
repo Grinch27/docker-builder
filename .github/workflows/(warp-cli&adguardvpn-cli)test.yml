@@ -211,10 +211,6 @@ jobs:
         id: warp-cli_test
         if: ${{ !cancelled() && steps.warp-cli_build.outcome == 'success' }}
         timeout-minutes: 5
-        env:
-          WARP_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
-          CF_Access_Client_Id: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
-          CF_Access_Client_Secret: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
         run: |
           docker run --detach \
             --name warp-cli \
@@ -226,29 +222,17 @@ jobs:
             --cap-add NET_ADMIN --cap-add NET_RAW \
             --sysctl net.ipv6.conf.all.disable_ipv6=0 \
             --sysctl net.ipv6.conf.default.disable_ipv6=0 \
-            --env WARP_ORGANIZATION \
-            --env CF_Access_Client_Id \
-            --env CF_Access_Client_Secret \
             --entrypoint /bin/sh \
             local/cloudflare-warp:latest -euxc '
               umask 077
-              export LC_ALL=C
-              xml_escape() {
-                [ -n "$1" ] || return 1
-                case "$1" in *[![:print:]]*) return 1 ;; esac
-                printf "%s" "$1" | sed --expression "s/&/\\&amp;/g; s/</\\&lt;/g; s/>/\\&gt;/g"
-              }
-              WARP_ORGANIZATION="$(xml_escape "$WARP_ORGANIZATION")"
-              CF_Access_Client_Id="$(xml_escape "$CF_Access_Client_Id")"
-              CF_Access_Client_Secret="$(xml_escape "$CF_Access_Client_Secret")"
               mkdir --parents /var/lib/cloudflare-warp
               chmod 700 /var/lib/cloudflare-warp
               rm -f /var/lib/cloudflare-warp/mdm.xml
-              cat > /var/lib/cloudflare-warp/mdm.xml <<EOF
+              cat > /var/lib/cloudflare-warp/mdm.xml <<"EOF"
           <dict>
-            <key>organization</key><string>$WARP_ORGANIZATION</string>
-            <key>auth_client_id</key><string>$CF_Access_Client_Id</string>
-            <key>auth_client_secret</key><string>$CF_Access_Client_Secret</string>
+            <key>organization</key><string>${{ secrets.APP_WARP_CLI_ORGANIZATION }}</string>
+            <key>auth_client_id</key><string>${{ secrets.APP_WARP_CLI_CLIENT_ID }}</string>
+            <key>auth_client_secret</key><string>${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}</string>
             <key>auto_connect</key><integer>0</integer>
             <key>switch_locked</key><false/>
             <key>onboarding</key><false/>
