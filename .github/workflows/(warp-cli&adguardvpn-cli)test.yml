@@ -141,12 +141,13 @@ jobs:
           sleep 3
           tmux -L adguard-login kill-server 2>/dev/null || true
 
-          docker stop adguardvpn-cli
           docker cp \
             adguardvpn-cli:/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf \
             "$RUNNER_TEMP/adguardvpn-cli.conf"
           sudo chown 0:0 "$RUNNER_TEMP/adguardvpn-cli.conf"
           sudo chmod 600 "$RUNNER_TEMP/adguardvpn-cli.conf"
+          docker exec adguardvpn-cli adguardvpn-cli logout
+          docker stop adguardvpn-cli
           docker rm --volumes adguardvpn-cli
 
       - name: Connect AdGuard VPN (60s)
