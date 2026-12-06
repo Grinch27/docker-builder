@@ -186,6 +186,7 @@ jobs:
             --connect-timeout 5 --max-time 20 --output /dev/null \
             --write-out '%{http_code} %{ssl_verify_result}\n' \
             https://connectivity.cloudflareclient.com/cdn-cgi/trace
+          docker exec adguardvpn-cli adguardvpn-cli logout
           docker stop --time 10 adguardvpn-cli
           docker rm --volumes adguardvpn-cli
 
@@ -636,57 +637,60 @@ jobs:
           trap 'kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true; cat "$samples"' EXIT
           sleep 3
 
-          # Prior runs measured unbound failure and five recovery offsets.
-          # Retain only immediate and 3s assisted switches for the candidate budgets.
+          # Keep failed ON trials visible. Continue only after verified OFF recovery.
           experiment_rc=0
-          if [[ "$experiment_rc" == 0 ]]; then
-            for hold in 0 3; do
-              echo "=== Assisted interface switch: ON hold $hold seconds ==="
-              wall="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
-              warp_transition connect Connected 'warp=(on|plus)' || { experiment_rc=1; break; }
+          baseline_ok=1
+          successful_hold=""
+          for hold in 0 3; do
+            echo "=== Assisted interface switch: ON hold $hold seconds ==="
+            wall="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+            on_rc=1
+            if warp_transition connect Connected 'warp=(on|plus)'; then
               on_start="$transition_start"
               on_ready="$warp_ready"
               sleep "$hold"
               bind_start="$(tick)"
               echo "binding elapsed_since_ON_ms=$((bind_start-on_ready))"
-              on_rc=0
               if set_binding CloudflareWARP; then
                 bind_done="$(tick)"
-                measure_socks "assisted_ON_hold_$hold" "$bind_start" "$bind_done" 10000 || on_rc=1
-                if [[ "$on_rc" == 0 ]]; then
+                if measure_socks "assisted_ON_hold_$hold" "$bind_start" "$bind_done" 10000; then
                   echo "assisted_ON_end_to_end_first_ms=$((socks_first-on_start)) confirmed_ms=$((socks_confirmed-on_start))"
-                  snapshot "Assisted ON hold $hold"
-                  verify_warp_path || on_rc=1
+                  if snapshot "Assisted ON hold $hold" && verify_warp_path; then
+                    on_rc=0
+                    successful_hold="$hold"
+                  fi
                 fi
-              else
-                on_rc=1
               fi
-              echo "assisted_ON_result=$on_rc"
-              # Always attempt the known downgrade path if both PIDs survive.
-              off_start="$(tick)"
-              off_rc=0
-              if assert_pid && set_binding "" &&
-                warp_transition disconnect Disconnected 'warp=off'; then
-                measure_socks "assisted_OFF_hold_$hold" "$off_start" "$warp_ready" 12000 || off_rc=1
-                snapshot "Assisted OFF hold $hold"
-              else
-                off_rc=1
-              fi
+            fi
+            echo "assisted_ON_result=$on_rc hold=$hold"
+            if [[ "$on_rc" != 0 ]]; then
+              experiment_rc=1
+              snapshot "Failed ON hold $hold before downgrade" || true
               recovery_events "$wall"
-              echo "assisted_OFF_result=$off_rc"
-              if [[ "$on_rc" != 0 || "$off_rc" != 0 ]]; then
-                experiment_rc=1
-                break
-              fi
-              adguard_https || { experiment_rc=1; break; }
-            done
-          fi
+            fi
+            off_start="$(tick)"
+            off_rc=1
+            if assert_pid && set_binding "" &&
+              warp_transition disconnect Disconnected 'warp=off' &&
+              measure_socks "assisted_OFF_hold_$hold" "$off_start" "$warp_ready" 12000 &&
+              adguard_https; then
+              off_rc=0
+              snapshot "Assisted OFF hold $hold" || true
+            fi
+            recovery_events "$wall"
+            echo "assisted_OFF_result=$off_rc hold=$hold"
+            if [[ "$off_rc" != 0 ]]; then
+              experiment_rc=1
+              baseline_ok=0
+              break
+            fi
+          done
           kill "$sampler" 2>/dev/null || true
           wait "$sampler" 2>/dev/null || true
           trap - EXIT
           cat "$samples"
-          if [[ "$experiment_rc" != 0 ]]; then
-            echo 'Timing experiment incomplete or assisted switching failed; performance skipped'
+          if [[ "$baseline_ok" != 1 || -z "$successful_hold" ]]; then
+            echo 'OFF baseline unavailable or no verified ON trial; performance skipped'
             if assert_pid; then
               set_binding "" || true
               timeout 10s docker exec warp-cli warp-cli --accept-tos disconnect || true
@@ -696,7 +700,7 @@ jobs:
             exit 1
           fi
           assert_pid
-          echo 'All assisted switches restored SOCKS with original PIDs (candidate window results reported separately)'
+          echo "Assisted trials complete: result=$experiment_rc successful_hold=$successful_hold; original PIDs and OFF baseline verified"
 
           # Performance is gated by actual assisted routing and recovery,
           # not by the already-disproved automatic ON hypothesis.
@@ -728,6 +732,7 @@ jobs:
           done
           if [[ -s "$long_file" ]] && kill -0 "$long_pid" 2>/dev/null; then
             warp_transition connect Connected 'warp=(on|plus)'
+            sleep "$successful_hold"
             set_binding CloudflareWARP
             long_rc=0
             wait "$long_pid" || long_rc=$?
@@ -738,11 +743,14 @@ jobs:
               echo "Long transfer result=PASS"
             else
               echo "Long transfer result=FAIL"
+              experiment_rc=1
             fi
           else
             wait "$long_pid" || true
             echo 'Long transfer not established before switch; result inconclusive'
+            experiment_rc=1
             warp_transition connect Connected 'warp=(on|plus)'
+            sleep "$successful_hold"
             set_binding CloudflareWARP
           fi
           for attempt in {1..30}; do
@@ -762,5 +770,6 @@ jobs:
           snapshot 'ON performance'
           throughput ON
           rm --force "$long_file" "$long_result"
-          docker exec adguardvpn-cli adguardvpn-cli logout || echo 'Logout failed; server-side session cleanup unconfirmed'
+          docker exec adguardvpn-cli adguardvpn-cli logout || { echo 'Logout failed; server-side session cleanup unconfirmed'; experiment_rc=1; }
           docker rm --force --volumes adguardvpn-cli warp-cli
+          exit "$experiment_rc"
