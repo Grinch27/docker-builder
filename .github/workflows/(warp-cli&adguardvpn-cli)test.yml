@@ -512,203 +512,174 @@ jobs:
               https://connectivity.cloudflareclient.com/cdn-cgi/trace | grep -Ex "$1"
           }
 
-          switch_warp() {
-            local operation="$1" expected="$2" trace="$3"
-            local t0 t1 t3 t4 deadline wall event
+          # Run 47541643878 proved that changing the override creates a new
+          # working socket without replacing either PID. Do not repeat the
+          # 30-second unbound failure or assume the old socket survives.
+          # Three seconds is a candidate observation window, not a restart gate.
+          warp_transition() {
+            local operation="$1" expected="$2" trace="$3" deadline wall t1 event
             wall="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
-            t0="$(tick)"
-            timeout 10s docker exec warp-cli warp-cli --accept-tos "$operation" || { echo "$operation: command failed"; return 1; }
+            transition_start="$(tick)"
+            timeout 10s docker exec warp-cli warp-cli --accept-tos "$operation" || return 1
             t1="$(tick)"
-            echo "$operation T0_monotonic_ms=$t0 T1_ms=$((t1-t0))"
-            deadline=$((t0 + 30000))
-            while :; do
-              assert_pid || { echo "$operation: PID lost during WARP readiness"; return 1; }
+            deadline=$((transition_start + 30000))
+            while (( $(tick) < deadline )); do
+              assert_pid || return 1
               if timeout 2s docker exec warp-cli warp-cli --accept-tos status |
                 tr -d '\r' | grep -Fx "Status update: $expected" && ready_trace "$trace"; then
-                t3="$(tick)"
-                break
-              fi
-              if (( $(tick) >= deadline )); then
-                echo "$operation: WARP readiness timeout"; return 1
+                warp_ready="$(tick)"
+                echo "$operation T0=$transition_start T1_ms=$((t1-transition_start)) T3_ms=$((warp_ready-transition_start)) ready_within_3s=$((warp_ready-transition_start <= 3000))"
+                if [[ "$operation" == connect ]]; then
+                  event="$(docker logs --timestamps --since "$wall" warp-cli 2>&1 |
+                    grep -m1 'warp_connection::tunnel: Connected to' || true)"
+                  if [[ -n "$event" ]]; then
+                    printf '%s\n' "$event" | python3 -c '
+          import datetime
+          import sys
+          parse = lambda value: datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+          print(f"T2_approx_ms={(parse(sys.stdin.read().split()[0])-parse(sys.argv[1])).total_seconds()*1000:.1f}")
+          ' "$wall"
+                  else
+                    echo 'T2 unavailable: tunnel event missing'
+                  fi
+                fi
+                return 0
               fi
               sleep 0.2
             done
-            echo "$operation T0_monotonic_ms=$t0 T1_ms=$((t1-t0)) T3_ms=$((t3-t0))"
-            if [[ "$operation" == connect ]]; then
-              event="$(docker logs --timestamps --since "$wall" warp-cli 2>&1 | grep -m1 'warp_connection::tunnel: Connected to' || true)"
-              if [[ -n "$event" ]]; then
-                printf '%s\n' "$event" | python3 -c '
-          import datetime
-          import re
-          import sys
-          line = re.sub(r"\x1b\[[0-9;]*m", "", sys.stdin.read())
-          event = re.search(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", line)
-          if event:
-              parse = lambda value: datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
-              print(f"T2_approx_ms={(parse(event.group())-parse(sys.argv[1])).total_seconds()*1000:.1f}")
-          else:
-              print("T2 unavailable")
-          ' "$wall"
-              else
-                echo 'T2 unavailable: tunnel event missing'
-              fi
-            fi
-            # Three consecutive successful requests started after T3, not a
-            # pre-switch response still in flight. First success is T4.
-            deadline=$((t3 + 30000))
-            while :; do
-              assert_pid || { echo "$operation: PID lost during SOCKS recovery"; return 1; }
-              t4="$(awk -F '\t' -v since="$t3" '
-                $1 >= since && $3 == "OK" {if (++n == 1) first=$2; if (n == 3) {print first; exit}}
+            echo "$operation: WARP readiness timeout"
+            return 1
+          }
+
+          set_binding() {
+            local value="$1" expected output rc=0
+            timeout 10s docker exec adguardvpn-cli adguardvpn-cli config set-bound-if-override "$value" || rc=$?
+            echo "Runtime binding=[$value] rc=$rc"
+            [[ "$rc" == 0 ]] || return 1
+            output="$(timeout 10s docker exec adguardvpn-cli adguardvpn-cli config show 2>&1)" || return 1
+            expected="$value"
+            if [[ -z "$expected" ]]; then expected='not set'; fi
+            printf '%s\n' "$output" | grep -F "Outbound interface override: $expected" || return 1
+            assert_pid
+          }
+
+          measure_socks() {
+            local label="$1" origin="$2" since="$3" deadline result first confirmed
+            deadline=$((origin + 30000))
+            while (( $(tick) < deadline )); do
+              assert_pid || return 1
+              result="$(awk -F '\t' -v since="$since" '
+                $1 >= since && $3 == "OK" {
+                  if (++n == 1) first=$2
+                  if (n == 3) {print first, $2; exit}
+                }
                 $1 >= since && $3 != "OK" {n=0}
               ' "$samples")"
-              if [[ -n "$t4" ]]; then break; fi
-              if (( $(tick) >= deadline )); then
-                echo "$operation: SOCKS recovery timeout"; return 1
+              if [[ -n "$result" ]]; then
+                read -r first confirmed <<< "$result"
+                echo "$label origin_ms=$origin eligible_since_ms=$since first_ms=$((first-origin)) confirmed_ms=$((confirmed-origin)) first_within_3s=$((first-origin <= 3000)) confirmed_within_3s=$((confirmed-origin <= 3000))"
+                socks_first="$first"
+                socks_confirmed="$confirmed"
+                return 0
               fi
               sleep 0.2
             done
-            echo "$operation T4_ms=$((t4-t0)) T4_after_T3_ms=$((t4-t3))"
-            awk -F '\t' -v start="$t0" -v end="$t4" '
-              $1 >= start && $1 <= end {print; if ($3 == "FAIL") {if (!fail++) first=$1; last=$2}}
-              END {printf "failed_samples=%d observed_failure_span_ms=%d\n", fail, fail ? last-first : 0}
-            ' "$samples"
-            sleep 10
-            assert_pid || return 1
-            adguard_https
+            echo "$label: no confirmed recovery within 30s"
+            return 1
+          }
+
+          recovery_events() {
+            docker logs --timestamps --since "$1" adguardvpn-cli 2>&1 |
+              grep -E 'VPNCORE raise_state:|VPNCORE pinger_handler:.*Using endpoint:|VPN_DNS_RESOLVER on_dns_updated:' |
+              tail -n 25 || true
           }
 
           sample_https >> "$samples" &
           sampler=$!
           trap 'kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true; cat "$samples"' EXIT
           sleep 3
-          hot_rc=0
-          off_rc=0
-          echo '=== same-PID OFF -> ON ==='
-          switch_warp connect Connected 'warp=(on|plus)' || hot_rc=1
-          snapshot 'ON hot (including failed transitions)'
-          if [[ "$hot_rc" == 0 ]]; then
-            verify_warp_path || hot_rc=1
-          fi
-          echo "ON phase result=$hot_rc"
-          echo '=== same-PID ON -> OFF ==='
-          # Attempt downgrade even if ON failed, but never restart a dead AdGuard.
-          if assert_pid; then
-            switch_warp disconnect Disconnected 'warp=off' || off_rc=1
-            snapshot 'OFF recovered or failed'
-          else
-            echo 'Same-PID downgrade impossible: process exited'
-            off_rc=1
-          fi
-          echo "Automatic ON result=$hot_rc; automatic downgrade result=$off_rc"
 
-          # Independently test runtime config changes after the automatic trial.
-          # Retain original PID and container; do not reconnect or restart.
-          show_binding() {
-            local output rc=0
-            output="$(timeout 10s docker exec adguardvpn-cli adguardvpn-cli config show 2>&1)" || rc=$?
-            echo "config show rc=$rc"
-            printf '%s\n' "$output" | grep -i 'Outbound interface override:' || true
-            return "$rc"
-          }
+          # Historical unbound ON failure is already confirmed. Measure short
+          # downgrade windows at different elapsed times, with actual native
+          # recovery events logged rather than assuming the phase from sleep.
+          experiment_rc=0
+          for hold in 3 6; do
+            echo "=== Automatic downgrade control: ON hold $hold seconds ==="
+            wall="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+            warp_transition connect Connected 'warp=(on|plus)' || { experiment_rc=1; break; }
+            on_ready="$warp_ready"
+            sleep "$hold"
+            echo "automatic downgrade elapsed_since_ON_ms=$(( $(tick)-on_ready ))"
+            warp_transition disconnect Disconnected 'warp=off' || { experiment_rc=1; break; }
+            measure_socks "automatic_OFF_hold_$hold" "$transition_start" "$warp_ready" || { experiment_rc=1; break; }
+            recovery_events "$wall"
+            adguard_https || { experiment_rc=1; break; }
+          done
 
-          set_binding() {
-            local value="$1" rc=0
-            echo "Runtime interface override: [$value]"
-            timeout 10s docker exec adguardvpn-cli adguardvpn-cli config set-bound-if-override "$value" || rc=$?
-            echo "set-bound-if-override rc=$rc"
-            show_binding || true
-            return "$rc"
-          }
-
-          wait_warp() {
-            local expected="$1" trace="$2" deadline
-            deadline=$(( $(tick) + 30000 ))
-            while (( $(tick) < deadline )); do
-              assert_pid || return 1
-              if timeout 2s docker exec warp-cli warp-cli --accept-tos status |
-                tr -d '\r' | grep -Fx "Status update: $expected" && ready_trace "$trace"; then
-                return 0
-              fi
-              sleep 0.2
-            done
-            return 1
-          }
-
-          wait_runtime_socks() {
-            local since="$1" deadline t4
-            deadline=$((since + 30000))
-            while (( $(tick) < deadline )); do
-              assert_pid || return 1
-              t4="$(awk -F '\t' -v since="$since" '
-                $1 >= since && $3 == "OK" {if (++n == 1) first=$2; if (n == 3) {print first; exit}}
-                $1 >= since && $3 != "OK" {n=0}
-              ' "$samples")"
-              if [[ -n "$t4" ]]; then
-                echo "Runtime SOCKS first success ms=$((t4-since))"
-                return 0
-              fi
-              sleep 0.2
-            done
-            echo 'Runtime SOCKS recovery timeout'
-            return 1
-          }
-
-          runtime_rc=2
-          if [[ "$hot_rc" != 0 && "$off_rc" == 0 ]] && assert_pid; then
-            echo '=== Separate same-PID runtime binding experiment ==='
-            show_binding || true
-            if timeout 10s docker exec warp-cli warp-cli --accept-tos connect &&
-              wait_warp Connected 'warp=(on|plus)'; then
-              snapshot 'Runtime ON before override'
-              runtime_start="$(tick)"
-              runtime_rc=1
-              if set_binding CloudflareWARP && assert_pid &&
-                wait_runtime_socks "$runtime_start"; then
-                snapshot 'Runtime ON after override'
-                if verify_warp_path && assert_pid; then
-                  runtime_rc=0
+          # Evaluate live binding at three different offsets from actual WARP
+          # readiness; record first success and confirmed recovery separately.
+          # Let slow transitions finish for measurement, without restarting.
+          if [[ "$experiment_rc" == 0 ]]; then
+            for hold in 0 3 6; do
+              echo "=== Assisted interface switch: ON hold $hold seconds ==="
+              wall="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+              warp_transition connect Connected 'warp=(on|plus)' || { experiment_rc=1; break; }
+              on_start="$transition_start"
+              on_ready="$warp_ready"
+              sleep "$hold"
+              bind_start="$(tick)"
+              echo "binding elapsed_since_ON_ms=$((bind_start-on_ready))"
+              on_rc=0
+              if set_binding CloudflareWARP; then
+                bind_done="$(tick)"
+                measure_socks "assisted_ON_hold_$hold" "$bind_start" "$bind_done" || on_rc=1
+                if [[ "$on_rc" == 0 ]]; then
+                  echo "assisted_ON_end_to_end_first_ms=$((socks_first-on_start)) confirmed_ms=$((socks_confirmed-on_start))"
+                  snapshot "Assisted ON hold $hold"
+                  verify_warp_path || on_rc=1
                 fi
-              fi
-              snapshot 'Runtime ON final'
-              echo "Runtime explicit binding result=$runtime_rc"
-            else
-              echo 'Runtime experiment inconclusive: WARP or PID unavailable'
-            fi
-            # Restore baseline without restarting either process.
-            if assert_pid; then
-              set_binding "" || true
-              if timeout 10s docker exec warp-cli warp-cli --accept-tos disconnect &&
-                wait_warp Disconnected 'warp=off'; then
-                recovery_start="$(tick)"
-                restore_rc=0
-                wait_runtime_socks "$recovery_start" || restore_rc=1
-                echo "Runtime experiment OFF restore result=$restore_rc"
               else
-                echo 'Runtime experiment OFF restore failed'
+                on_rc=1
               fi
-              snapshot 'Runtime OFF final'
-            else
-              echo 'Runtime experiment ended: original PID lost'
-            fi
+              echo "assisted_ON_result=$on_rc"
+              # Always attempt the known downgrade path if both PIDs survive.
+              off_start="$(tick)"
+              off_rc=0
+              if assert_pid && set_binding "" &&
+                warp_transition disconnect Disconnected 'warp=off'; then
+                measure_socks "assisted_OFF_hold_$hold" "$off_start" "$warp_ready" || off_rc=1
+                snapshot "Assisted OFF hold $hold"
+              else
+                off_rc=1
+              fi
+              recovery_events "$wall"
+              echo "assisted_OFF_result=$off_rc"
+              if [[ "$on_rc" != 0 || "$off_rc" != 0 ]]; then
+                experiment_rc=1
+                break
+              fi
+              adguard_https || { experiment_rc=1; break; }
+            done
           fi
-          echo "Independent runtime experiment result=$runtime_rc (0=verified, 1=failed, 2=not completed)"
           kill "$sampler" 2>/dev/null || true
           wait "$sampler" 2>/dev/null || true
           trap - EXIT
           cat "$samples"
-          if [[ "$hot_rc" != 0 || "$off_rc" != 0 ]]; then
-            echo 'Automatic hot switching failed; performance intentionally skipped (runtime result separate)'
+          if [[ "$experiment_rc" != 0 ]]; then
+            echo 'Timing experiment incomplete or assisted switching failed; performance skipped'
             if assert_pid; then
+              set_binding "" || true
+              timeout 10s docker exec warp-cli warp-cli --accept-tos disconnect || true
               docker exec adguardvpn-cli adguardvpn-cli logout || true
             fi
             docker rm -fv adguardvpn-cli warp-cli
             exit 1
           fi
           assert_pid
+          echo 'All assisted switches restored SOCKS with original PIDs (3s results reported separately)'
 
-          # Only after successful automatic routing and hot switching:
-          # bounded same-target throughput and a single long transfer.
+          # Performance is gated by actual assisted routing and recovery,
+          # not by the already-disproved automatic ON hypothesis.
           throughput() {
             echo "=== $1 throughput ==="
             for attempt in {1..3}; do
@@ -733,7 +704,8 @@ jobs:
             sleep 0.2
           done
           if [[ -s "$long_file" ]] && kill -0 "$long_pid" 2>/dev/null; then
-            docker exec warp-cli warp-cli --accept-tos connect
+            warp_transition connect Connected 'warp=(on|plus)'
+            set_binding CloudflareWARP
             long_rc=0
             wait "$long_pid" || long_rc=$?
             echo "Long transfer across OFF -> ON: rc=$long_rc bytes=$(stat -c %s "$long_file")"
@@ -741,7 +713,8 @@ jobs:
           else
             wait "$long_pid" || true
             echo 'Long transfer not established before switch; result inconclusive'
-            docker exec warp-cli warp-cli --accept-tos connect
+            warp_transition connect Connected 'warp=(on|plus)'
+            set_binding CloudflareWARP
           fi
           for attempt in {1..30}; do
             if warp_status Connected && warp_https 'warp=(on|plus)'; then break; fi
@@ -750,6 +723,11 @@ jobs:
           warp_status Connected
           warp_https 'warp=(on|plus)'
           assert_pid
+          # Binding may take longer than three seconds to restore SOCKS.
+          for attempt in {1..30}; do
+            if adguard_https; then break; fi
+            sleep 1
+          done
           adguard_https
           verify_warp_path
           snapshot 'ON performance'
