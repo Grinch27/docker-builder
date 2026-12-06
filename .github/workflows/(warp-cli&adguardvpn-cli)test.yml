@@ -67,7 +67,6 @@ jobs:
         import hmac
         import sys
         import time
-
         secret = "".join(sys.stdin.read().split())
         key = base64.b32decode(secret + "=" * (-len(secret) % 8), casefold=True)
         counter = (int(time.time()) // 30).to_bytes(8, "big")
