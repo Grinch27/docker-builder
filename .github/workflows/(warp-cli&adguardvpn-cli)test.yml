@@ -112,7 +112,6 @@ jobs:
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
-            --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
             --env ADGUARD_USERNAME \
             --env ADGUARD_PASSWORD \
             --env ADGUARD_TOTP \
@@ -168,7 +167,6 @@ jobs:
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
-            --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
             --volume "$RUNNER_TEMP/adguardvpn-cli.conf:/tmp/adguardvpn-cli.conf:ro" \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:release -euxc 'exec sleep infinity'
@@ -178,9 +176,10 @@ jobs:
               cp /tmp/adguardvpn-cli.conf /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
               chmod 600 /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
             '
-          docker exec adguardvpn-cli adguardvpn-cli connect --location Dallas --no-fork --verbose &
-          adguard_exec_pid=$!
-          sleep 60
+          docker exec --detach adguardvpn-cli /bin/sh -euxc '
+              exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
+            '
+          timeout --kill-after 3s 60s docker logs --follow --timestamps adguardvpn-cli || [[ $? == 124 ]]
           pid="$(docker inspect --format '{{.State.Pid}}' adguardvpn-cli)"
           sudo nsenter --target "$pid" --net -- curl --disable --fail --silent --show-error \
             --proxy socks5h://127.0.0.1:14664 --noproxy '' \
@@ -190,7 +189,6 @@ jobs:
           docker exec adguardvpn-cli adguardvpn-cli logout
           docker stop --time 10 adguardvpn-cli
           docker rm --volumes adguardvpn-cli
-          wait "$adguard_exec_pid" || true
 
       - name: Build Cloudflare WARP image
         id: warp-cli_build
@@ -225,7 +223,6 @@ jobs:
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
-            --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
             --cap-add NET_ADMIN --cap-add NET_RAW \
             --sysctl net.ipv6.conf.all.disable_ipv6=0 \
             --sysctl net.ipv6.conf.default.disable_ipv6=0 \
@@ -233,8 +230,7 @@ jobs:
             --env CF_Access_Client_Id \
             --env CF_Access_Client_Secret \
             --entrypoint /bin/sh \
-            local/cloudflare-warp:latest -euxc 'exec sleep infinity'
-          docker exec warp-cli /bin/sh -euxc '
+            local/cloudflare-warp:latest -euxc '
               umask 077
               export LC_ALL=C
               xml_escape() {
@@ -247,6 +243,7 @@ jobs:
               CF_Access_Client_Secret="$(xml_escape "$CF_Access_Client_Secret")"
               mkdir --parents /var/lib/cloudflare-warp
               chmod 700 /var/lib/cloudflare-warp
+              rm -f /var/lib/cloudflare-warp/mdm.xml
               cat > /var/lib/cloudflare-warp/mdm.xml <<EOF
           <dict>
             <key>organization</key><string>$WARP_ORGANIZATION</string>
@@ -259,8 +256,8 @@ jobs:
           </dict>
           EOF
               chmod 600 /var/lib/cloudflare-warp/mdm.xml
+              exec /bin/warp-svc
             '
-          docker exec --detach warp-cli /bin/sh -euxc 'exec /bin/warp-svc > /proc/1/fd/1 2>/proc/1/fd/2'
           timeout 30s bash -c 'until docker exec warp-cli warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done'
           docker exec warp-cli warp-cli --accept-tos disconnect
           docker exec warp-cli warp-cli --accept-tos connect
@@ -288,21 +285,20 @@ jobs:
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
-            --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
             --cap-add NET_ADMIN --cap-add NET_RAW \
             --sysctl net.ipv6.conf.all.disable_ipv6=0 \
             --sysctl net.ipv6.conf.default.disable_ipv6=0 \
             --volume "$RUNNER_TEMP/mdm.xml:/tmp/mdm.xml:ro" \
             --entrypoint /bin/sh \
-            local/cloudflare-warp:latest -euxc 'exec sleep infinity'
-          docker exec warp-cli /bin/sh -euxc '
+            local/cloudflare-warp:latest -euxc '
               umask 077
               mkdir --parents /var/lib/cloudflare-warp
               chmod 700 /var/lib/cloudflare-warp
+              rm -f /var/lib/cloudflare-warp/mdm.xml
               cp /tmp/mdm.xml /var/lib/cloudflare-warp/mdm.xml
               chmod 600 /var/lib/cloudflare-warp/mdm.xml
+              exec /bin/warp-svc
             '
-          docker exec --detach warp-cli /bin/sh -euxc 'exec /bin/warp-svc > /proc/1/fd/1 2>/proc/1/fd/2'
           timeout 30s bash -c 'until docker exec warp-cli warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done'
           docker exec warp-cli warp-cli --accept-tos disconnect
           # docker exec warp-cli warp-cli --accept-tos connect
@@ -313,7 +309,6 @@ jobs:
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
-            --log-driver local --log-opt max-size=256k --log-opt max-file=2 \
             --volume "$RUNNER_TEMP/adguardvpn-cli.conf:/tmp/adguardvpn-cli.conf:ro" \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:release -euxc 'exec sleep infinity'
@@ -376,12 +371,8 @@ jobs:
             docker top adguardvpn-cli -eo pid,args |
               awk '$2 ~ /(^|\/)adguardvpn-cli$/ && $3 == "connect" {print $1}'
           }
-          warp_process_pid() {
-            docker top warp-cli -eo pid,comm | awk '$2 == "warp-svc" {print $1}'
-          }
           assert_pid() {
-            [[ "$warp_svc_pid" =~ ^[1-9][0-9]*$ ]] &&
-              [[ "$(warp_process_pid)" == "$warp_svc_pid" ]] &&
+            [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]] &&
               [[ "$adguard_pid" =~ ^[1-9][0-9]*$ ]] &&
               [[ "$(adguard_process_pid)" == "$adguard_pid" ]] &&
               [[ "$(docker inspect --format '{{.State.Pid}} {{.State.Running}}' warp-cli)" == "$warp_pid true" ]]
@@ -402,7 +393,8 @@ jobs:
             done
             net ss --tcp --info --numeric --processes
             echo "AdGuard connect PID: $adguard_pid"
-            grep --extended-regexp 'Outbound interface override:|VPNCORE pinger_handler:.*Using endpoint:|VPN_DNS_RESOLVER on_dns_updated:|VPNCORE raise_state:' "$adguard_log" |
+            docker logs --timestamps adguardvpn-cli 2>&1 |
+              grep --extended-regexp 'Outbound interface override:|VPNCORE pinger_handler:.*Using endpoint:|VPN_DNS_RESOLVER on_dns_updated:|VPNCORE raise_state:' |
               tail --lines=20 || true
           }
 
@@ -467,22 +459,23 @@ jobs:
           }
 
           warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli)"
-          warp_svc_pid="$(warp_process_pid)"
-          [[ "$warp_svc_pid" =~ ^[1-9][0-9]*$ ]]
+          [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]]
           trace_ip="$(timeout 15s getent ahostsv4 connectivity.cloudflareclient.com | awk 'NR == 1 {print $1; exit}')"
           [[ -n "$trace_ip" ]]
 
           warp_status Disconnected
           warp_https 'warp=off'
           echo 'WARP OFF: automatic outbound interface'
-          adguard_log="$RUNNER_TEMP/adguardvpn-cli-connect.log"
-          docker exec adguardvpn-cli adguardvpn-cli connect --location Dallas --no-fork --verbose > "$adguard_log" 2>&1 &
-          adguard_exec_pid=$!
+          docker exec --detach adguardvpn-cli /bin/sh -euxc '
+              exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
+            '
+          timeout --kill-after 3s 20m docker logs --follow --timestamps warp-cli &
+          timeout --kill-after 3s 20m docker logs --follow --timestamps adguardvpn-cli &
           deadline=$(( $(tick) + 60000 ))
           until adguard_pid="$(adguard_process_pid)" &&
             [[ "$adguard_pid" =~ ^[1-9][0-9]*$ ]] && adguard_https; do
-            if ! kill -0 "$adguard_exec_pid" 2>/dev/null || (( $(tick) >= deadline )); then
-              tail --lines=50 "$adguard_log"
+            if (( $(tick) >= deadline )); then
+              docker logs --tail 50 adguardvpn-cli
               exit 1
             fi
             sleep 1
@@ -594,7 +587,7 @@ jobs:
           }
 
           recovery_events() {
-            tail --lines="+$(($1 + 1))" "$adguard_log" |
+            docker logs --timestamps --since "$1" adguardvpn-cli 2>&1 |
               grep --extended-regexp 'VPNCORE raise_state:|VPNCORE pinger_handler:.*Using endpoint:|VPN_DNS_RESOLVER on_dns_updated:' |
               tail --lines=25 || true
           }
@@ -610,7 +603,7 @@ jobs:
           successful_hold=""
           for hold in 0 3; do
             echo "=== Assisted interface switch: ON hold $hold seconds ==="
-            log_start="$(wc -l < "$adguard_log")"
+            log_start="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
             on_rc=1
             if warp_transition connect Connected 'warp=(on|plus)'; then
               on_start="$transition_start"
@@ -664,7 +657,6 @@ jobs:
               docker exec adguardvpn-cli adguardvpn-cli logout || true
             fi
             docker rm --force --volumes adguardvpn-cli warp-cli
-            wait "$adguard_exec_pid" || true
             exit 1
           fi
           assert_pid
@@ -740,5 +732,4 @@ jobs:
           rm --force "$long_file" "$long_result"
           docker exec adguardvpn-cli adguardvpn-cli logout || { echo 'Logout failed; server-side session cleanup unconfirmed'; experiment_rc=1; }
           docker rm --force --volumes adguardvpn-cli warp-cli
-          wait "$adguard_exec_pid" || true
           exit "$experiment_rc"
