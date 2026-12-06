@@ -252,8 +252,6 @@ jobs:
           </dict>
           EOF
               chmod 600 /var/lib/cloudflare-warp/mdm.xml
-              unset WARP_ORGANIZATION CF_Access_Client_Id CF_Access_Client_Secret
-              set -x
               exec /bin/warp-svc
             '
           docker exec warp-cli warp-cli --accept-tos disconnect
