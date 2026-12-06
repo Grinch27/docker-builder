@@ -46,10 +46,10 @@ jobs:
     name: ubuntu-latest - runner-image
     runs-on: ubuntu-latest
     outputs:
-      RUNNER_IMAGE: ${{ steps.resolve-runner-image.outputs.RUNNER_IMAGE }}
+      RUNNER_IMAGE: ${{ steps.runner-image_resolve.outputs.RUNNER_IMAGE }}
     steps:
       - name: Resolve runner-image
-        id: resolve-runner-image
+        id: runner-image_resolve
         uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
 
   test:
@@ -76,12 +76,12 @@ jobs:
         print(f"{(value & 0x7fffffff) % 1000000:06d}")
     steps:
       - name: Checkout source
-        id: checkout
+        id: source_checkout
         uses: actions/checkout@main
 
       - name: Build AdGuard VPN CLI image
-        id: build_adguard
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        id: adguardvpn-cli_build
+        if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -98,8 +98,8 @@ jobs:
             application/adguardvpn-cli
 
       - name: Prepare and log in to AdGuard VPN
-        id: adguard_prepare
-        if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}
+        id: adguardvpn-cli_config
+        if: ${{ !cancelled() && steps.adguardvpn-cli_build.outcome == 'success' }}
         timeout-minutes: 10
         run: |
           umask 077
@@ -153,8 +153,8 @@ jobs:
           docker rm -v adguardvpn-cli
 
       - name: Connect AdGuard VPN (60s)
-        id: adguard_standalone
-        if: ${{ !cancelled() && steps.adguard_prepare.outcome == 'success' }}
+        id: adguardvpn-cli_test
+        if: ${{ !cancelled() && steps.adguardvpn-cli_config.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           test -s "$RUNNER_TEMP/adguardvpn-cli.conf"
@@ -187,8 +187,8 @@ jobs:
           docker rm -v adguardvpn-cli
 
       - name: Build Cloudflare WARP image
-        id: build_warp
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        id: warp-cli_build
+        if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
         run: |
           set -euo pipefail
           docker pull --platform linux/amd64 ubuntu:devel
@@ -204,8 +204,8 @@ jobs:
             application/cloudflare-warp
 
       - name: Test WARP standalone (60s)
-        id: warp_standalone
-        if: ${{ !cancelled() && steps.build_warp.outcome == 'success' }}
+        id: warp-cli_test
+        if: ${{ !cancelled() && steps.warp-cli_build.outcome == 'success' }}
         timeout-minutes: 5
         run: |
           docker run -d \
@@ -256,7 +256,8 @@ jobs:
           docker rm -fv warp-cli
 
       - name: Test AdGuard VPN with WARP
-        if: ${{ !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_standalone.outcome == 'success' }}
+        id: warp-cli_and_adguardvpn-cli_test
+        if: ${{ !cancelled() && steps.warp-cli_test.outcome == 'success' && steps.adguardvpn-cli_test.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -euo pipefail
