@@ -61,6 +61,7 @@ jobs:
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     timeout-minutes: 45
     env:
+      MAC_CONTAINER: "02:00:00:00:81:19"
       TOTP_PY: |
         import base64
         import hmac
@@ -82,14 +83,11 @@ jobs:
       - name: Build AdGuard VPN CLI image
         id: adguardvpn-cli_build
         if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           docker buildx build \
             --platform linux/amd64 \
             --pull \
-            --secret id=github_token,env=GITHUB_TOKEN \
             --load \
             --file application/adguardvpn-cli/release.Dockerfile \
             --build-arg base_image=alpine:edge \
@@ -107,7 +105,7 @@ jobs:
             --name adguardvpn-cli \
             --platform linux/amd64 \
             --network bridge \
-            --mac-address 02:00:00:00:81:19 \
+            --mac-address ${{ env.MAC_CONTAINER }} \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
@@ -162,7 +160,7 @@ jobs:
             --name adguardvpn-cli \
             --platform linux/amd64 \
             --network bridge \
-            --mac-address 02:00:00:00:81:19 \
+            --mac-address ${{ env.MAC_CONTAINER }} \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
@@ -314,7 +312,7 @@ jobs:
             --name warp-cli \
             --platform linux/amd64 \
             --network bridge \
-            --mac-address 02:00:00:00:81:19 \
+            --mac-address ${{ env.MAC_CONTAINER }} \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
