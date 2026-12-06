@@ -174,7 +174,12 @@ jobs:
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose
             '
           timeout --kill-after 3s 60s docker logs --follow --timestamps adguardvpn-cli || [[ $? == 124 ]]
-          pid="$(docker inspect --format '{{.State.Pid}}' adguardvpn-cli)"
+          read -r pid running exit_code <<< "$(docker inspect --format '{{.State.Pid}} {{.State.Running}} {{.State.ExitCode}}' adguardvpn-cli)"
+          if [[ "$running" != true || "$pid" == 0 ]]; then
+            echo "AdGuard standalone exited before SOCKS verification: pid=$pid exit=$exit_code"
+            docker rm --volumes adguardvpn-cli
+            exit 1
+          fi
           sudo nsenter --target "$pid" --net -- curl --disable --fail --silent --show-error \
             --proxy socks5h://127.0.0.1:14664 --noproxy '' \
             --connect-timeout 5 --max-time 20 --output /dev/null \
@@ -419,31 +424,63 @@ jobs:
           }
 
           verify_warp_path() {
-            local endpoint selected capture capture_pid route
-            selected="$(docker logs adguardvpn-cli 2>&1 | grep 'VPNCORE pinger_handler:.*Using endpoint:' | tail --lines=1)" || return 1
-            endpoint="$(printf '%s\n' "$selected" | sed --quiet --regexp-extended 's/.*address=\[?([^], ]+)\]?:443,.*/\1/p')"
-            [[ -n "$endpoint" ]] || return 1
-            echo "Selected AdGuard endpoint: $endpoint"
-            route="$(net ip route get "$endpoint")" || return 1
-            printf '%s\n' "$route"
-            net ss --tcp --numeric
-            # Observe actual AdGuard endpoint packets on the WARP interface.
-            # tcpdump is a runner tool, not an image dependency.
-            command -v tcpdump >/dev/null || { echo 'Automatic path unverified: runner tcpdump missing'; return 1; }
+            local addresses filter capture capture_pid capture_rc=0
+            assert_pid || return 1
+            adguard_https || return 1
+            addresses="$(net ip -json address show dev CloudflareWARP)" || return 1
+            # Use current established TCP tuples owned by AdGuard, with a local
+            # address assigned to the WARP interface. Historical logs can rotate.
+            filter="$(net ss --tcp --numeric --processes --no-header | python3 -c '
+          import ipaddress
+          import json
+          import re
+          import sys
+          pid = sys.argv[1]
+          addresses = {
+              ipaddress.ip_address(a["local"])
+              for link in json.loads(sys.argv[2])
+              for a in link.get("addr_info", [])
+              if a["scope"] != "link"
+          }
+          def endpoint(value):
+              host, port = value.rsplit(":", 1)
+              ip = ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
+              return getattr(ip, "ipv4_mapped", None) or ip, int(port)
+          filters = set()
+          for line in sys.stdin:
+              fields = line.split(maxsplit=5)
+              if len(fields) != 6 or fields[0] != "ESTAB":
+                  continue
+              if not re.search(r"\bpid=" + re.escape(pid) + r"(?=[,)])", fields[5]):
+                  continue
+              try:
+                  local, local_port = endpoint(fields[3])
+                  remote, remote_port = endpoint(fields[4])
+              except ValueError:
+                  continue
+              if local in addresses and remote_port == 443:
+                  filters.add(f"(src host {local} and src port {local_port} and dst host {remote} and dst port {remote_port})")
+          if not filters:
+              sys.exit("No established AdGuard TCP socket with a WARP source address")
+          print("tcp and (" + " or ".join(sorted(filters)) + ")")
+          ' "$adguard_pid" "$addresses")" || return 1
+            echo "Active AdGuard WARP socket filter: $filter"
+            command -v tcpdump >/dev/null || { echo 'WARP path unverified: runner tcpdump missing'; return 1; }
             capture="$RUNNER_TEMP/warp-endpoint-packet.txt"
             timeout 10s sudo nsenter --target "$adguard_pid" --net -- \
-              tcpdump -nn -i CloudflareWARP -c 1 "tcp and dst host $endpoint and dst port 443" > "$capture" 2>&1 &
+              tcpdump -nn -i CloudflareWARP -c 1 "$filter" > "$capture" 2>&1 &
             capture_pid=$!
             sleep 1
             if ! adguard_https; then
               wait "$capture_pid" || true
+              cat "$capture"
               return 1
             fi
-            local capture_rc=0
             wait "$capture_pid" || capture_rc=$?
             cat "$capture"
             [[ "$capture_rc" == 0 ]] || return 1
-            echo 'AdGuard endpoint traffic observed on CloudflareWARP'
+            assert_pid || return 1
+            echo 'AdGuard active socket traffic observed on CloudflareWARP'
           }
 
           warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli)"
@@ -513,7 +550,8 @@ jobs:
           # Run 47541643878 proved that changing the override creates a new
           # working socket without replacing either PID. Do not repeat the
           # 30-second unbound failure or assume the old socket survives.
-          # Three seconds is a candidate observation window, not a restart gate.
+          # Candidate windows: WARP readiness 3s, assisted ON 10s, OFF 12s.
+          # Retain a bounded 30s observation to distinguish late recovery from failure.
           warp_transition() {
             local operation="$1" expected="$2" trace="$3" deadline wall t1 event
             wall="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
@@ -562,7 +600,7 @@ jobs:
           }
 
           measure_socks() {
-            local label="$1" origin="$2" since="$3" deadline result first confirmed
+            local label="$1" origin="$2" since="$3" window_ms="$4" deadline result first confirmed
             deadline=$((origin + 30000))
             while (( $(tick) < deadline )); do
               assert_pid || return 1
@@ -575,7 +613,7 @@ jobs:
               ' "$samples")"
               if [[ -n "$result" ]]; then
                 read -r first confirmed <<< "$result"
-                echo "$label origin_ms=$origin eligible_since_ms=$since first_ms=$((first-origin)) confirmed_ms=$((confirmed-origin)) first_within_3s=$((first-origin <= 3000)) confirmed_within_3s=$((confirmed-origin <= 3000))"
+                echo "$label origin_ms=$origin eligible_since_ms=$since first_ms=$((first-origin)) confirmed_ms=$((confirmed-origin)) window_ms=$window_ms first_within_window=$((first-origin <= window_ms)) confirmed_within_window=$((confirmed-origin <= window_ms))"
                 socks_first="$first"
                 socks_confirmed="$confirmed"
                 return 0
@@ -597,28 +635,11 @@ jobs:
           trap 'kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true; cat "$samples"' EXIT
           sleep 3
 
-          # Historical unbound ON failure is already confirmed. Measure short
-          # downgrade windows at different elapsed times, with actual native
-          # recovery events logged rather than assuming the phase from sleep.
+          # Prior runs measured unbound failure and five recovery offsets.
+          # Retain only immediate and 3s assisted switches for the candidate budgets.
           experiment_rc=0
-          for hold in 3 6; do
-            echo "=== Automatic downgrade control: ON hold $hold seconds ==="
-            wall="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
-            warp_transition connect Connected 'warp=(on|plus)' || { experiment_rc=1; break; }
-            on_ready="$warp_ready"
-            sleep "$hold"
-            echo "automatic downgrade elapsed_since_ON_ms=$(( $(tick)-on_ready ))"
-            warp_transition disconnect Disconnected 'warp=off' || { experiment_rc=1; break; }
-            measure_socks "automatic_OFF_hold_$hold" "$transition_start" "$warp_ready" || { experiment_rc=1; break; }
-            recovery_events "$wall"
-            adguard_https || { experiment_rc=1; break; }
-          done
-
-          # Evaluate live binding at three different offsets from actual WARP
-          # readiness; record first success and confirmed recovery separately.
-          # Let slow transitions finish for measurement, without restarting.
           if [[ "$experiment_rc" == 0 ]]; then
-            for hold in 0 3 6; do
+            for hold in 0 3; do
               echo "=== Assisted interface switch: ON hold $hold seconds ==="
               wall="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
               warp_transition connect Connected 'warp=(on|plus)' || { experiment_rc=1; break; }
@@ -630,7 +651,7 @@ jobs:
               on_rc=0
               if set_binding CloudflareWARP; then
                 bind_done="$(tick)"
-                measure_socks "assisted_ON_hold_$hold" "$bind_start" "$bind_done" || on_rc=1
+                measure_socks "assisted_ON_hold_$hold" "$bind_start" "$bind_done" 10000 || on_rc=1
                 if [[ "$on_rc" == 0 ]]; then
                   echo "assisted_ON_end_to_end_first_ms=$((socks_first-on_start)) confirmed_ms=$((socks_confirmed-on_start))"
                   snapshot "Assisted ON hold $hold"
@@ -645,7 +666,7 @@ jobs:
               off_rc=0
               if assert_pid && set_binding "" &&
                 warp_transition disconnect Disconnected 'warp=off'; then
-                measure_socks "assisted_OFF_hold_$hold" "$off_start" "$warp_ready" || off_rc=1
+                measure_socks "assisted_OFF_hold_$hold" "$off_start" "$warp_ready" 12000 || off_rc=1
                 snapshot "Assisted OFF hold $hold"
               else
                 off_rc=1
@@ -674,16 +695,19 @@ jobs:
             exit 1
           fi
           assert_pid
-          echo 'All assisted switches restored SOCKS with original PIDs (3s results reported separately)'
+          echo 'All assisted switches restored SOCKS with original PIDs (candidate window results reported separately)'
 
           # Performance is gated by actual assisted routing and recovery,
           # not by the already-disproved automatic ON hypothesis.
           throughput() {
             echo "=== $1 throughput ==="
             for attempt in {1..3}; do
-              socks --connect-timeout 5 --max-time 30 --output /dev/null \
+              local result
+              result="$(socks --connect-timeout 5 --max-time 30 --output /dev/null \
                 --write-out 'code=%{http_code} bytes=%{size_download} speed_Bps=%{speed_download} ttfb_s=%{time_starttransfer} total_s=%{time_total}\n' \
-                'https://speed.cloudflare.com/__down?bytes=5000000'
+                'https://speed.cloudflare.com/__down?bytes=5000000')" || return 1
+              printf '%s\n' "$result"
+              [[ "$result" == "code=200 bytes=5000000 "* ]] || return 1
             done
             net ss --tcp --info --numeric
           }
@@ -706,8 +730,14 @@ jobs:
             set_binding CloudflareWARP
             long_rc=0
             wait "$long_pid" || long_rc=$?
-            echo "Long transfer across OFF -> ON: rc=$long_rc bytes=$(stat --format %s "$long_file")"
+            long_bytes="$(stat --format %s "$long_file")"
+            echo "Long transfer across OFF -> ON: rc=$long_rc bytes=$long_bytes"
             cat "$long_result"
+            if [[ "$long_rc" == 0 && "$long_bytes" == 2000000 ]] && grep --quiet --fixed-strings "code=200 bytes=2000000 " "$long_result"; then
+              echo "Long transfer result=PASS"
+            else
+              echo "Long transfer result=FAIL"
+            fi
           else
             wait "$long_pid" || true
             echo 'Long transfer not established before switch; result inconclusive'
