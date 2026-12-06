@@ -175,12 +175,7 @@ jobs:
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose
             '
           timeout --kill-after 3s 60s docker logs --follow --timestamps adguardvpn-cli || [[ $? == 124 ]]
-          read -r pid running exit_code <<< "$(docker inspect --format '{{.State.Pid}} {{.State.Running}} {{.State.ExitCode}}' adguardvpn-cli)"
-          if [[ "$running" != true || "$pid" == 0 ]]; then
-            echo "AdGuard standalone exited before SOCKS verification: pid=$pid exit=$exit_code"
-            docker rm --volumes adguardvpn-cli
-            exit 1
-          fi
+          pid="$(docker inspect --format '{{.State.Pid}}' adguardvpn-cli)"
           sudo nsenter --target "$pid" --net -- curl --disable --fail --silent --show-error \
             --proxy socks5h://127.0.0.1:14664 --noproxy '' \
             --connect-timeout 5 --max-time 20 --output /dev/null \
