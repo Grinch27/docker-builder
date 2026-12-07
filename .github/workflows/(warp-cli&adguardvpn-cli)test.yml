@@ -79,11 +79,27 @@ jobs:
         if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
         run: |
           set -euo pipefail
-          docker buildx build \
+          # Requirements: isolate anonymous version discovery to this test build.
+          # Risk: upstream metadata or the shared Dockerfile layout may change.
+          dockerfile="$(sed -f /dev/stdin application/adguardvpn-cli/release.Dockerfile <<'SED'
+          s/^RUN --mount=type=secret,id=github_token,required=false /RUN /
+          /^    # https:\/\/api\.github\.com\/repos\/AdguardTeam\/AdGuardVPNCLI\/tags$/,/^    && if \[ "${tag_target}" = beta \]/c\
+              \&\& tag_download=$(set -o pipefail; curl -fsSL "https://raw.githubusercontent.com/AdguardTeam/AdGuardVPNCLI/master/scripts/${tag_target}/badge.json" | jq -er '.message | strings') \\\
+              \&\& test -n "${tag_download}" \\\
+              \&\& asset_version=${tag_download#v} \\
+          s|curl -fsSL \${URL_download} -o \${FILE_download}|curl -fsSL "${URL_download}" -o "${FILE_download}"|
+          SED
+          )"
+          grep -Fq '/badge.json' <<< "$dockerfile"
+          if grep -Eq 'github_token|api\.github\.com|adguard-github\.curlrc' <<< "$dockerfile"; then
+            echo 'Unexpected AdGuard Dockerfile layout' >&2
+            exit 1
+          fi
+          printf '%s\n' "$dockerfile" | docker buildx build \
             --platform linux/amd64 \
             --pull \
             --load \
-            --file application/adguardvpn-cli/release.Dockerfile \
+            --file - \
             --build-arg base_image=alpine:edge \
             --build-arg build_arg=update_channel=release \
             --tag local/adguardvpn-cli:release \
