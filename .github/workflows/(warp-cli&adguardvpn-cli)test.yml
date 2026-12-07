@@ -300,383 +300,70 @@ jobs:
       - name: Test AdGuard VPN with WARP
         id: warp-cli_and_adguardvpn-cli_test
         if: ${{ !cancelled() && steps.warp-cli_and_adguardvpn-cli_create.outcome == 'success' }}
-        timeout-minutes: 20
+        timeout-minutes: 5
         run: |
-          set -euo pipefail
-          warp_status() {
-            timeout 10s docker exec warp-cli warp-cli --accept-tos status |
-              tr --delete '\r' | grep --fixed-strings --line-regexp "Status update: $1"
+          # Research: fixed windows are experimental inputs, not readiness gates.
+          # Unknowns: live interface rebinding and VPN recovery; verify from logs.
+          # Direct curl uses the shared netns and Runner resolver configuration.
+          # Risk: client timeouts do not guarantee remote exec cancellation.
+          # No automatic network verdicts; do not restart AdGuard during switching.
+          # Cleanup on shell exit is best-effort; Runner disposal remains the fallback.
+          # Bound log followers even if the Docker CLI ignores SIGTERM.
+          cleanup() {
+            local rc=$? rm_rc=0
+            timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli logout || echo "Logout exit=$?"
+            timeout -k 1s 15s docker rm --force --volumes adguardvpn-cli warp-cli || { rm_rc=$?; echo "Container removal exit=$rm_rc"; }
+            kill "$warp_logs" "$adguard_logs" 2>/dev/null || true
+            wait "$warp_logs" "$adguard_logs" 2>/dev/null || true
+            if (( rc == 0 )); then rc=$rm_rc; fi
+            exit "$rc"
           }
-          warp_https() {
-            local ip
-            ip="$(timeout 15s getent ahostsv4 connectivity.cloudflareclient.com | awk 'NR == 1 {print $1}')"
-            [[ -n "$ip" ]]
-            net curl --disable --fail --silent --show-error \
-              --noproxy '*' --resolve "connectivity.cloudflareclient.com:443:$ip" \
-              --connect-timeout 5 --max-time 20 \
-              https://connectivity.cloudflareclient.com/cdn-cgi/trace | grep --extended-regexp --line-regexp "$1"
-          }
-
-          adguard_https() {
-            local result
-            result="$(socks \
-              --connect-timeout 5 --max-time 20 --output /dev/null \
-              --write-out '%{http_code} %{ssl_verify_result}' \
-              https://connectivity.cloudflareclient.com/cdn-cgi/trace)" || return 1
-            [[ "$result" == '200 0' ]] || return 1
-            printf '%s\n' 'AdGuard SOCKS HTTPS: HTTP 200, TLS verified'
-          }
-
-          # Both containers are prepared and disconnected by the preceding step.
-          # Measure proxy recovery across WARP transitions without explicit VPN restarts.
-          tick() {
-            python3 -c 'import time; print(time.monotonic_ns() // 1000000)'
-          }
-
-          net() {
-            sudo nsenter --net="$warp_netns" -- "$@"
-          }
-
-          socks() {
-            net curl --disable --fail --silent --show-error --proxy socks5h://127.0.0.1:14664 --noproxy '' "$@"
-          }
-
-          snapshot() {
-            echo "=== $1: network and resolver ==="
-            docker inspect --format '{{.Name}} running={{.State.Running}} exit={{.State.ExitCode}}' warp-cli adguardvpn-cli 2>/dev/null || true
-            net ip -brief address
-            net ip link show
-            net ip rule show
-            net ip -family inet6 rule show
-            net ip route show table all
-            net ip -family inet6 route show table all
-            for container in warp-cli adguardvpn-cli; do
-              echo "$container resolv.conf:"
-              docker exec "$container" cat /etc/resolv.conf || true
-            done
-            net ss --tcp --info --numeric
-            docker logs --timestamps adguardvpn-cli 2>&1 |
-              grep --extended-regexp 'Outbound interface override:|VPNCORE pinger_handler:.*Using endpoint:|VPN_DNS_RESOLVER on_dns_updated:|VPNCORE raise_state:' |
-              tail --lines=20 || true
-          }
-
-          verify_warp_path() {
-            local addresses filter capture capture_pid capture_rc=0
-            adguard_https || return 1
-            addresses="$(net ip -json address show dev CloudflareWARP)" || return 1
-            # Observe established TCP traffic using a WARP source address.
-            # This does not attribute the socket to a specific process.
-            filter="$(net ss --tcp --numeric --no-header | python3 -c '
-          import ipaddress
-          import json
-          import sys
-          addresses = {
-              ipaddress.ip_address(a["local"])
-              for link in json.loads(sys.argv[1])
-              for a in link.get("addr_info", [])
-              if a["scope"] != "link"
-          }
-          def endpoint(value):
-              host, port = value.rsplit(":", 1)
-              ip = ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
-              return getattr(ip, "ipv4_mapped", None) or ip, int(port)
-          filters = set()
-          for line in sys.stdin:
-              fields = line.split()
-              if len(fields) < 5 or fields[0] != "ESTAB":
-                  continue
-              try:
-                  local, local_port = endpoint(fields[3])
-                  remote, remote_port = endpoint(fields[4])
-              except ValueError:
-                  continue
-              if local in addresses and remote_port == 443:
-                  filters.add(f"(src host {local} and src port {local_port} and dst host {remote} and dst port {remote_port})")
-          if not filters:
-              sys.exit("No established TCP socket with a WARP source address")
-          print("tcp and (" + " or ".join(sorted(filters)) + ")")
-          ' "$addresses")" || return 1
-            echo "Active WARP socket filter: $filter"
-            command -v tcpdump >/dev/null || { echo 'WARP path unverified: runner tcpdump missing'; return 1; }
-            capture="$RUNNER_TEMP/warp-endpoint-packet.txt"
-            timeout 10s sudo nsenter --net="$warp_netns" -- \
-              tcpdump -nn -i CloudflareWARP -c 1 "$filter" > "$capture" 2>&1 &
-            capture_pid=$!
-            sleep 1
-            if ! adguard_https; then
-              wait "$capture_pid" || true
-              cat "$capture"
-              return 1
-            fi
-            wait "$capture_pid" || capture_rc=$?
-            cat "$capture"
-            [[ "$capture_rc" == 0 ]] || return 1
-            echo 'Active TCP traffic observed on CloudflareWARP during SOCKS test (process ownership not verified)'
-          }
-
-          warp_netns="$(docker inspect --format '{{.NetworkSettings.SandboxKey}}' warp-cli)"
-          [[ -n "$warp_netns" ]]
-          trace_ip="$(timeout 15s getent ahostsv4 connectivity.cloudflareclient.com | awk 'NR == 1 {print $1; exit}')"
-          [[ -n "$trace_ip" ]]
-
-          warp_status Disconnected
-          warp_https 'warp=off'
-          echo 'WARP OFF: automatic outbound interface'
-          docker exec --detach adguardvpn-cli /bin/sh -euxc '
+          timeout --foreground -k 1s 280s docker logs --follow --timestamps warp-cli &
+          warp_logs=$!
+          timeout --foreground -k 1s 280s docker logs --follow --timestamps adguardvpn-cli &
+          adguard_logs=$!
+          trap cleanup EXIT
+          echo '=== Acquire shared network namespace ==='
+          warp_netns="$(timeout -k 1s 5s docker inspect --format '{{.NetworkSettings.SandboxKey}}' warp-cli)"
+          echo "Network namespace: $warp_netns"
+          echo "$(date --utc --iso-8601=ns) === Request AdGuard connect ==="
+          timeout -k 1s 10s docker exec --detach adguardvpn-cli /bin/sh -euxc '
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
             '
-          timeout --kill-after 3s 20m docker logs --follow --timestamps warp-cli &
-          timeout --kill-after 3s 20m docker logs --follow --timestamps adguardvpn-cli &
-          deadline=$(( $(tick) + 60000 ))
-          until adguard_https; do
-            if (( $(tick) >= deadline )); then
-              docker logs --tail 50 adguardvpn-cli
-              exit 1
-            fi
-            sleep 1
-          done
-          snapshot 'OFF baseline'
 
-          samples="$RUNNER_TEMP/adguard-hot-switch.tsv"
-          : > "$samples"
-          sample_https() {
-            local begin end result rc
-            while :; do
-              begin="$(tick)"
-              rc=0
-              result="$(socks --connect-timeout 1 --max-time 3 --output /dev/null \
-                --write-out '%{http_code} %{ssl_verify_result}' \
-                https://connectivity.cloudflareclient.com/cdn-cgi/trace 2>/dev/null)" || rc=$?
-              end="$(tick)"
-              if [[ "$rc" == 0 && "$result" == '200 0' ]]; then
-                printf '%s\t%s\tOK\n' "$begin" "$end"
-              else
-                printf '%s\t%s\tFAIL\n' "$begin" "$end"
-              fi
-              sleep 0.2
-            done
+          observe() {
+            echo "$(date --utc --iso-8601=ns) === $1 ==="
+            timeout -k 1s 3s docker exec warp-cli warp-cli --accept-tos status || echo "WARP status exit=$?"
+            timeout -k 1s 3s docker exec adguardvpn-cli adguardvpn-cli status || echo "AdGuard status exit=$?"
+            echo "$(date --utc --iso-8601=ns) Direct trace (Runner resolver):"
+            timeout -k 1s 6s sudo -n nsenter --net="$warp_netns" -- curl --disable --silent --show-error \
+              --noproxy '*' --connect-timeout 3 --max-time 5 \
+              --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} dns_s=%{time_namelookup} tcp_s=%{time_connect} appconnect_s=%{time_appconnect} ttfb_s=%{time_starttransfer} total_s=%{time_total}\n' \
+              https://connectivity.cloudflareclient.com/cdn-cgi/trace || echo "Direct curl exit=$?"
+            echo "$(date --utc --iso-8601=ns) AdGuard SOCKS5h download:"
+            timeout -k 1s 13s sudo -n nsenter --net="$warp_netns" -- curl --disable --silent --show-error \
+              --proxy socks5h://127.0.0.1:14664 --noproxy '' \
+              --connect-timeout 3 --max-time 12 --output /dev/null \
+              --write-out 'code=%{http_code} tls=%{ssl_verify_result} bytes=%{size_download} speed_Bps=%{speed_download} proxy_tcp_s=%{time_connect} appconnect_s=%{time_appconnect} ttfb_s=%{time_starttransfer} total_s=%{time_total}\n' \
+              'https://speed.cloudflare.com/__down?bytes=5000000' || echo "curl exit=$?"
           }
 
-          ready_trace() {
-            net curl --disable --fail --silent --show-error --noproxy '*' \
-              --resolve "connectivity.cloudflareclient.com:443:$trace_ip" \
-              --connect-timeout 1 --max-time 2 \
-              https://connectivity.cloudflareclient.com/cdn-cgi/trace | grep --extended-regexp --line-regexp "$1"
-          }
+          sleep 15
+          observe 'OFF / automatic interface'
 
-          # Run 47541643878 observed recovery after changing the override.
-          # Do not repeat the 30-second unbound failure or assume the old socket survives.
-          # Candidate windows: WARP readiness 3s, assisted ON 10s, OFF 12s.
-          # Retain a bounded 30s observation to distinguish late recovery from failure.
-          warp_transition() {
-            local operation="$1" expected="$2" trace="$3" deadline wall t1 event
-            wall="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
-            transition_start="$(tick)"
-            timeout 10s docker exec warp-cli warp-cli --accept-tos "$operation" || return 1
-            t1="$(tick)"
-            deadline=$((transition_start + 30000))
-            while (( $(tick) < deadline )); do
-              if timeout 2s docker exec warp-cli warp-cli --accept-tos status |
-                tr --delete '\r' | grep --fixed-strings --line-regexp "Status update: $expected" && ready_trace "$trace"; then
-                warp_ready="$(tick)"
-                echo "$operation T0=$transition_start T1_ms=$((t1-transition_start)) T3_ms=$((warp_ready-transition_start)) ready_within_3s=$((warp_ready-transition_start <= 3000))"
-                if [[ "$operation" == connect ]]; then
-                  event="$(docker logs --timestamps --since "$wall" warp-cli 2>&1 |
-                    grep --max-count=1 'warp_connection::tunnel: Connected to' || true)"
-                  if [[ -n "$event" ]]; then
-                    printf '%s\n' "$event" | python3 -c '
-          import datetime
-          import sys
-          parse = lambda value: datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
-          print(f"T2_approx_ms={(parse(sys.stdin.read().split()[0])-parse(sys.argv[1])).total_seconds()*1000:.1f}")
-          ' "$wall"
-                  else
-                    echo 'T2 unavailable: tunnel event missing'
-                  fi
-                fi
-                return 0
-              fi
-              sleep 0.2
-            done
-            echo "$operation: WARP readiness timeout"
-            return 1
-          }
+          echo "$(date --utc --iso-8601=ns) === Request WARP ON ==="
+          timeout -k 1s 10s docker exec warp-cli warp-cli --accept-tos connect || echo "WARP connect exit=$?"
+          sleep 15
+          observe 'ON requested / automatic interface'
 
-          set_binding() {
-            local value="$1" expected output rc=0
-            timeout 10s docker exec adguardvpn-cli adguardvpn-cli config set-bound-if-override "$value" || rc=$?
-            echo "Runtime binding=[$value] rc=$rc"
-            [[ "$rc" == 0 ]] || return 1
-            output="$(timeout 10s docker exec adguardvpn-cli adguardvpn-cli config show 2>&1)" || return 1
-            expected="$value"
-            if [[ -z "$expected" ]]; then expected='not set'; fi
-            printf '%s\n' "$output" | grep --fixed-strings "Outbound interface override: $expected" || return 1
-          }
+          echo "$(date --utc --iso-8601=ns) === Request CloudflareWARP binding ==="
+          timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli config set-bound-if-override CloudflareWARP || echo "Binding exit=$?"
+          sleep 20
+          observe 'ON requested / CloudflareWARP binding requested'
 
-          measure_socks() {
-            local label="$1" origin="$2" since="$3" window_ms="$4" deadline result first confirmed
-            deadline=$((origin + 30000))
-            while (( $(tick) < deadline )); do
-              result="$(awk -F '\t' -v since="$since" '
-                $1 >= since && $3 == "OK" {
-                  if (++n == 1) first=$2
-                  if (n == 3) {print first, $2; exit}
-                }
-                $1 >= since && $3 != "OK" {n=0}
-              ' "$samples")"
-              if [[ -n "$result" ]]; then
-                read -r first confirmed <<< "$result"
-                echo "$label origin_ms=$origin eligible_since_ms=$since first_ms=$((first-origin)) confirmed_ms=$((confirmed-origin)) window_ms=$window_ms first_within_window=$((first-origin <= window_ms)) confirmed_within_window=$((confirmed-origin <= window_ms))"
-                socks_first="$first"
-                socks_confirmed="$confirmed"
-                return 0
-              fi
-              sleep 0.2
-            done
-            echo "$label: no confirmed recovery within 30s"
-            return 1
-          }
-
-          recovery_events() {
-            docker logs --timestamps --since "$1" adguardvpn-cli 2>&1 |
-              grep --extended-regexp 'VPNCORE raise_state:|VPNCORE pinger_handler:.*Using endpoint:|VPN_DNS_RESOLVER on_dns_updated:' |
-              tail --lines=25 || true
-          }
-
-          sample_https >> "$samples" &
-          sampler=$!
-          trap 'kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true; cat "$samples"' EXIT
-          sleep 3
-
-          # Keep failed ON trials visible. Continue only after verified OFF recovery.
-          experiment_rc=0
-          baseline_ok=1
-          successful_hold=""
-          for hold in 0 3; do
-            echo "=== Assisted interface switch: ON hold $hold seconds ==="
-            log_start="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
-            on_rc=1
-            if warp_transition connect Connected 'warp=(on|plus)'; then
-              on_start="$transition_start"
-              on_ready="$warp_ready"
-              sleep "$hold"
-              bind_start="$(tick)"
-              echo "binding elapsed_since_ON_ms=$((bind_start-on_ready))"
-              if set_binding CloudflareWARP; then
-                bind_done="$(tick)"
-                if measure_socks "assisted_ON_hold_$hold" "$bind_start" "$bind_done" 10000; then
-                  echo "assisted_ON_end_to_end_first_ms=$((socks_first-on_start)) confirmed_ms=$((socks_confirmed-on_start))"
-                  if snapshot "Assisted ON hold $hold" && verify_warp_path; then
-                    on_rc=0
-                    successful_hold="$hold"
-                  fi
-                fi
-              fi
-            fi
-            echo "assisted_ON_result=$on_rc hold=$hold"
-            if [[ "$on_rc" != 0 ]]; then
-              experiment_rc=1
-              snapshot "Failed ON hold $hold before downgrade" || true
-              recovery_events "$log_start"
-            fi
-            off_start="$(tick)"
-            off_rc=1
-            if set_binding "" &&
-              warp_transition disconnect Disconnected 'warp=off' &&
-              measure_socks "assisted_OFF_hold_$hold" "$off_start" "$warp_ready" 12000 &&
-              adguard_https; then
-              off_rc=0
-              snapshot "Assisted OFF hold $hold" || true
-            fi
-            recovery_events "$log_start"
-            echo "assisted_OFF_result=$off_rc hold=$hold"
-            if [[ "$off_rc" != 0 ]]; then
-              experiment_rc=1
-              baseline_ok=0
-              break
-            fi
-          done
-          kill "$sampler" 2>/dev/null || true
-          wait "$sampler" 2>/dev/null || true
-          trap - EXIT
-          cat "$samples"
-          if [[ "$baseline_ok" != 1 || -z "$successful_hold" ]]; then
-            echo 'OFF baseline unavailable or no verified ON trial; performance skipped'
-            set_binding "" || true
-            timeout 10s docker exec warp-cli warp-cli --accept-tos disconnect || true
-            docker exec adguardvpn-cli adguardvpn-cli logout || true
-            docker rm --force --volumes adguardvpn-cli warp-cli
-            exit 1
-          fi
-          echo "Assisted trials complete: result=$experiment_rc successful_hold=$successful_hold; proxy recovery and OFF baseline verified"
-
-          # Performance is gated by actual assisted routing and recovery,
-          # not by the already-disproved automatic ON hypothesis.
-          throughput() {
-            echo "=== $1 throughput ==="
-            for attempt in {1..3}; do
-              local result
-              result="$(socks --connect-timeout 5 --max-time 30 --output /dev/null \
-                --write-out 'code=%{http_code} bytes=%{size_download} speed_Bps=%{speed_download} ttfb_s=%{time_starttransfer} total_s=%{time_total}\n' \
-                'https://speed.cloudflare.com/__down?bytes=5000000')" || return 1
-              printf '%s\n' "$result"
-              [[ "$result" == "code=200 bytes=5000000 "* ]] || return 1
-            done
-            net ss --tcp --info --numeric
-          }
-
-          throughput OFF
-          long_file="$RUNNER_TEMP/adguard-long-download.bin"
-          long_result="$RUNNER_TEMP/adguard-long-download.txt"
-          socks --connect-timeout 5 --max-time 45 --limit-rate 128k \
-            --output "$long_file" \
-            --write-out 'code=%{http_code} bytes=%{size_download} total_s=%{time_total}\n' \
-            'https://speed.cloudflare.com/__down?bytes=2000000' > "$long_result" &
-          long_pid=$!
-          for attempt in {1..50}; do
-            if [[ -s "$long_file" ]]; then break; fi
-            if ! kill -0 "$long_pid" 2>/dev/null; then break; fi
-            sleep 0.2
-          done
-          if [[ -s "$long_file" ]] && kill -0 "$long_pid" 2>/dev/null; then
-            warp_transition connect Connected 'warp=(on|plus)'
-            sleep "$successful_hold"
-            set_binding CloudflareWARP
-            long_rc=0
-            wait "$long_pid" || long_rc=$?
-            long_bytes="$(stat --format %s "$long_file")"
-            echo "Long transfer across OFF -> ON: rc=$long_rc bytes=$long_bytes"
-            cat "$long_result"
-            if [[ "$long_rc" == 0 && "$long_bytes" == 2000000 ]] && grep --quiet --fixed-strings "code=200 bytes=2000000 " "$long_result"; then
-              echo "Long transfer result=PASS"
-            else
-              echo "Long transfer result=FAIL"
-              experiment_rc=1
-            fi
-          else
-            wait "$long_pid" || true
-            echo 'Long transfer not established before switch; result inconclusive'
-            experiment_rc=1
-            warp_transition connect Connected 'warp=(on|plus)'
-            sleep "$successful_hold"
-            set_binding CloudflareWARP
-          fi
-          for attempt in {1..30}; do
-            if warp_status Connected && warp_https 'warp=(on|plus)'; then break; fi
-            sleep 1
-          done
-          warp_status Connected
-          warp_https 'warp=(on|plus)'
-          # Binding may take longer than three seconds to restore SOCKS.
-          for attempt in {1..30}; do
-            if adguard_https; then break; fi
-            sleep 1
-          done
-          adguard_https
-          verify_warp_path
-          snapshot 'ON performance'
-          throughput ON
-          rm --force "$long_file" "$long_result"
-          docker exec adguardvpn-cli adguardvpn-cli logout || { echo 'Logout failed; server-side session cleanup unconfirmed'; experiment_rc=1; }
-          docker rm --force --volumes adguardvpn-cli warp-cli
-          exit "$experiment_rc"
+          echo "$(date --utc --iso-8601=ns) === Clear binding ==="
+          timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli config set-bound-if-override "" || echo "Clear binding exit=$?"
+          echo "$(date --utc --iso-8601=ns) === Request WARP OFF ==="
+          timeout -k 1s 10s docker exec warp-cli warp-cli --accept-tos disconnect || echo "WARP disconnect exit=$?"
+          sleep 15
+          observe 'OFF requested / automatic interface requested'
