@@ -295,91 +295,159 @@ jobs:
             '
           timeout 30s bash -c 'until docker exec warp-cli warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done'
           docker exec warp-cli warp-cli --accept-tos disconnect
-          # docker exec warp-cli warp-cli --accept-tos connect
-          docker run --detach \
-            --name adguardvpn-cli \
-            --platform linux/amd64 \
-            --network container:warp-cli \
-            --cap-drop ALL \
-            --security-opt no-new-privileges:true \
-            --device /dev/net/tun:/dev/net/tun \
-            --volume "$RUNNER_TEMP/adguardvpn-cli.conf:/tmp/adguardvpn-cli.conf:ro" \
-            --entrypoint /bin/sh \
-            local/adguardvpn-cli:release -euxc 'exec sleep infinity'
-          docker exec adguardvpn-cli /bin/sh -euxc '
+
+      - name: Test AdGuard VPN with WARP
+        id: warp-cli_and_adguardvpn-cli_test
+        if: ${{ !cancelled() && steps.warp-cli_and_adguardvpn-cli_create.outcome == 'success' }}
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          # Research: 12 cold-start combinations and 12 dynamic transitions.
+          # Unknowns: config reuse after logout, live binding, protocol fallback.
+          # Fixed waits are inputs, not readiness gates. Direct uses Runner DNS.
+          # Keep one WARP netns; isolate each cold start with a fresh AdGuard container.
+          # Record trace results without treating network failures as Step failures.
+          adguard_active=0
+          adguard_logs=""
+          warp_logs=""
+          stop_adguard() {
+            timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli logout || echo "Logout exit=$?"
+            timeout -k 1s 15s docker rm --force --volumes adguardvpn-cli
+            adguard_active=0
+            if [[ -n "$adguard_logs" ]]; then
+              kill "$adguard_logs" 2>/dev/null || true
+              wait "$adguard_logs" 2>/dev/null || true
+              adguard_logs=""
+            fi
+          }
+          cleanup() {
+            local rc=$? rm_rc=0
+            trap - EXIT
+            set +e
+            if (( adguard_active )); then
+              stop_adguard
+            fi
+            timeout -k 1s 15s docker rm --force --volumes warp-cli || rm_rc=$?
+            if [[ -n "$warp_logs" ]]; then
+              kill "$warp_logs" 2>/dev/null || true
+              wait "$warp_logs" 2>/dev/null || true
+            fi
+            if (( rc == 0 )); then rc=$rm_rc; fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          timeout --foreground -k 1s 1500s docker logs --follow --timestamps warp-cli &
+          warp_logs=$!
+          warp_netns="$(timeout -k 1s 5s docker inspect --format '{{.NetworkSettings.SandboxKey}}' warp-cli)"
+          echo "Network namespace: $warp_netns"
+
+          start_adguard() {
+            local protocol="$1" binding="$2" id="$3" binding_rc=0
+            echo "$(date --utc --iso-8601=ns) === START $id protocol=$protocol binding=${binding:-Auto} ==="
+            docker run --detach \
+              --name adguardvpn-cli \
+              --platform linux/amd64 \
+              --network container:warp-cli \
+              --cap-drop ALL \
+              --security-opt no-new-privileges:true \
+              --device /dev/net/tun:/dev/net/tun \
+              --volume "$RUNNER_TEMP/adguardvpn-cli.conf:/tmp/adguardvpn-cli.conf:ro" \
+              --entrypoint /bin/sh \
+              local/adguardvpn-cli:release -euxc 'exec sleep infinity'
+            adguard_active=1
+            timeout --foreground -k 1s 1500s docker logs --follow --timestamps adguardvpn-cli &
+            adguard_logs=$!
+            docker exec adguardvpn-cli /bin/sh -euxc '
               umask 077
               mkdir -p /root/.local/share/adguardvpn-cli
               cp /tmp/adguardvpn-cli.conf /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
               chmod 600 /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
             '
-
-      - name: Test AdGuard VPN with WARP
-        id: warp-cli_and_adguardvpn-cli_test
-        if: ${{ !cancelled() && steps.warp-cli_and_adguardvpn-cli_create.outcome == 'success' }}
-        timeout-minutes: 5
-        run: |
-          # Research: fixed windows are experimental inputs, not readiness gates.
-          # Unknowns: live interface rebinding and VPN recovery; verify from logs.
-          # Direct curl uses the shared netns and Runner resolver configuration.
-          # Risk: client timeouts do not guarantee remote exec cancellation.
-          # No automatic network verdicts; do not restart AdGuard during switching.
-          # Cleanup on shell exit is best-effort; Runner disposal remains the fallback.
-          # Bound log followers even if the Docker CLI ignores SIGTERM.
-          cleanup() {
-            local rc=$? rm_rc=0
-            timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli logout || echo "Logout exit=$?"
-            timeout -k 1s 15s docker rm --force --volumes adguardvpn-cli warp-cli || { rm_rc=$?; echo "Container removal exit=$rm_rc"; }
-            kill "$warp_logs" "$adguard_logs" 2>/dev/null || true
-            wait "$warp_logs" "$adguard_logs" 2>/dev/null || true
-            if (( rc == 0 )); then rc=$rm_rc; fi
-            exit "$rc"
-          }
-          timeout --foreground -k 1s 280s docker logs --follow --timestamps warp-cli &
-          warp_logs=$!
-          timeout --foreground -k 1s 280s docker logs --follow --timestamps adguardvpn-cli &
-          adguard_logs=$!
-          trap cleanup EXIT
-          echo '=== Acquire shared network namespace ==='
-          warp_netns="$(timeout -k 1s 5s docker inspect --format '{{.NetworkSettings.SandboxKey}}' warp-cli)"
-          echo "Network namespace: $warp_netns"
-          echo "$(date --utc --iso-8601=ns) === Request AdGuard connect ==="
-          timeout -k 1s 10s docker exec --detach adguardvpn-cli /bin/sh -euxc '
+            timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli config set-protocol "$protocol"
+            timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli config set-bound-if-override "$binding" || binding_rc=$?
+            if (( binding_rc != 0 )); then
+              echo "Binding exit=$binding_rc ($id)"
+              if [[ "$id" == S03 || "$id" == S09 ]]; then
+                echo "NEGATIVE_BOUNDARY $id: binding rejected; connect not started"
+                return 0
+              fi
+              return "$binding_rc"
+            fi
+            timeout -k 1s 10s docker exec --detach adguardvpn-cli /bin/sh -euxc '
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
             '
+          }
 
           observe() {
-            echo "$(date --utc --iso-8601=ns) === $1 ==="
+            local rc=0
+            sleep 20
+            echo "$(date --utc --iso-8601=ns) === OBSERVE $1 ==="
             timeout -k 1s 3s docker exec warp-cli warp-cli --accept-tos status || echo "WARP status exit=$?"
-            timeout -k 1s 3s docker exec adguardvpn-cli adguardvpn-cli status || echo "AdGuard status exit=$?"
             echo "$(date --utc --iso-8601=ns) Direct trace (Runner resolver):"
             timeout -k 1s 6s sudo -n nsenter --net="$warp_netns" -- curl --disable --silent --show-error \
               --noproxy '*' --connect-timeout 3 --max-time 5 \
-              --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} dns_s=%{time_namelookup} tcp_s=%{time_connect} appconnect_s=%{time_appconnect} ttfb_s=%{time_starttransfer} total_s=%{time_total}\n' \
-              https://connectivity.cloudflareclient.com/cdn-cgi/trace || echo "Direct curl exit=$?"
-            echo "$(date --utc --iso-8601=ns) AdGuard SOCKS5h download:"
+              --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
+              https://connectivity.cloudflareclient.com/cdn-cgi/trace || rc=$?
+            echo "TRACE direct exit=$rc"
+            rc=0
+            echo "$(date --utc --iso-8601=ns) AdGuard SOCKS5h trace:"
             timeout -k 1s 13s sudo -n nsenter --net="$warp_netns" -- curl --disable --silent --show-error \
               --proxy socks5h://127.0.0.1:14664 --noproxy '' \
-              --connect-timeout 3 --max-time 12 --output /dev/null \
-              --write-out 'code=%{http_code} tls=%{ssl_verify_result} bytes=%{size_download} speed_Bps=%{speed_download} proxy_tcp_s=%{time_connect} appconnect_s=%{time_appconnect} ttfb_s=%{time_starttransfer} total_s=%{time_total}\n' \
-              'https://speed.cloudflare.com/__down?bytes=5000000' || echo "curl exit=$?"
+              --connect-timeout 3 --max-time 12 \
+              --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
+              https://connectivity.cloudflareclient.com/cdn-cgi/trace || rc=$?
+            echo "TRACE socks5h exit=$rc"
+            echo "$(date --utc --iso-8601=ns) === END $1 ==="
           }
 
-          sleep 15
-          observe 'OFF / automatic interface'
+          switch_warp() {
+            echo "$(date --utc --iso-8601=ns) === WARP $1 ==="
+            timeout -k 1s 10s docker exec warp-cli warp-cli --accept-tos "$1" || echo "WARP $1 exit=$?"
+          }
+          bind_adguard() {
+            echo "$(date --utc --iso-8601=ns) === BIND ${1:-Auto} ==="
+            timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli config set-bound-if-override "$1" || echo "Binding exit=$?"
+          }
+          cold_test() {
+            start_adguard "$1" "$2" "$3"
+            observe "$3 protocol=$1 warp=$4 binding=${2:-Auto} cold"
+            stop_adguard
+          }
+          dynamic_test() {
+            local protocol="$1" id="$2" prefix="$3"
+            start_adguard "$protocol" "" "$id"
+            observe "$id protocol=$protocol warp=OFF binding=Auto cold"
+            switch_warp connect
+            observe "${prefix}1 protocol=$protocol warp=ON binding=Auto dynamic"
+            bind_adguard CloudflareWARP
+            observe "${prefix}2 protocol=$protocol warp=ON binding=CloudflareWARP dynamic"
+            bind_adguard ""
+            observe "${prefix}3 protocol=$protocol warp=ON binding=Auto dynamic"
+            bind_adguard eth0
+            observe "${prefix}4 protocol=$protocol warp=ON binding=eth0 dynamic"
+            bind_adguard ""
+            observe "${prefix}5 protocol=$protocol warp=ON binding=Auto dynamic"
+            switch_warp disconnect
+            observe "${prefix}6 protocol=$protocol warp=OFF binding=Auto dynamic"
+            stop_adguard
+          }
 
-          echo "$(date --utc --iso-8601=ns) === Request WARP ON ==="
-          timeout -k 1s 10s docker exec warp-cli warp-cli --accept-tos connect || echo "WARP connect exit=$?"
-          sleep 15
-          observe 'ON requested / automatic interface'
-
-          echo "$(date --utc --iso-8601=ns) === Request CloudflareWARP binding ==="
-          timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli config set-bound-if-override CloudflareWARP || echo "Binding exit=$?"
+          # OFF -> ON -> OFF (HTTP/2 dynamic), shared ON cold-start window,
+          # then OFF -> ON -> OFF (QUIC dynamic). No protocol hot reload.
+          cold_test http2 CloudflareWARP S03 OFF
+          cold_test http2 eth0 S02 OFF
+          dynamic_test http2 S01 H
+          switch_warp connect
           sleep 20
-          observe 'ON requested / CloudflareWARP binding requested'
-
-          echo "$(date --utc --iso-8601=ns) === Clear binding ==="
-          timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli config set-bound-if-override "" || echo "Clear binding exit=$?"
-          echo "$(date --utc --iso-8601=ns) === Request WARP OFF ==="
-          timeout -k 1s 10s docker exec warp-cli warp-cli --accept-tos disconnect || echo "WARP disconnect exit=$?"
-          sleep 15
-          observe 'OFF requested / automatic interface requested'
+          cold_test http2 "" S04 ON
+          cold_test http2 eth0 S05 ON
+          cold_test http2 CloudflareWARP S06 ON
+          cold_test quic CloudflareWARP S12 ON
+          cold_test quic eth0 S11 ON
+          cold_test quic "" S10 ON
+          switch_warp disconnect
+          sleep 20
+          cold_test quic CloudflareWARP S09 OFF
+          cold_test quic eth0 S08 OFF
+          dynamic_test quic S07 Q
+          echo "$(date --utc --iso-8601=ns) === MATRIX COMPLETE ==="
