@@ -92,15 +92,41 @@ def inline_run(workflow, name):
     return textwrap.dedent(match[1])
 
 
+def validate_inline_steps(workflow, names):
+    for name in names:
+        source = inline_run(workflow, name)
+        source = re.sub(r"\$\{\{.*?\}\}", "CONTEXT", source)
+        result = subprocess.run(["bash", "-n"], input=source, text=True, capture_output=True)
+        assert result.returncode == 0, f"{name}: {result.stderr}"
+
+
+def validate_step_chain(workflow, steps):
+    blocks = dict(re.findall(
+        r"^      - name: ([^\n]+)\n((?:(?!^      - name:).*\n)*)",
+        workflow, re.MULTILINE))
+    ids = {}
+    for name, block in blocks.items():
+        match = re.search(r"^        id: ([a-zA-Z0-9_-]+)$", block, re.MULTILINE)
+        assert match, f"Missing Step ID: {name}"
+        assert match[1] not in ids, f"Duplicate Step ID: {match[1]}"
+        ids[match[1]] = block
+    for step, parents in steps:
+        assert step in ids, f"Missing Step: {step}"
+        for parent in parents:
+            assert parent in ids and list(ids).index(parent) < list(ids).index(step)
+            assert f"steps.{parent}.outcome == 'success'" in ids[step]
+        assert "!cancelled()" in ids[step]
+
+
 def validate_warp_adguard_contract(root):
-    flow = root / ".github/workflows" / WARP_WORKFLOW_NAME
-    workflow = flow.read_text(encoding="utf-8")
+    workflow = (root / ".github/workflows" / WARP_WORKFLOW_NAME).read_text(encoding="utf-8")
     required_secrets = {
         "APP_WARP_CLI_ORGANIZATION",
         "APP_WARP_CLI_CLIENT_ID",
         "APP_WARP_CLI_CLIENT_SECRET",
         "APP_ADGUARDVPN_CLI_USERNAME",
         "APP_ADGUARDVPN_CLI_PASSWORD",
+        "APP_ADGUARDVPN_CLI_TOTP",
     }
     expected_triggers = (
         "\n'on':\n"
@@ -114,183 +140,123 @@ def validate_warp_adguard_contract(root):
         "      - 'application/adguardvpn-cli/release.Dockerfile'\n"
         "\n"
     )
-    assert expected_triggers in workflow, "WARP/AdGuard trigger must reference the self-contained workflow"
+    assert expected_triggers in workflow
     assert "permissions: write-all" in workflow
-    assert "GITHUB_TOKEN: ${{ github.token }}" in workflow
-    assert "--secret id=github_token,env=GITHUB_TOKEN" in workflow
-    adguard_dockerfile = (root / "application/adguardvpn-cli/release.Dockerfile").read_text(encoding="utf-8")
-    assert "# syntax=docker/dockerfile:1.7" in adguard_dockerfile
-    assert "--mount=type=secret,id=github_token,required=false" in adguard_dockerfile
-    assert "curl --config /tmp/adguard-github.curlrc" in adguard_dockerfile
-    assert "set +x" in adguard_dockerfile and "rm -f /tmp/adguard-github.curlrc" in adguard_dockerfile
-    assert set(re.findall(r"\bAPP_(?:WARP_CLI|ADGUARDVPN_CLI)_[A-Z_]+\b", workflow)) == required_secrets
-    for name in required_secrets:
-        assert workflow.count(name) == 2, f"Secret should be scoped to relevant integration steps: {name}"
-    for field in ("USERNAME", "PASSWORD"):
-        assert workflow.count(
-            "ADGUARD_" + field + ": ${{ secrets.APP_ADGUARDVPN_CLI_" + field + " }}"
-        ) == 2
-    assert "adguard_account" not in workflow
-    assert "ADGUARD_ACCOUNT" not in workflow
-    assert "--env ADGUARD_TOTP" not in workflow
-    for removed_step in ("Check runner capabilities", "Prepare runtime secret files", "Remove runtime secrets"):
-        assert removed_step not in workflow, f"Obsolete workflow step remains: {removed_step}"
-    assert "Cleanup integration containers" in workflow
-    assert "        if: always()" in workflow
-    assert "actions/checkout@main" in workflow
+    assert set(re.findall(r"secrets\.([A-Z_]+)", workflow)) == required_secrets
     assert not re.search(r"\b(?:docker\s+(?:login|push)|gh\s+release|git\s+push)\b", workflow)
     assert "DOCKER_USERNAME" not in workflow and "DOCKER_PASSWORD" not in workflow
+    assert "--privileged" not in workflow and "--network host" not in workflow
     assert "needs: runner-image" in workflow
     assert "needs.runner-image.outputs.RUNNER_IMAGE" in workflow
-    assert "steps.checkout.outcome == 'success'" in workflow
-    assert workflow.count("if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}") == 1
-    assert "if: ${{ false && !cancelled() && steps.checkout.outcome == 'success' }}" in workflow
-    assert "if: ${{ false && !cancelled() && steps.build_warp.outcome == 'success' }}" in workflow
-    assert "if: ${{ false && !cancelled() && steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success' }}" in workflow
-    assert "if: ${{ !cancelled() && steps.build_adguard.outcome == 'success' }}" in workflow
-    warp_build_offset = workflow.index("Build Cloudflare WARP image")
-    adguard_build_offset = workflow.index("Build AdGuard VPN CLI image")
-    warp_test_offset = workflow.index("Test WARP standalone (60s)")
-    adguard_test_offset = workflow.index("Test AdGuard VPN standalone (60s)")
-    ordinary_offset = workflow.index("Test AdGuard VPN without WARP")
-    combined_offset = workflow.index("Test AdGuard VPN with WARP")
-    assert warp_build_offset < warp_test_offset < adguard_build_offset
-    assert adguard_build_offset < adguard_test_offset < ordinary_offset < combined_offset
-    step_names = re.findall(r"^      - name: (.+)$", workflow, re.MULTILINE)
-    for build, standalone in (
-        ("Build Cloudflare WARP image", "Test WARP standalone (60s)"),
-        ("Build AdGuard VPN CLI image", "Test AdGuard VPN standalone (60s)"),
-    ):
-        assert step_names[step_names.index(build) + 1] == standalone
-    assert "steps.adguard_standalone.outcome == 'success'" in workflow
-    assert "steps.warp_standalone.outcome == 'success' && steps.adguard_without_warp.outcome == 'success'" in workflow
-    assert "test_warp_adguard.sh" not in workflow
-    assert "VPN_TEST" not in workflow
-    assert "/warp-adguard-test/test.sh" not in workflow
-    standalone = (
-        inline_run(workflow, "Test WARP standalone (60s)"),
-        inline_run(workflow, "Test AdGuard VPN standalone (60s)"),
-    )
-    ordinary = inline_run(workflow, "Test AdGuard VPN without WARP")
-    combined = inline_run(workflow, "Test AdGuard VPN with WARP")
-    cleanup = inline_run(workflow, "Cleanup integration containers")
-
-    for retired in (
-        "Prepare inline VPN runtime files", "prepare_vpn_runtime",
-        "docker compose", "VPN_COMPOSE", "/warp-adguard-test/",
-        "VPN_AUTH", "VPN_ENTRYPOINT", "simple-entrypoint.sh",
-        "adguard_device_auth.py", "selenium", "ChromeDriver", "device_code",
-        "adguard_auth_runtime", "filter_logs", "ADGUARD_USERNAME_MASK_PROBE",
-    ):
+    assert "actions/checkout@main" in workflow
+    assert "GITHUB_TOKEN:" not in workflow and "github.token" not in workflow
+    assert "--secret id=github_token" not in workflow
+    for binding in re.findall(r"--publish\s+(\S+)", workflow):
+        assert binding == "127.0.0.1:14664:14664/tcp", "SOCKS must bind to loopback"
+    for retired in ("docker compose", "test_warp_adguard.sh", "selenium", "device_code"):
         assert retired not in workflow
-    for source, service in zip(standalone, ("warp-cli", "adguardvpn-cli")):
-        assert "docker run -d" in source
-        assert "--name " + service in source
-        assert "--network bridge" in source
+    names = (
+        "Build AdGuard VPN CLI image", "Prepare and log in to AdGuard VPN",
+        "Connect AdGuard VPN (60s)", "Build Cloudflare WARP image",
+        "Test WARP standalone (60s)", "Create integration containers",
+        "Test AdGuard VPN with WARP",
+    )
+    validate_step_chain(workflow, (
+        ("adguardvpn-cli_build", ("source_checkout",)),
+        ("adguardvpn-cli_config", ("adguardvpn-cli_build",)),
+        ("adguardvpn-cli_test", ("adguardvpn-cli_config",)),
+        ("warp-cli_build", ("source_checkout",)),
+        ("warp-cli_test", ("warp-cli_build",)),
+        ("warp-cli_and_adguardvpn-cli_create", ("warp-cli_test", "adguardvpn-cli_test")),
+        ("warp-cli_and_adguardvpn-cli_test", ("warp-cli_and_adguardvpn-cli_create",)),
+    ))
+    adguard_build, login, adguard_test, warp_build, warp_test, create, combined = (
+        inline_run(workflow, name) for name in names
+    )
+    for build in (adguard_build, warp_build):
+        assert "docker buildx build" in build and "--load" in build
+        assert "--platform linux/amd64" in build
+        assert not re.search(r"--secret(?:\s|=)|secrets\.|github\.token", build)
+    assert "raw.githubusercontent.com/AdguardTeam/AdGuardVPNCLI/master/scripts/" in adguard_build
+    assert "/badge.json" in adguard_build
+    assert "github_token|api\\.github\\.com|adguard-github\\.curlrc" in adguard_build
+    assert "--file -" in adguard_build
+    for source in (login, adguard_test, warp_test, create, combined):
+        assert "docker run --detach" in source
         assert "--cap-drop ALL" in source
-        assert "--device /dev/net/tun:/dev/net/tun" in source
         assert "--security-opt no-new-privileges:true" in source
-        assert "--log-driver local --log-opt max-size=256k --log-opt max-file=2" in source
-        assert "60s docker logs --follow --timestamps " + service in source
-        assert "docker wait " + service in source
-        for extra in ("docker inspect", "nsenter", "grep -Fx 'AdGuard CLI login succeeded.'"):
-            assert extra not in source
-    assert "--cap-add NET_ADMIN --cap-add NET_RAW" in standalone[0]
-    assert "--env ADGUARD_USERNAME --env ADGUARD_PASSWORD" in standalone[1]
-    assert "--env ADGUARD_USERNAME --env ADGUARD_PASSWORD" in combined
-    assert "--network container:warp-cli" in combined
-    assert 'observe_container "$WARP" 180' in combined
-    assert 'observe_container "$ADGUARD" 180' in combined
-    assert "State.ExitCode" in combined and "State.Running" in combined
-    assert "timeout 15s getent ahostsv4" in combined
-    assert "warp=(on|plus)" in combined
-    for source in (ordinary, combined):
-        assert "socks5h://127.0.0.1:14664" in source
-        assert "nsenter" in source
-    assert "docker rm -fv adguardvpn-cli warp-cli" in cleanup
-    for source in (*standalone, combined):
+        assert "--device /dev/net/tun:/dev/net/tun" in source
         assert "--entrypoint /bin/sh" in source
-        assert "-euxc" in source
-        assert "--privileged" not in source and "--publish" not in source
-    def commands(source):
-        return [
-            textwrap.dedent(command).strip()
-            for command in re.findall(r"(?:\:test|/bin/sh) -euxc '(\n.*?)\n\s*'\n", source, re.DOTALL)
-        ]
-    warp_command, = commands(standalone[0])
-    adguard_command, = commands(standalone[1])
-    assert commands(combined) == [warp_command, adguard_command]
-    for entrypoint in (warp_command, adguard_command):
-        assert "$$" not in entrypoint
-        result = subprocess.run(["sh", "-n"], input=entrypoint, text=True, capture_output=True)
-        assert result.returncode == 0, result.stderr
-    assert '<key>auto_connect</key><integer>1</integer>' in warp_command
-    assert "} > /var/lib/cloudflare-warp/mdm.xml" in warp_command
-    assert 'xml_field organization "$WARP_ORGANIZATION"' in warp_command
-    assert "sed -e" in warp_command
-    for retired in ("mktemp", "mdm_tmp", "state_dir", "trap ", "WARP_COMMAND", "ADGUARD_COMMAND"):
-        assert retired not in warp_command
-    assert "WARP_COMMAND" not in workflow and "ADGUARD_COMMAND" not in workflow
-    assert "adguardvpn-cli --version" in adguard_command
-    assert "adguardvpn-cli login --help" not in workflow
-    for source in (standalone[1], combined):
-        assert "local/adguardvpn-cli:test -c 'exec sleep infinity'" in source
-        locations = "# timeout 30s docker exec adguardvpn-cli adguardvpn-cli list-locations || true"
-        login = 'docker exec -it adguardvpn-cli adguardvpn-cli login --username "$ADGUARD_USERNAME" --password "$ADGUARD_PASSWORD"'
-        assert locations in source
-        assert all(line.strip().startswith("#") for line in source.splitlines() if "list-locations" in line)
-        # Keep the shared contract independent of the experimental terminal driver.
-        assert login in source
-        assert source.index(locations) < source.index(login)
-        assert source.index(login) < source.index("docker exec -d adguardvpn-cli /bin/sh -ec")
-        assert "docker exec -d adguardvpn-cli /bin/sh -ec" in source
-        assert "exec adguardvpn-cli connect --location Dallas --no-fork --verbose >/proc/1/fd/1 2>/proc/1/fd/2" in source
-    assert "ADGUARD_LOGIN_PY" not in workflow
-    assert "detach-keys" not in workflow
-    assert "ADGUARD_LOGIN_COMPLETE" not in workflow
-    assert "WARP_ENABLED" not in workflow
-    assert "set-bound-if-override" not in workflow
-    assert "set +x" not in adguard_command
-    assert "adguardvpn-cli logout || true" in adguard_command
-    assert "rm -rf /root/.local/share/adguardvpn-cli" in adguard_command
-    assert "set-protocol quic" in adguard_command
-    assert "set-debug-logging on" in adguard_command
-    assert "set-show-hints off" in adguard_command
-    assert "set-show-notifications off" in adguard_command
-    assert not any(line.strip().startswith("adguardvpn-cli config set-dns ") for line in adguard_command.splitlines())
-    assert "if adguardvpn-cli login" not in adguard_command
-    assert "AdGuard CLI login succeeded." not in workflow
-
-    assert "dnscrypt" not in workflow.lower()
-    assert "chrony" not in workflow.lower()
-
-    for source, shell in (
-        *((source, "bash") for source in (*standalone, ordinary, combined, cleanup)),
-    ):
-        result = subprocess.run([shell, "-n"], input=source, text=True, capture_output=True)
-        assert result.returncode == 0, result.stderr
+    for source in (warp_test, create):
+        assert "--cap-add NET_ADMIN --cap-add NET_RAW" in source
+        assert "exec /bin/warp-svc" in source
+    for field in ("USERNAME", "PASSWORD", "TOTP"):
+        expression = "ADGUARD_" + field + ": $" + "{{ secrets.APP_ADGUARDVPN_CLI_" + field + " }}"
+        assert workflow.count(expression) == 1
+        assert "--env ADGUARD_" + field in login
+        assert "--env ADGUARD_" + field not in combined
+    for name in required_secrets:
+        assert workflow.count("secrets." + name) == 1
+    assert "tmux" in login and "adguardvpn-cli login" in login
+    assert "adguardvpn-cli logout" in login
+    assert "docker cp" in login and "docker cp" in warp_test
+    assert "--network container:warp-cli" in combined
+    assert "adguardvpn-cli connect" in combined and "adguardvpn-cli logout" in combined
+    assert "socks5h://127.0.0.1:14664" in adguard_test and "socks5h://127.0.0.1:14664" in combined
+    for source in (adguard_test, warp_test, combined):
+        assert "docker logs --follow --timestamps" in source
+    assert "trap cleanup EXIT" in combined
+    assert "docker rm --force --volumes warp-cli" in combined
+    assert "docker rm --force --volumes adguardvpn-cli" in combined
+    assert "dnscrypt" not in workflow.lower() and "chrony" not in workflow.lower()
+    validate_inline_steps(workflow, names)
 
 
 def validate_openwrt_contract(root):
     workflow = (root / ".github/workflows" / OPENWRT_WORKFLOW_NAME).read_text(encoding="utf-8")
     assert "permissions:\n  contents: read" in workflow
-    assert "workflow_dispatch:" in workflow
-    assert "schedule:" not in workflow
+    assert "workflow_dispatch:" in workflow and "schedule:" not in workflow
     assert "secrets." not in workflow
-    assert "--load" in workflow and "local/openwrt:test" in workflow
-    assert "bash application/openwrt/test-runtime.sh" in workflow
     assert "needs: runner-image" in workflow
     assert "needs.runner-image.outputs.RUNNER_IMAGE" in workflow
     assert "github.repository == 'Grinch27/docker-builder'" in workflow
     assert "github.ref == 'refs/heads/main'" in workflow
-    assert "actions/upload-artifact@main" in workflow
-    assert "Cleanup integration containers" in workflow
-    assert "        if: always()" in workflow
-    script = (root / "application/openwrt/test-runtime.sh").read_text(encoding="utf-8")
-    assert "docker run" in script and "docker exec" in script
-    for source in (workflow, script):
-        assert not re.search(r"\b(?:docker\s+(?:login|push)|gh\s+release|git\s+push)\b", source)
-        assert "--privileged" not in source and "--network host" not in source
+    assert "actions/checkout@main" in workflow
+    assert not re.search(r"\b(?:docker\s+(?:login|push)|gh\s+release|git\s+push)\b", workflow)
+    for retired in ("--privileged", "--network host", "--cap-add SYS_ADMIN", "--cap-add SYS_TIME",
+                    "--publish", "/var/run/docker.sock", "test-runtime.sh", "setup-container-ci.sh",
+                    "actions/upload-artifact", "Cleanup integration containers"):
+        assert retired not in workflow
+    names = ("Build OpenWrt image", "Test OpenWrt standalone", "Create integration containers",
+             "Test OpenWrt networking", "Test OpenWrt APK", "Test OpenWrt setup")
+    validate_step_chain(workflow, (
+        ("openwrt_build", ("source_checkout",)),
+        ("openwrt_test", ("openwrt_build",)),
+        ("openwrt_create", ("openwrt_test",)),
+        ("openwrt_network_test", ("openwrt_create",)),
+        ("openwrt_apk_test", ("openwrt_network_test",)),
+        ("openwrt_setup_test", ("openwrt_apk_test",)),
+    ))
+    build, standalone, create, network, apk, setup = (inline_run(workflow, name) for name in names)
+    assert "docker buildx build" in build and "--load" in build
+    assert "--platform linux/amd64" in build and "local/openwrt:main" in workflow
+    for source in (standalone, create):
+        assert "docker run --detach" in source and "--cap-add NET_ADMIN" in source
+        assert "--entrypoint" not in source and 'cat /proc/1/comm' in source
+    assert "--internal --subnet 192.168.1.0/24" in create
+    assert "fw4 reload" in create and "nft list table inet fw4" in create
+    assert "udhcpc -n" in network and "check_nat" in network
+    assert "firewall.ci_block.target=REJECT" in network
+    assert "apk update" in apk and "apk add tree" in apk
+    assert "docker cp application/openwrt/setup-container.sh" in setup
+    assert "--container --check" in setup and "--container --prepare-core" in setup
+    assert "PASS: setup container DNS core" in setup
+    for source in (standalone, create, network, apk, setup):
+        assert "trap cleanup EXIT" in source
+        assert "docker logs --follow --timestamps" in source
+        assert "docker rm --force --volumes" in source
+    validate_inline_steps(workflow, names)
+    script = (root / "application/openwrt/setup-container.sh").read_text(encoding="utf-8")
     result = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
 
@@ -299,7 +265,7 @@ def write_warp_test_fixtures(root):
     relative_paths = (
         ".github/workflows/" + WARP_WORKFLOW_NAME,
         ".github/workflows/" + OPENWRT_WORKFLOW_NAME,
-        "application/openwrt/test-runtime.sh",
+        "application/openwrt/setup-container.sh",
     )
     for relative in relative_paths:
         source = ROOT / relative
