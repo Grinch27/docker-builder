@@ -314,8 +314,8 @@ jobs:
         timeout-minutes: 25
         run: |
           set -euo pipefail
-          # Research: OFF-first pre-bound AdGuard; three WARP cycles per protocol.
-          # Unknowns: interface reselection after WARP activation, protocol fallback.
+          # Research: OFF-first pre-bound HTTP/2; two WARP cycles with extended ON holds.
+          # Unknowns: whether time alone or repeated switching enables session recovery.
           # Fixed waits are inputs, not readiness gates.
           # Keep one WARP netns and loopback-only published SOCKS port; fresh AdGuard per cold start.
           # Risk: WARP policy routing or firewall may affect the published ingress path.
@@ -391,7 +391,7 @@ jobs:
 
           observe() {
             local sample rc
-            sleep 20
+            sleep "${2:-20}"
             echo "$(date --utc --iso-8601=ns) === OBSERVE $1 ==="
             timeout -k 1s 3s docker exec warp-cli warp-cli --accept-tos status || echo "WARP status exit=$?"
             for sample in 1 2 3; do
@@ -413,17 +413,16 @@ jobs:
             echo "$(date --utc --iso-8601=ns) === WARP $1 ==="
             timeout -k 1s 10s docker exec warp-cli warp-cli --accept-tos "$1" || echo "WARP $1 exit=$?"
           }
-          # Start on the ordinary network with the WARP interface preconfigured.
-          # Keep the same Connect process and binding through all three cycles.
-          for protocol in http2 quic; do
-            start_adguard "$protocol" CloudflareWARP "$protocol-R0"
-            observe "$protocol-R0 protocol=$protocol warp=OFF binding=CloudflareWARP cold"
-            for cycle in 1 2 3; do
-              switch_warp connect
-              observe "$protocol-R$((2 * cycle - 1)) protocol=$protocol warp=ON binding=CloudflareWARP dynamic"
-              switch_warp disconnect
-              observe "$protocol-R$((2 * cycle)) protocol=$protocol warp=OFF binding=CloudflareWARP dynamic"
-            done
-            stop_adguard
+          # Keep one Connect process and the same binding; vary only WARP state.
+          # After each early ON observation, hold ON for 60s before sampling again.
+          start_adguard http2 CloudflareWARP http2-R0
+          observe "http2-R0 protocol=http2 warp=OFF binding=CloudflareWARP cold"
+          for cycle in 1 2; do
+            switch_warp connect
+            observe "http2-R$((2 * cycle - 1))a protocol=http2 warp=ON binding=CloudflareWARP dynamic"
+            observe "http2-R$((2 * cycle - 1))b protocol=http2 warp=ON binding=CloudflareWARP hold" 60
+            switch_warp disconnect
+            observe "http2-R$((2 * cycle)) protocol=http2 warp=OFF binding=CloudflareWARP dynamic"
           done
+          stop_adguard
           echo "$(date --utc --iso-8601=ns) === MATRIX COMPLETE ==="
