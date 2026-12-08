@@ -112,7 +112,9 @@ jobs:
                   binutils-arm-linux-gnueabihf libc6-dev-armhf-cross gcc-riscv64-linux-gnu \
                   g++-riscv64-linux-gnu binutils-riscv64-linux-gnu libc6-dev-riscv64-cross \
                   gcc-arm-none-eabi binutils-arm-none-eabi gcc-mingw-w64 g++-mingw-w64 \
-                  binutils-mingw-w64; \
+                  binutils-mingw-w64 \
+                  kmod pahole u-boot-tools libfdt-dev libbpf-dev libcap-dev libdw-dev libzstd-dev \
+                  python3-dev; \
               optional_packages="7zip ack antlr3 asciidoc autopoint clang clangd cpio device-tree-compiler \
                   dwarves ecj fastjar gperf haveged help2man intltool libglib2.0-dev \
                   libgmp-dev libltdl-dev libmpc-dev libmpfr-dev libreadline-dev libxml2 \
@@ -129,7 +131,16 @@ jobs:
                   g++-powerpc-linux-gnu binutils-powerpc-linux-gnu libc6-dev-powerpc-cross \
                   gcc-powerpc64le-linux-gnu g++-powerpc64le-linux-gnu \
                   binutils-powerpc64le-linux-gnu libc6-dev-ppc64el-cross libnewlib-arm-none-eabi \
-                  ccache sccache distcc"; \
+                  ccache sccache distcc \
+                  coccinelle pigz global dfu-util python3-libfdt efitools sbsigntool pesign \
+                  gnu-efi libefivar-dev bpftool libcap-ng-dev libudev-dev libmount-dev \
+                  libblkid-dev libpython3-dev python3-asteval python3-coverage python3-filelock \
+                  python3-pkg-resources python3-pycryptodome python3-pyelftools python3-pytest \
+                  python3-pytest-xdist python3-subunit python3-testtools libgnutls28-dev \
+                  libsdl2-dev graphviz imagemagick uuid-dev python3-sphinx \
+                  python3-sphinx-rtd-theme python3-sphinxcontrib.apidoc doxygen universal-ctags \
+                  gdisk lzma-alone liblzma-dev libguestfs-tools rustc cargo bindgen libclang-dev \
+                  rust-src"; \
               candidates="$(LC_ALL=C apt-cache policy $optional_packages)"; \
               available_packages="$(printf '%s\n' "$candidates" | awk -v requested="$optional_packages" ' \
                   /^[^[:space:]]+:/ { package = $1; sub(/:$/, "", package) } \
