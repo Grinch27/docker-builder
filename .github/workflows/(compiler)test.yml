@@ -149,7 +149,11 @@ jobs:
                   golang-go python3-mako python3-markdown python3-networkx python3-protobuf \
                   python3-yaml python3-requests protobuf-compiler libprotobuf-dev liblz4-dev \
                   libbz2-dev libbrotli-dev libc6-i386 lib32stdc++6 lib32gcc-s1 \
-                  libarchive-tools libarchive-dev fakeroot debhelper devscripts equivs"; \
+                  libarchive-tools libarchive-dev fakeroot debhelper devscripts equivs \
+                  lvm2 dmsetup parted fdisk e2fsprogs dosfstools f2fs-tools btrfs-progs xfsprogs \
+                  erofs-utils mtd-utils mtools cryptsetup xorriso debootstrap mmdebstrap \
+                  fakechroot proot qemu-user qemu-user-static qemu-system-x86 qemu-system-arm \
+                  qemu-utils binfmt-support systemd-container"; \
               candidates="$(LC_ALL=C apt-cache policy $optional_packages)"; \
               available_packages="$(printf '%s\n' "$candidates" | awk -v requested="$optional_packages" ' \
                   /^[^[:space:]]+:/ { package = $1; sub(/:$/, "", package) } \
