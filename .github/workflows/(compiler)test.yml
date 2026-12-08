@@ -84,7 +84,7 @@ jobs:
       - name: Build compiler image
         id: compiler_build
         if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: |
           docker buildx build \
             --platform linux/amd64 \
@@ -106,13 +106,30 @@ jobs:
                   bison flex gawk autoconf automake libtool pkgconf cmake ninja-build \
                   python3 python3-pip python3-venv perl libssl-dev libelf-dev \
                   libncurses-dev zlib1g-dev tmux iproute2 iputils-ping docker.io \
-                  docker-buildx gcc g++ genisoimage make; \
+                  docker-buildx gcc g++ genisoimage make \
+                  gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+                  libc6-dev-arm64-cross gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
+                  binutils-arm-linux-gnueabihf libc6-dev-armhf-cross gcc-riscv64-linux-gnu \
+                  g++-riscv64-linux-gnu binutils-riscv64-linux-gnu libc6-dev-riscv64-cross \
+                  gcc-arm-none-eabi binutils-arm-none-eabi gcc-mingw-w64 g++-mingw-w64 \
+                  binutils-mingw-w64; \
               optional_packages="7zip ack antlr3 asciidoc autopoint clang clangd cpio device-tree-compiler \
                   dwarves ecj fastjar gperf haveged help2man intltool libglib2.0-dev \
                   libgmp-dev libltdl-dev libmpc-dev libmpfr-dev libreadline-dev libxml2 \
                   libxml2-utils lld lldb lz4 lzop python3-setuptools python3-socks \
                   python3-unidecode re2c schedtool scons squashfs-tools subversion swig \
-                  uglifyjs vim xsltproc"; \
+                  uglifyjs vim xsltproc \
+                  gfortran gdb gdb-multiarch llvm llvm-dev clang-format clang-tidy libc++-dev \
+                  libc++abi-dev gcc-arm-linux-gnueabi g++-arm-linux-gnueabi \
+                  binutils-arm-linux-gnueabi libc6-dev-armel-cross gcc-mips-linux-gnu \
+                  g++-mips-linux-gnu binutils-mips-linux-gnu libc6-dev-mips-cross \
+                  gcc-mipsel-linux-gnu g++-mipsel-linux-gnu binutils-mipsel-linux-gnu \
+                  libc6-dev-mipsel-cross gcc-mips64el-linux-gnuabi64 g++-mips64el-linux-gnuabi64 \
+                  binutils-mips64el-linux-gnuabi64 libc6-dev-mips64el-cross gcc-powerpc-linux-gnu \
+                  g++-powerpc-linux-gnu binutils-powerpc-linux-gnu libc6-dev-powerpc-cross \
+                  gcc-powerpc64le-linux-gnu g++-powerpc64le-linux-gnu \
+                  binutils-powerpc64le-linux-gnu libc6-dev-ppc64el-cross libnewlib-arm-none-eabi \
+                  ccache sccache distcc"; \
               candidates="$(LC_ALL=C apt-cache policy $optional_packages)"; \
               available_packages="$(printf '%s\n' "$candidates" | awk -v requested="$optional_packages" ' \
                   /^[^[:space:]]+:/ { package = $1; sub(/:$/, "", package) } \
@@ -151,6 +168,84 @@ jobs:
           docker exec compiler cat /etc/os-release
           docker exec compiler docker version
           docker exec compiler docker buildx version
+
+      - name: Test compiler toolchains
+        id: compiler_toolchain_test
+        if: ${{ !cancelled() && steps.compiler_start.outcome == 'success' }}
+        timeout-minutes: 5
+        shell: docker exec compiler bash --noprofile --norc -e -o pipefail {0}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          printf '#include <stdio.h>\nint main(void) { return puts("C OK") < 0; }\n' > main.c
+          printf '#include <iostream>\nint main() { std::cout << "C++ OK\\n"; return 0; }\n' > main.cpp
+          check_elf() {
+            local output="$1" machine="$2" class="$3"
+            file "$output"
+            readelf -h "$output" | tee "$output.header"
+            grep -Eq "Machine:[[:space:]]*$machine" "$output.header"
+            grep -Eq "Class:[[:space:]]*$class" "$output.header"
+          }
+          native() {
+            local cc="$1" cxx="$2"
+            "$cc" --version
+            "$cxx" --version
+            "$cc" main.c -o native-c
+            "$cxx" main.cpp -o native-cxx
+            check_elf native-c 'Advanced Micro Devices X86-64' ELF64
+            check_elf native-cxx 'Advanced Micro Devices X86-64' ELF64
+            ./native-c
+            ./native-cxx
+          }
+          cross() {
+            local triplet="$1" machine="$2" class="$3" required="$4"
+            if ! command -v "$triplet-gcc" >/dev/null && ! command -v "$triplet-g++" >/dev/null; then
+              if [[ "$required" == yes ]]; then
+                echo "Required toolchain missing: $triplet" >&2
+                return 1
+              fi
+              echo "SKIP: $triplet (compilers unavailable)"
+              return 0
+            fi
+            "$triplet-gcc" --version
+            "$triplet-g++" --version
+            "$triplet-gcc" main.c -o "$triplet-c"
+            "$triplet-g++" main.cpp -o "$triplet-cxx"
+            check_elf "$triplet-c" "$machine" "$class"
+            check_elf "$triplet-cxx" "$machine" "$class"
+          }
+          native gcc g++
+          native clang clang++
+          cross aarch64-linux-gnu AArch64 ELF64 yes
+          cross arm-linux-gnueabihf ARM ELF32 yes
+          cross riscv64-linux-gnu RISC-V ELF64 yes
+          cross arm-linux-gnueabi ARM ELF32 no
+          cross mips-linux-gnu MIPS ELF32 no
+          cross mipsel-linux-gnu MIPS ELF32 no
+          cross mips64el-linux-gnuabi64 MIPS ELF64 no
+          cross powerpc-linux-gnu PowerPC ELF32 no
+          cross powerpc64le-linux-gnu PowerPC64 ELF64 no
+          printf 'int add(int a, int b) { return a + b; }\n' > bare.c
+          printf 'extern "C" int add(int a, int b) { return a + b; }\n' > bare.cpp
+          arm-none-eabi-gcc -ffreestanding -mcpu=cortex-m3 -mthumb -c bare.c -o bare-c.o
+          arm-none-eabi-g++ -ffreestanding -mcpu=cortex-m3 -mthumb -c bare.cpp -o bare-cxx.o
+          check_elf bare-c.o ARM ELF32
+          check_elf bare-cxx.o ARM ELF32
+          for target in i686-w64-mingw32 x86_64-w64-mingw32; do
+            "$target-gcc" main.c -o "$target-c.exe"
+            "$target-g++" main.cpp -o "$target-cxx.exe"
+            for output in "$target-c.exe" "$target-cxx.exe"; do
+              file "$output"
+              "$target-objdump" -f "$output" | tee "$output.header"
+              case "$target" in
+                i686-*) grep -Eq 'file format pei-i386' "$output.header" ;;
+                x86_64-*) grep -Eq 'file format pei-x86-64' "$output.header" ;;
+              esac
+            done
+          done
+          echo 'Compiler toolchain tests passed'
 
       - name: Build AdGuard VPN CLI image
         id: adguardvpn-cli_build
