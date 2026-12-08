@@ -154,7 +154,24 @@ jobs:
                   erofs-utils mtd-utils mtools cryptsetup xorriso debootstrap mmdebstrap \
                   fakechroot proot qemu-user qemu-user-static qemu-system-x86 qemu-system-arm \
                   qemu-utils binfmt-support systemd-container \
-                  libffi-dev libxml2-dev libxslt1-dev"; \
+                  libffi-dev libxml2-dev libxslt1-dev \
+                  nasm yasm glslang-tools frei0r-plugins-dev frei0r-plugins ladspa-sdk liblilv-dev spirv-headers \
+                  libaom-dev libdav1d-dev libjxl-dev libopenjp2-7-dev librav1e-dev libsvtav1enc-dev libtheora-dev \
+                  libwebp-dev libx264-dev libx265-dev libvpx-dev libxvidcore-dev \
+                  flite1-dev libbs2b-dev libcdio-paranoia-dev libchromaprint-dev libcodec2-dev libgme-dev \
+                  libgsm1-dev libjack-jackd2-dev libmp3lame-dev libmysofa-dev libopenal-dev libopencore-amrnb-dev \
+                  libopencore-amrwb-dev libopenmpt-dev libopus-dev libpulse-dev librubberband-dev libshine-dev \
+                  libsoxr-dev libspeex-dev libtwolame-dev libvo-amrwbenc-dev libvorbis-dev libasound2-dev \
+                  libaribb24-dev libass-dev libfontconfig-dev libfribidi-dev libharfbuzz-dev librsvg2-dev \
+                  libxcb-shape0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxv-dev libzimg-dev libzvbi-dev \
+                  libvidstab-dev \
+                  libdrm-dev libffmpeg-nvenc-dev libplacebo-dev libva-dev libvdpau-dev libvpl-dev libvulkan-dev \
+                  ocl-icd-opencl-dev libshaderc-dev \
+                  libbluray-dev libdvdnav-dev libdvdread-dev libdc1394-dev libiec61883-dev libavc1394-dev \
+                  librabbitmq-dev librist-dev libsctp-dev libsmbclient-dev libsnappy-dev libsrt-gnutls-dev \
+                  libssh-dev libtesseract-dev libzmq3-dev \
+                  libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev libswresample-dev \
+                  libswscale-dev"; \
               candidates="$(LC_ALL=C apt-cache policy $optional_packages)"; \
               available_packages="$(printf '%s\n' "$candidates" | awk -v requested="$optional_packages" ' \
                   /^[^[:space:]]+:/ { package = $1; sub(/:$/, "", package) } \
