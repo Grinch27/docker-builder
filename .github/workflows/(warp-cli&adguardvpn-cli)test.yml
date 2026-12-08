@@ -114,7 +114,13 @@ jobs:
           ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
           ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
         run: |
+          # Non-loopback SOCKS listeners require authentication in AdGuard CLI.
+          # Generate a disposable, job-local proxy password; never reuse VPN credentials.
           umask 077
+          SOCKS_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+          echo "::add-mask::$SOCKS_PASSWORD"
+          export SOCKS_PASSWORD
+          printf 'SOCKS_PASSWORD=%s\n' "$SOCKS_PASSWORD" >> "$GITHUB_ENV"
           docker run --detach \
             --name adguardvpn-cli \
             --platform linux/amd64 \
@@ -126,6 +132,7 @@ jobs:
             --env ADGUARD_USERNAME \
             --env ADGUARD_PASSWORD \
             --env ADGUARD_TOTP \
+            --env SOCKS_PASSWORD \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:release -euxc 'exec sleep infinity'
           docker exec adguardvpn-cli /bin/sh -euxc '
@@ -134,6 +141,8 @@ jobs:
               adguardvpn-cli --help-all
               adguardvpn-cli config set-mode socks
               adguardvpn-cli config set-socks-port 14664
+              adguardvpn-cli config set-socks-username runner
+              adguardvpn-cli config set-socks-password "$SOCKS_PASSWORD"
               adguardvpn-cli config set-socks-host 0.0.0.0
               adguardvpn-cli config set-tun-routing-mode none
               adguardvpn-cli config set-change-system-dns off
@@ -194,6 +203,7 @@ jobs:
           timeout --kill-after 3s 60s docker logs --follow --timestamps adguardvpn-cli || [[ $? == 124 ]]
           curl --disable --fail --silent --show-error \
             --proxy socks5h://127.0.0.1:14664 --noproxy '' \
+            --proxy-user "runner:$SOCKS_PASSWORD" \
             --connect-timeout 5 --max-time 20 \
             --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
             https://connectivity.cloudflareclient.com/cdn-cgi/trace
@@ -387,6 +397,7 @@ jobs:
             echo "$(date --utc --iso-8601=ns) AdGuard SOCKS5h trace (Runner):"
             timeout -k 1s 13s curl --disable --silent --show-error \
               --proxy socks5h://127.0.0.1:14664 --noproxy '' \
+              --proxy-user "runner:$SOCKS_PASSWORD" \
               --connect-timeout 3 --max-time 12 \
               --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
               https://connectivity.cloudflareclient.com/cdn-cgi/trace || rc=$?
