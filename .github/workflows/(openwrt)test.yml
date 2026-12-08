@@ -146,7 +146,7 @@ jobs:
 
       - name: Test LuCI
         id: openwrt_luci_test
-        if: ${{ !cancelled() && steps.openwrt_dnsmasq_test.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.openwrt_test.outcome == 'success' }}
         timeout-minutes: 2
         run: |
           set -euo pipefail
@@ -166,12 +166,10 @@ jobs:
               *) exit 1 ;;
             esac'
           echo "PASS: LuCI"
-          docker rm --force --volumes "$container"
-          docker network rm "$network"
 
       - name: Create integration containers
         id: openwrt_create
-        if: ${{ !cancelled() && steps.openwrt_luci_test.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.openwrt_build.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           set -euo pipefail
@@ -192,6 +190,14 @@ jobs:
             '
             echo "PASS: procd PID 1, ubus, service and netifd API"
           }
+          # Release the standalone fixture regardless of its test outcomes.
+          if docker container inspect "$container" >/dev/null 2>&1; then
+            docker logs --timestamps "$container" || true
+            docker rm --force --volumes "$container"
+          fi
+          if docker network inspect "$network" >/dev/null 2>&1; then
+            docker network rm "$network"
+          fi
           docker network create --driver bridge --internal --subnet 192.168.1.0/24 \
             --gateway 192.168.1.254 --ip-range 192.168.1.0/26 "$lan" >/dev/null
           docker network create --driver bridge --subnet 192.168.200.0/24 \
@@ -315,7 +321,7 @@ jobs:
 
       - name: Test NAT
         id: openwrt_nat_test
-        if: ${{ !cancelled() && steps.openwrt_dns_test.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.openwrt_dhcp_test.outcome == 'success' }}
         timeout-minutes: 2
         run: |
           set -euo pipefail

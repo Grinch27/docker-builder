@@ -251,11 +251,11 @@ def validate_openwrt_contract(root):
         ("openwrt_build", ("source_checkout",)),
         ("openwrt_test", ("openwrt_build",)),
         ("openwrt_dnsmasq_test", ("openwrt_test",)),
-        ("openwrt_luci_test", ("openwrt_dnsmasq_test",)),
-        ("openwrt_create", ("openwrt_luci_test",)),
+        ("openwrt_luci_test", ("openwrt_test",)),
+        ("openwrt_create", ("openwrt_build",)),
         ("openwrt_dhcp_test", ("openwrt_create",)),
         ("openwrt_dns_test", ("openwrt_dhcp_test",)),
-        ("openwrt_nat_test", ("openwrt_dns_test",)),
+        ("openwrt_nat_test", ("openwrt_dhcp_test",)),
         ("openwrt_firewall_test", ("openwrt_nat_test",)),
         ("openwrt_wan_test", ("openwrt_firewall_test",)),
         ("openwrt_apk_test", ("openwrt_wan_test",)),
@@ -284,7 +284,15 @@ def validate_openwrt_contract(root):
     assert "network.wan.gateway=192.168.200.1" in wan and "LAN HTTPS status" in wan
     assert "for attempt in 1 2 3" in apk and "timeout 45s apk update" in apk
     assert "timeout 60s apk add tree" in apk
-    assert "steps.openwrt_apk_test.outcome" not in workflow
+    for independent in ("openwrt_apk_test", "openwrt_dnsmasq_test",
+                        "openwrt_luci_test", "openwrt_dns_test"):
+        assert f"steps.{independent}.outcome" not in workflow
+    assert "continue-on-error:" not in workflow
+    assert 'docker rm --force --volumes "$container"' not in luci
+    assert create.index('docker rm --force --volumes "$container"') < create.index(
+        'docker network create --driver bridge --internal')
+    assert create.index('docker network rm "$network"') < create.index(
+        'docker network create --driver bridge --internal')
     assert "docker cp application/openwrt/setup-container.sh" in preflight
     assert "--container --check" in preflight
     for source, phase in ((doh, "bootstrap"), (ali, "ali"), (cisco, "cisco")):
@@ -380,7 +388,7 @@ sleep() { :; }
         for failures, attempts, success in ((0, 1, True), (1, 2, True), (2, 3, True), (3, 3, False)):
             with self.subTest(failures=failures):
                 result = subprocess.run(
-                    ["sh", "-ec"], input=harness + body, text=True, capture_output=True,
+                    ["sh", "-es"], input=harness + body, text=True, capture_output=True,
                     env=dict(os.environ, FAIL_UPDATES=str(failures)))
                 self.assertEqual(result.returncode == 0, success, result.stderr)
                 self.assertEqual(result.stdout.count("UPDATE "), attempts)
