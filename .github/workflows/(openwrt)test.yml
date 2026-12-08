@@ -91,58 +91,27 @@ jobs:
         timeout-minutes: 3
         run: |
           set -euo pipefail
-          logs_pid=""
-          cleanup() {
-            local rc=$?
-            trap - EXIT
-            if [[ -n "$logs_pid" ]]; then
-              kill "$logs_pid" 2>/dev/null || true
-              wait "$logs_pid" 2>/dev/null || true
-            fi
-            docker rm --force --volumes "$container" >/dev/null 2>&1 || true
-            docker network rm "$network" >/dev/null 2>&1 || true
-            exit "$rc"
-          }
-          trap cleanup EXIT
-          echo "Runner kernel: $(uname -r)"
-          docker network create --driver bridge "$network" >/dev/null
-
-          start_openwrt() {
-            local profile="$1"
-            shift
-            echo "::group::Boot profile: $profile"
-            if docker run --detach --platform linux/amd64 --name "$container" "$@" "$image"; then
-              docker logs --follow --timestamps "$container" &
-              logs_pid=$!
-              for ((attempt = 0; attempt < 30; attempt++)); do
-                if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" != true ]]; then
-                  break
-                fi
-                if docker exec "$container" /bin/sh -ec '
-                  test "$(cat /proc/1/comm)" = procd
-                  ubus call system board >/dev/null
-                  ubus call service list >/dev/null
-                  ubus call network.interface dump >/dev/null
-                ' >/dev/null 2>&1; then
-                  echo "PASS: procd PID 1, ubus, service and netifd API ($profile)"
-                  echo "::endgroup::"
-                  return 0
-                fi
+          wait_openwrt() {
+            docker logs --follow --timestamps "$container" &
+            local logs_pid=$!
+            trap "kill $logs_pid 2>/dev/null || true; wait $logs_pid 2>/dev/null || true" EXIT
+            timeout 60s bash -c '
+              until docker exec "$container" /bin/sh -ec "
+                test \"\$(cat /proc/1/comm)\" = procd
+                ubus call system board >/dev/null
+                ubus call service list >/dev/null
+                ubus call network.interface dump >/dev/null
+              " >/dev/null 2>&1; do
+                test "$(docker inspect -f "{{.State.Running}}" "$container")" = true || exit 1
                 sleep 2
               done
-            fi
-            echo "::endgroup::"
-            echo "::warning::Boot profile $profile did not reach readiness"
-            return 1
+            '
+            echo "PASS: procd PID 1, ubus, service and netifd API"
           }
-
-          profile=net-admin-no-ujail
-          if ! start_openwrt "$profile" --network "$network" --cap-add NET_ADMIN; then
-            echo "FAIL: NET_ADMIN startup readiness"
-            exit 1
-          fi
-
-          echo "Startup profile: $profile"
+          echo "Runner kernel: $(uname -r)"
+          docker network create --driver bridge "$network" >/dev/null
+          docker run --detach --platform linux/amd64 --name "$container" --network "$network" --cap-add NET_ADMIN "$image"
+          wait_openwrt
           docker inspect --format 'AppArmor={{.AppArmorProfile}} SecurityOpt={{json .HostConfig.SecurityOpt}} CapAdd={{json .HostConfig.CapAdd}}' "$container"
           docker exec "$container" /bin/sh -ec '
             cat /etc/openwrt_release
@@ -150,40 +119,39 @@ jobs:
             ip addr
             ip route
           '
+          docker exec "$container" /bin/sh -ec '
+            if apk info -e procd-ujail; then exit 1; fi
+            test ! -e /sbin/ujail
+            for pkg in procd ubus ubusd uci netifd dnsmasq-full firewall4 rpcd luci-base; do apk info -e "$pkg"; done
+            uci -q get network.lan.proto
+            pidof netifd >/dev/null
+            test "$(ubus call network.interface.lan status | jsonfilter -e "@.up")" = true
+            ip -4 addr show dev br-lan
+            apk --version
+            apk info >/dev/null
+          '
+          echo "PASS: native basic runtime"
 
-          failed=0
-          check() {
-            local name="$1"
-            shift
-            if docker exec "$container" /bin/sh -ec "$@"; then
-              echo "PASS: $name"
-            else
-              echo "FAIL: $name"
-              echo "::error::FAIL: $name"
-              failed=1
-            fi
-          }
+      - name: Test dnsmasq standalone
+        id: openwrt_dnsmasq_test
+        if: ${{ !cancelled() && steps.openwrt_test.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          timeout 45s bash -c '
+            until docker exec "$container" /bin/sh -ec "pidof dnsmasq >/dev/null; nslookup localhost 127.0.0.1" ; do sleep 2; done
+          '
+          echo "PASS: dnsmasq local DNS"
 
-          # Give asynchronous services time to finish starting without masking failure.
-          for ((attempt = 0; attempt < 20; attempt++)); do
-            if docker exec "$container" /bin/sh -ec '
-              nslookup localhost 127.0.0.1 >/dev/null 2>&1
-              pidof rpcd >/dev/null
-              pidof nginx >/dev/null
-            ' >/dev/null 2>&1; then
-              break
-            fi
-            sleep 2
-          done
-
-          check 'ujail absent' 'if apk info -e procd-ujail; then exit 1; fi; test ! -e /sbin/ujail'
-          check 'core packages retained' 'for pkg in procd ubus ubusd uci netifd dnsmasq-full firewall4 rpcd luci-base; do apk info -e "$pkg" || exit 1; done'
-          check UCI 'uci -q get network.lan.proto'
-          check netifd 'pidof netifd >/dev/null; test "$(ubus call network.interface.lan status | jsonfilter -e "@.up")" = true; ip -4 addr show dev br-lan'
-          check dnsmasq 'pidof dnsmasq; nslookup localhost 127.0.0.1'
-          check APK 'apk --version; apk info >/dev/null'
+      - name: Test LuCI
+        id: openwrt_luci_test
+        if: ${{ !cancelled() && steps.openwrt_dnsmasq_test.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          timeout 45s bash -c 'until docker exec "$container" /bin/sh -ec "pidof rpcd >/dev/null; pidof nginx >/dev/null"; do sleep 2; done'
           # LuCI deliberately returns HTTP 403 with a login-required header before authentication.
-          check LuCI 'pidof rpcd; pidof nginx
+          docker exec "$container" /bin/sh -ec 'pidof rpcd; pidof nginx
             lan_ip=$(ubus call network.interface.lan status | jsonfilter -e "@[\"ipv4-address\"][0].address")
             test -n "$lan_ip"
             status=$(curl --noproxy "*" --interface "$lan_ip" -ksSL --max-time 15 -D /tmp/luci-test.headers -o /tmp/luci-test.html -w "%{http_code}" "https://$lan_ip/cgi-bin/luci/")
@@ -196,45 +164,44 @@ jobs:
               403) grep -qi "^X-LuCI-Login-Required: yes" /tmp/luci-test.headers ;;
               *) exit 1 ;;
             esac'
-          if ((failed)); then
-            docker exec "$container" /bin/sh -c 'logread -e dnsmasq; logread -e nginx; ss -lntup 2>/dev/null || netstat -lntup; grep -E "^[[:space:]]*(allow|deny|listen|server_name|include|location)[[:space:]]" /etc/nginx/uci.conf /etc/nginx/restrict_locally /etc/nginx/conf.d/luci.locations 2>/dev/null || true; logread -e ujail; logread -e uwsgi; ls -l /var/run/luci-webui.socket' || true
-          fi
-          ((failed == 0)) || exit "$failed"
-          echo "PASS: native basic runtime"
+          echo "PASS: LuCI"
+          docker rm --force --volumes "$container"
+          docker network rm "$network"
 
       - name: Create integration containers
         id: openwrt_create
-        if: ${{ !cancelled() && steps.openwrt_test.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.openwrt_luci_test.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           set -euo pipefail
-          logs_pid=""
-          cleanup() {
-            local rc=$?
-            trap - EXIT
-            if [[ -n "$logs_pid" ]]; then
-              kill "$logs_pid" 2>/dev/null || true
-              wait "$logs_pid" 2>/dev/null || true
-            fi
-            if ((rc != 0)); then
-              docker rm --force --volumes "$container" "$client" "$server" >/dev/null 2>&1 || true
-              docker network rm "$lan" "$wan" >/dev/null 2>&1 || true
-            fi
-            exit "$rc"
+          wait_openwrt() {
+            docker logs --follow --timestamps "$container" &
+            local logs_pid=$!
+            trap "kill $logs_pid 2>/dev/null || true; wait $logs_pid 2>/dev/null || true" EXIT
+            timeout 60s bash -c '
+              until docker exec "$container" /bin/sh -ec "
+                test \"\$(cat /proc/1/comm)\" = procd
+                ubus call system board >/dev/null
+                ubus call service list >/dev/null
+                ubus call network.interface dump >/dev/null
+              " >/dev/null 2>&1; do
+                test "$(docker inspect -f "{{.State.Running}}" "$container")" = true || exit 1
+                sleep 2
+              done
+            '
+            echo "PASS: procd PID 1, ubus, service and netifd API"
           }
-          trap cleanup EXIT
-          start_openwrt() {
-            local profile="$1"
-            shift
-            echo "::group::Boot profile: $profile"
-            if docker run --detach --platform linux/amd64 --name "$container" "$@" "$image"; then
-              docker logs --follow --timestamps "$container" &
-              logs_pid=$!
-              for ((attempt = 0; attempt < 30; attempt++)); do
-                if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" != true ]]; then
-                  break
-                fi
-                if docker exec "$container" /bin/sh -ec '
+          docker network create --driver bridge --internal --subnet 192.168.1.0/24 \
+            --gateway 192.168.1.254 --ip-range 192.168.1.0/26 "$lan" >/dev/null
+          docker network create --driver bridge --subnet 192.168.200.0/24 \
+            --gateway 192.168.200.1 "$wan" >/dev/null
+          docker pull --platform linux/amd64 "$peer"
+          echo "START: LAN/WAN integration"
+          docker run --detach --platform linux/amd64 --name "$container" --cap-add NET_ADMIN --sysctl net.ipv4.ip_forward=1 \
+            --network "name=$lan,ip=192.168.1.1,driver-opt=com.docker.network.endpoint.ifname=eth0" \
+            --network "name=$wan,ip=192.168.200.2,driver-opt=com.docker.network.endpoint.ifname=eth1" "$image"
+          wait_openwrt
+          docker exec "$container" /bin/sh -ec '
                   test "$(cat /proc/1/comm)" = procd
                   ubus call system board >/dev/null
                   ubus call service list >/dev/null
@@ -324,29 +291,12 @@ jobs:
           docker run --detach --platform linux/amd64 --name "$client" --network "$lan" --ip 192.168.1.10 \
             --cap-add NET_ADMIN "$peer" sleep infinity
 
-      - name: Test OpenWrt networking
-        id: openwrt_network_test
+      - name: Test DHCP
+        id: openwrt_dhcp_test
         if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
-        timeout-minutes: 3
+        timeout-minutes: 2
         run: |
           set -euo pipefail
-          logs_pid=""
-          cleanup() {
-            local rc=$?
-            trap - EXIT
-            if [[ -n "$logs_pid" ]]; then
-              kill "$logs_pid" 2>/dev/null || true
-              wait "$logs_pid" 2>/dev/null || true
-            fi
-            if ((rc != 0)); then
-              docker rm --force --volumes "$container" "$client" "$server" >/dev/null 2>&1 || true
-              docker network rm "$lan" "$wan" >/dev/null 2>&1 || true
-            fi
-            exit "$rc"
-          }
-          trap cleanup EXIT
-          docker logs --follow --timestamps --tail 0 "$container" &
-          logs_pid=$!
           # Remove the Docker-assigned address and require an actual OpenWrt DHCP lease.
           docker exec -i "$client" /bin/sh -ec 'cat > /tmp/ci-dhcp.sh; chmod +x /tmp/ci-dhcp.sh' <<'DHCP_SCRIPT'
           #!/bin/sh
@@ -379,11 +329,25 @@ jobs:
             exit 1
           fi
           echo "PASS: OpenWrt DHCP lease and gateway"
+
+      - name: Test LAN DNS
+        id: openwrt_dns_test
+        if: ${{ !cancelled() && steps.openwrt_dhcp_test.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
           if ! docker exec "$client" /bin/sh -ec 'nslookup wan-test.example.test 192.168.1.1 | grep -F "192.168.200.3"'; then
             echo "FAIL: LAN DNS"
             exit 1
           fi
           echo "PASS: LAN DNS"
+
+      - name: Test NAT
+        id: openwrt_nat_test
+        if: ${{ !cancelled() && steps.openwrt_dns_test.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
           check_nat() {
             local source_ip
             source_ip=$(docker exec "$client" python -c '
@@ -398,6 +362,26 @@ jobs:
             echo "PASS: routed HTTP and NAT source $source_ip"
           }
           check_nat || { echo "FAIL: LAN to WAN NAT"; exit 1; }
+
+      - name: Test firewall4
+        id: openwrt_firewall_test
+        if: ${{ !cancelled() && steps.openwrt_nat_test.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          check_nat() {
+            local source_ip
+            source_ip=$(docker exec "$client" python -c '
+          import urllib.request
+          with urllib.request.urlopen("http://192.168.200.3:8080/", timeout=5) as response:
+              print(response.read().decode())
+          ') || return 1
+            if [[ "$source_ip" != 192.168.200.2 ]]; then
+              echo "FAIL: WAN source $source_ip, expected 192.168.200.2"
+              return 1
+            fi
+            echo "PASS: routed HTTP and NAT source $source_ip"
+          }
           # Prove firewall control with a temporary reject rule on the synthetic endpoint.
           docker exec "$container" /bin/sh -ec '
             uci set firewall.ci_block=rule
@@ -428,6 +412,12 @@ jobs:
           echo "PASS: firewall4 rule removal restores forwarding"
           echo "PASS: LAN/WAN integration"
 
+      - name: Test WAN internet
+        id: openwrt_wan_test
+        if: ${{ !cancelled() && steps.openwrt_firewall_test.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
           # Extend only the disposable WAN configuration; LAN has no Docker egress.
           echo "START: WAN internet and APK integration"
           if ! docker exec "$container" /bin/sh -ec '
@@ -505,27 +495,10 @@ jobs:
 
       - name: Test OpenWrt APK
         id: openwrt_apk_test
-        if: ${{ !cancelled() && steps.openwrt_network_test.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.openwrt_wan_test.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           set -euo pipefail
-          logs_pid=""
-          cleanup() {
-            local rc=$?
-            trap - EXIT
-            if [[ -n "$logs_pid" ]]; then
-              kill "$logs_pid" 2>/dev/null || true
-              wait "$logs_pid" 2>/dev/null || true
-            fi
-            if ((rc != 0)); then
-              docker rm --force --volumes "$container" "$client" "$server" >/dev/null 2>&1 || true
-              docker network rm "$lan" "$wan" >/dev/null 2>&1 || true
-            fi
-            exit "$rc"
-          }
-          trap cleanup EXIT
-          docker logs --follow --timestamps --tail 0 "$container" &
-          logs_pid=$!
           # Exercise the configured signed repositories and install one small new package.
           if ! docker exec "$container" /bin/sh -ec '
             if apk info -e tree; then
@@ -543,38 +516,47 @@ jobs:
           echo "PASS: online APK update and tree installation"
           echo "PASS: WAN internet and APK integration"
 
-      - name: Test OpenWrt setup
-        id: openwrt_setup_test
+      - name: Check public DNS setup
+        id: openwrt_setup_check
         if: ${{ !cancelled() && steps.openwrt_apk_test.outcome == 'success' }}
-        timeout-minutes: 10
+        timeout-minutes: 2
         run: |
           set -euo pipefail
-          logs_pid=""
-          cleanup() {
-            local rc=$?
-            trap - EXIT
-            if [[ -n "$logs_pid" ]]; then
-              kill "$logs_pid" 2>/dev/null || true
-              wait "$logs_pid" 2>/dev/null || true
-            fi
-            docker rm --force --volumes "$container" "$client" "$server" >/dev/null 2>&1 || true
-            docker network rm "$lan" "$wan" >/dev/null 2>&1 || true
-            exit "$rc"
-          }
-          trap cleanup EXIT
-          docker logs --follow --timestamps --tail 0 "$container" &
-          logs_pid=$!
-          echo "START: setup DNS core (container)"
           setup_lan_before=$(docker exec "$container" uci get network.lan.ipaddr)
+          echo "setup_lan_before=$setup_lan_before" >> "$GITHUB_ENV"
           docker cp application/openwrt/setup-container.sh "$container:/tmp/setup-container.sh"
-          if ! docker exec "$container" bash /tmp/setup-container.sh --container --check; then
-            echo "FAIL: setup container preflight"
-            exit 1
-          fi
-          if ! timeout 480s docker exec "$container" bash /tmp/setup-container.sh --container --prepare-core; then
-            echo "FAIL: setup container DNS core preparation"
-            exit 1
-          fi
+          docker exec "$container" bash /tmp/setup-container.sh --container --check
+
+      - name: Test Ali DoH helper
+        id: openwrt_doh_test
+        if: ${{ !cancelled() && steps.openwrt_setup_check.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          timeout 240s docker exec "$container" bash /tmp/setup-container.sh --container --prepare-bootstrap
+
+      - name: Test AliDNS proxy
+        id: openwrt_ali_test
+        if: ${{ !cancelled() && steps.openwrt_doh_test.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          timeout 240s docker exec "$container" bash /tmp/setup-container.sh --container --prepare-ali
+
+      - name: Test Cisco DNSCrypt
+        id: openwrt_cisco_test
+        if: ${{ !cancelled() && steps.openwrt_ali_test.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          timeout 240s docker exec "$container" bash /tmp/setup-container.sh --container --prepare-cisco
+
+      - name: Test DNS Core integration
+        id: openwrt_setup_test
+        if: ${{ !cancelled() && steps.openwrt_cisco_test.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
           if ! docker exec "$container" bash -ec '
             set -o pipefail
             for dns in 127.0.0.1:15311 127.53.1.1 127.53.2.1 127.0.0.1; do
@@ -604,3 +586,15 @@ jobs:
           fi
           echo "PASS: LAN client DNS and HTTPS after setup"
           echo "PASS: setup container DNS core"
+
+      - name: Cleanup test resources
+        id: openwrt_cleanup
+        if: always()
+        timeout-minutes: 2
+        run: |
+          # Collect native logs once, including on failure, then remove only test resources.
+          docker logs --timestamps "$container" 2>/dev/null || true
+          docker exec "$container" logread -e dnsmasq -e netifd -e nginx -e dnscrypt-proxy -e https-dns-proxy 2>/dev/null || true
+          docker logs --timestamps "$server" 2>/dev/null || true
+          docker rm --force --volumes "$container" "$client" "$server" >/dev/null 2>&1 || true
+          docker network rm "$network" "$lan" "$wan" >/dev/null 2>&1 || true

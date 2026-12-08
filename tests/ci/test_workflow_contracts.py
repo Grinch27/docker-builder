@@ -227,38 +227,75 @@ def validate_openwrt_contract(root):
                     "--publish", "/var/run/docker.sock", "test-runtime.sh", "setup-container-ci.sh",
                     "actions/upload-artifact", "Cleanup integration containers"):
         assert retired not in workflow
-    names = ("Build OpenWrt image", "Test OpenWrt standalone", "Create integration containers",
-             "Test OpenWrt networking", "Test OpenWrt APK", "Test OpenWrt setup")
+    names = (
+        "Build OpenWrt image",
+        "Test OpenWrt standalone",
+        "Test dnsmasq standalone",
+        "Test LuCI",
+        "Create integration containers",
+        "Test DHCP",
+        "Test LAN DNS",
+        "Test NAT",
+        "Test firewall4",
+        "Test WAN internet",
+        "Test OpenWrt APK",
+        "Check public DNS setup",
+        "Test Ali DoH helper",
+        "Test AliDNS proxy",
+        "Test Cisco DNSCrypt",
+        "Test DNS Core integration",
+    )
     validate_step_chain(workflow, (
         ("openwrt_build", ("source_checkout",)),
         ("openwrt_test", ("openwrt_build",)),
-        ("openwrt_create", ("openwrt_test",)),
-        ("openwrt_network_test", ("openwrt_create",)),
-        ("openwrt_apk_test", ("openwrt_network_test",)),
-        ("openwrt_setup_test", ("openwrt_apk_test",)),
+        ("openwrt_dnsmasq_test", ("openwrt_test",)),
+        ("openwrt_luci_test", ("openwrt_dnsmasq_test",)),
+        ("openwrt_create", ("openwrt_luci_test",)),
+        ("openwrt_dhcp_test", ("openwrt_create",)),
+        ("openwrt_dns_test", ("openwrt_dhcp_test",)),
+        ("openwrt_nat_test", ("openwrt_dns_test",)),
+        ("openwrt_firewall_test", ("openwrt_nat_test",)),
+        ("openwrt_wan_test", ("openwrt_firewall_test",)),
+        ("openwrt_apk_test", ("openwrt_wan_test",)),
+        ("openwrt_setup_check", ("openwrt_apk_test",)),
+        ("openwrt_doh_test", ("openwrt_setup_check",)),
+        ("openwrt_ali_test", ("openwrt_doh_test",)),
+        ("openwrt_cisco_test", ("openwrt_ali_test",)),
+        ("openwrt_setup_test", ("openwrt_cisco_test",)),
     ))
-    build, standalone, create, network, apk, setup = (inline_run(workflow, name) for name in names)
+    build, standalone, localdns, luci, create, dhcp, dns, nat, firewall, wan, apk, preflight, doh, ali, cisco, setup = (
+        inline_run(workflow, name) for name in names
+    )
     assert "docker buildx build" in build and "--load" in build
     assert "--platform linux/amd64" in build and "local/openwrt:main" in workflow
     for source in (standalone, create):
         assert "docker run --detach" in source and "--cap-add NET_ADMIN" in source
         assert "--entrypoint" not in source and 'cat /proc/1/comm' in source
+        assert "docker logs --follow --timestamps" in source
+    assert "nslookup localhost 127.0.0.1" in localdns
+    assert "X-LuCI-Login-Required: yes" in luci
     assert "--internal --subnet 192.168.1.0/24" in create
     assert "fw4 reload" in create and "nft list table inet fw4" in create
-    assert "udhcpc -n" in network and "check_nat" in network
-    assert "firewall.ci_block.target=REJECT" in network
+    assert "udhcpc -n" in dhcp and "nslookup wan-test.example.test" in dns
+    assert "check_nat" in nat and "firewall.ci_block.target=REJECT" in firewall
+    assert "network.wan.gateway=192.168.200.1" in wan and "LAN HTTPS status" in wan
     assert "apk update" in apk and "apk add tree" in apk
-    assert "docker cp application/openwrt/setup-container.sh" in setup
-    assert "--container --check" in setup and "--container --prepare-core" in setup
+    assert "docker cp application/openwrt/setup-container.sh" in preflight
+    assert "--container --check" in preflight
+    for source, phase in ((doh, "bootstrap"), (ali, "ali"), (cisco, "cisco")):
+        assert "--container --prepare-" + phase in source
     assert "PASS: setup container DNS core" in setup
-    for source in (standalone, create, network, apk, setup):
-        assert "trap cleanup EXIT" in source
-        assert "docker logs --follow --timestamps" in source
-        assert "docker rm --force --volumes" in source
-    validate_inline_steps(workflow, names)
+    assert "if: always()" in workflow.split("      - name: Cleanup test resources\n", 1)[1]
+    cleanup = inline_run(workflow, "Cleanup test resources")
+    assert 'docker rm --force --volumes "$container" "$client" "$server"' in cleanup
+    assert 'docker network rm "$network" "$lan" "$wan"' in cleanup
+    validate_inline_steps(workflow, (*names, "Cleanup test resources"))
     script = (root / "application/openwrt/setup-container.sh").read_text(encoding="utf-8")
+    for phase in ("bootstrap", "ali", "cisco"):
+        assert "--prepare-" + phase in script
     result = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
+
 
 
 def write_warp_test_fixtures(root):

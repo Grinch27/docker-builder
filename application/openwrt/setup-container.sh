@@ -295,9 +295,13 @@ prepare_bootstrap() {
     /etc/init.d/dnsmasq restart
 }
 
-prepare_dnscrypt_core() {
+prepare_ali() {
     wait_ready 127.0.0.1:15311
     install_ali
+}
+
+prepare_cisco() {
+    wait_ready 127.53.1.1
     mkdir -p "$ROOT/instances/cisco/cache"
     _dnscrypt_render_cisco "$ROOT/instances/cisco/dnscrypt-proxy.toml" \
         127.53.2.1:53 '[::1]:15321' 127.53.1.1:53 "$ROOT/instances/cisco/cache/public-resolvers.md"
@@ -332,6 +336,18 @@ CISCO
     chmod 0644 "$ROOT/instances/cisco/dnscrypt-proxy.toml"
 }
 
+prepare_dnscrypt_core() {
+    prepare_ali
+    prepare_cisco
+}
+
+prepare_container_bootstrap() {
+    preflight_container
+    check_runner_clock
+    prepare_bootstrap
+    wait_ready 127.0.0.1:15311
+}
+
 prepare_container_core() {
     preflight_container
     check_runner_clock
@@ -348,6 +364,9 @@ case "${1:-}" in
         case "$2" in
             --check) preflight_container ;;
             --prepare-core) prepare_container_core ;;
+            --prepare-bootstrap) prepare_container_bootstrap ;;
+            --prepare-ali) preflight_container; prepare_ali ;;
+            --prepare-cisco) preflight_container; prepare_cisco ;;
             *) return 2 ;;
         esac ;;
     *) return 2 ;;
@@ -356,7 +375,10 @@ esac
 
 setup_usage() {
     printf '%s\n' 'Usage: bash setup-container.sh --container --check' \
-        '       bash setup-container.sh --container --prepare-core'
+        '       bash setup-container.sh --container --prepare-core' \
+        '       bash setup-container.sh --container --prepare-bootstrap' \
+        '       bash setup-container.sh --container --prepare-ali' \
+        '       bash setup-container.sh --container --prepare-cisco'
 }
 
 setup_dns_multi() {
@@ -371,7 +393,7 @@ main() {
         --container)
             [[ $# == 2 ]] || { setup_usage >&2; return 2; }
             case "$2" in
-                --check|--prepare-core) setup_dns_multi "$@" ;;
+                --check|--prepare-core|--prepare-bootstrap|--prepare-ali|--prepare-cisco) setup_dns_multi "$@" ;;
                 *) setup_usage >&2; return 2 ;;
             esac ;;
         *) setup_usage >&2; return 2 ;;
