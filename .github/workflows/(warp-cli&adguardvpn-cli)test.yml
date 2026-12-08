@@ -134,7 +134,7 @@ jobs:
               adguardvpn-cli --help-all
               adguardvpn-cli config set-mode socks
               adguardvpn-cli config set-socks-port 14664
-              adguardvpn-cli config set-socks-host 127.0.0.1
+              adguardvpn-cli config set-socks-host 0.0.0.0
               adguardvpn-cli config set-tun-routing-mode none
               adguardvpn-cli config set-change-system-dns off
               adguardvpn-cli config set-crash-reporting off
@@ -174,6 +174,7 @@ jobs:
             --name adguardvpn-cli \
             --platform linux/amd64 \
             --network bridge \
+            --publish 127.0.0.1:14664:14664/tcp \
             --mac-address ${{ env.MAC_CONTAINER }} \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
@@ -191,10 +192,10 @@ jobs:
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
             '
           timeout --kill-after 3s 60s docker logs --follow --timestamps adguardvpn-cli || [[ $? == 124 ]]
-          sudo nsenter --net="$(docker inspect --format '{{.NetworkSettings.SandboxKey}}' adguardvpn-cli)" -- curl --disable --fail --silent --show-error \
+          curl --disable --fail --silent --show-error \
             --proxy socks5h://127.0.0.1:14664 --noproxy '' \
-            --connect-timeout 5 --max-time 20 --output /dev/null \
-            --write-out '%{http_code} %{ssl_verify_result}\n' \
+            --connect-timeout 5 --max-time 20 \
+            --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
             https://connectivity.cloudflareclient.com/cdn-cgi/trace
           docker exec adguardvpn-cli adguardvpn-cli logout
           docker stop --time 10 adguardvpn-cli
@@ -275,6 +276,7 @@ jobs:
             --name warp-cli \
             --platform linux/amd64 \
             --network bridge \
+            --publish 127.0.0.1:14664:14664/tcp \
             --mac-address ${{ env.MAC_CONTAINER }} \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
@@ -304,8 +306,9 @@ jobs:
           set -euo pipefail
           # Research: 12 cold-start combinations and 12 dynamic transitions.
           # Unknowns: config reuse after logout, live binding, protocol fallback.
-          # Fixed waits are inputs, not readiness gates. Direct uses Runner DNS.
-          # Keep one WARP netns; isolate each cold start with a fresh AdGuard container.
+          # Fixed waits are inputs, not readiness gates.
+          # Keep one WARP netns and loopback-only published SOCKS port; fresh AdGuard per cold start.
+          # Risk: WARP policy routing or firewall may affect the published ingress path.
           # Record trace results without treating network failures as Step failures.
           adguard_active=0
           adguard_logs=""
@@ -338,8 +341,6 @@ jobs:
           trap cleanup EXIT
           timeout --foreground -k 1s 1500s docker logs --follow --timestamps warp-cli &
           warp_logs=$!
-          warp_netns="$(timeout -k 1s 5s docker inspect --format '{{.NetworkSettings.SandboxKey}}' warp-cli)"
-          echo "Network namespace: $warp_netns"
 
           start_adguard() {
             local protocol="$1" binding="$2" id="$3" binding_rc=0
@@ -383,15 +384,8 @@ jobs:
             sleep 20
             echo "$(date --utc --iso-8601=ns) === OBSERVE $1 ==="
             timeout -k 1s 3s docker exec warp-cli warp-cli --accept-tos status || echo "WARP status exit=$?"
-            echo "$(date --utc --iso-8601=ns) Direct trace (Runner resolver):"
-            timeout -k 1s 6s sudo -n nsenter --net="$warp_netns" -- curl --disable --silent --show-error \
-              --noproxy '*' --connect-timeout 3 --max-time 5 \
-              --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
-              https://connectivity.cloudflareclient.com/cdn-cgi/trace || rc=$?
-            echo "TRACE direct exit=$rc"
-            rc=0
-            echo "$(date --utc --iso-8601=ns) AdGuard SOCKS5h trace:"
-            timeout -k 1s 13s sudo -n nsenter --net="$warp_netns" -- curl --disable --silent --show-error \
+            echo "$(date --utc --iso-8601=ns) AdGuard SOCKS5h trace (Runner):"
+            timeout -k 1s 13s curl --disable --silent --show-error \
               --proxy socks5h://127.0.0.1:14664 --noproxy '' \
               --connect-timeout 3 --max-time 12 \
               --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
