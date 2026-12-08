@@ -467,7 +467,7 @@ jobs:
       - name: Test OpenWrt APK
         id: openwrt_apk_test
         if: ${{ !cancelled() && steps.openwrt_wan_test.outcome == 'success' }}
-        timeout-minutes: 3
+        timeout-minutes: 4
         run: |
           set -euo pipefail
           # Exercise the configured signed repositories and install one small new package.
@@ -476,8 +476,16 @@ jobs:
               echo "tree already installed; cannot establish a new installation"
               exit 1
             fi
-            apk update
-            apk add tree
+            # Retry transient repository I/O failures; never accept an incomplete index.
+            for attempt in 1 2 3; do
+              if timeout 45s apk update; then
+                break
+              fi
+              echo "APK update failed (attempt $attempt/3)" >&2
+              test "$attempt" -lt 3 || exit 1
+              sleep 3
+            done
+            timeout 60s apk add tree
             apk info -e tree
             tree --version
           '; then
@@ -489,7 +497,7 @@ jobs:
 
       - name: Check public DNS setup
         id: openwrt_setup_check
-        if: ${{ !cancelled() && steps.openwrt_apk_test.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.openwrt_wan_test.outcome == 'success' }}
         timeout-minutes: 2
         run: |
           set -euo pipefail

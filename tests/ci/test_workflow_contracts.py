@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TEXT = (ROOT / ".github/workflows/gpt_dev.yml").read_text(encoding="utf-8")
 WARP_WORKFLOW_NAME = "(warp-cli&adguardvpn-cli)test.yml"
 OPENWRT_WORKFLOW_NAME = "(openwrt)test.yml"
+COMPILER_WORKFLOW_NAME = "(compiler)test.yml"
 def job_blocks(text):
     body = text.split("\njobs:\n", 1)[1]
     matches = list(re.finditer(r"^  ([a-zA-Z0-9_-]+):\s*$", body, re.MULTILINE))
@@ -39,8 +40,9 @@ def dependencies(block):
 def validate_workflow(root):
     flow = root / ".github/workflows"
     files = {p.name for p in flow.glob("*.y*ml")}
-    expected = {"gpt_dev.yml", "download_artifact.yml", WARP_WORKFLOW_NAME, OPENWRT_WORKFLOW_NAME}
-    assert files == expected, f"Expected exactly four workflows, got {sorted(files)}"
+    expected = {"gpt_dev.yml", "download_artifact.yml", WARP_WORKFLOW_NAME,
+                OPENWRT_WORKFLOW_NAME, COMPILER_WORKFLOW_NAME}
+    assert files == expected, f"Unexpected workflow set: {sorted(files)}"
     for path in flow.glob("*.y*ml"):
         for ref in re.findall(r"uses:\s+\./\.github/workflows/([a-zA-Z0-9_.-]+\.yml)", path.read_text(encoding="utf-8")):
             assert ref in expected, f"Dangling reusable workflow reference: {path.name} -> {ref}"
@@ -81,7 +83,7 @@ def validate_workflow(root):
         visit(key)
     validate_warp_adguard_contract(root)
     validate_openwrt_contract(root)
-    print(f"Unified Job graph: PASS ({len(blocks)} core Jobs, 4 workflows total)")
+    print(f"Unified Job graph: PASS ({len(blocks)} core Jobs, {len(files)} workflows total)")
 
 
 
@@ -257,7 +259,7 @@ def validate_openwrt_contract(root):
         ("openwrt_firewall_test", ("openwrt_nat_test",)),
         ("openwrt_wan_test", ("openwrt_firewall_test",)),
         ("openwrt_apk_test", ("openwrt_wan_test",)),
-        ("openwrt_setup_check", ("openwrt_apk_test",)),
+        ("openwrt_setup_check", ("openwrt_wan_test",)),
         ("openwrt_doh_test", ("openwrt_setup_check",)),
         ("openwrt_ali_test", ("openwrt_doh_test",)),
         ("openwrt_cisco_test", ("openwrt_ali_test",)),
@@ -274,12 +276,15 @@ def validate_openwrt_contract(root):
         assert "docker logs --follow --timestamps" in source
     assert "nslookup localhost 127.0.0.1" in localdns
     assert "X-LuCI-Login-Required: yes" in luci
-    assert "--internal --subnet 192.168.1.0/24" in create
+    assert create.count("--internal --subnet 192.168.1.0/24") == 1
+    assert create.count('docker run --detach --platform linux/amd64 --name "$container"') == 1
     assert "fw4 reload" in create and "nft list table inet fw4" in create
     assert "udhcpc -n" in dhcp and "nslookup wan-test.example.test" in dns
     assert "check_nat" in nat and "firewall.ci_block.target=REJECT" in firewall
     assert "network.wan.gateway=192.168.200.1" in wan and "LAN HTTPS status" in wan
-    assert "apk update" in apk and "apk add tree" in apk
+    assert "for attempt in 1 2 3" in apk and "timeout 45s apk update" in apk
+    assert "timeout 60s apk add tree" in apk
+    assert "steps.openwrt_apk_test.outcome" not in workflow
     assert "docker cp application/openwrt/setup-container.sh" in preflight
     assert "--container --check" in preflight
     for source, phase in ((doh, "bootstrap"), (ali, "ali"), (cisco, "cisco")):
@@ -302,6 +307,7 @@ def write_warp_test_fixtures(root):
     relative_paths = (
         ".github/workflows/" + WARP_WORKFLOW_NAME,
         ".github/workflows/" + OPENWRT_WORKFLOW_NAME,
+        ".github/workflows/" + COMPILER_WORKFLOW_NAME,
         "application/openwrt/setup-container.sh",
     )
     for relative in relative_paths:
@@ -346,6 +352,39 @@ class WorkflowContractTests(unittest.TestCase):
             write_warp_test_fixtures(root)
             with self.assertRaisesRegex(AssertionError,'Dangling reusable'):
                 validate_workflow(root)
+
+    def test_openwrt_apk_retry_is_bounded_and_requires_complete_index(self):
+        workflow = (ROOT / ".github/workflows" / OPENWRT_WORKFLOW_NAME).read_text(encoding="utf-8")
+        source = inline_run(workflow, "Test OpenWrt APK")
+        body = source.split("for attempt in 1 2 3;", 1)[1].split(
+            "timeout 60s apk add tree", 1)[0]
+        body = "for attempt in 1 2 3;" + body + "timeout 60s apk add tree\n"
+        harness = """
+updates=0
+apk() {
+    case "$1" in
+        update)
+            updates=$((updates + 1))
+            echo "UPDATE $updates"
+            test "$updates" -gt "$FAIL_UPDATES"
+            ;;
+        add)
+            echo "INSTALL"
+            ;;
+        *) return 2 ;;
+    esac
+}
+timeout() { shift; "$@"; }
+sleep() { :; }
+"""
+        for failures, attempts, success in ((0, 1, True), (1, 2, True), (2, 3, True), (3, 3, False)):
+            with self.subTest(failures=failures):
+                result = subprocess.run(
+                    ["sh", "-ec"], input=harness + body, text=True, capture_output=True,
+                    env=dict(os.environ, FAIL_UPDATES=str(failures)))
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                self.assertEqual(result.stdout.count("UPDATE "), attempts)
+                self.assertEqual("INSTALL" in result.stdout, success)
 
     def test_warp_adguard_workflow_isolated_and_secret_only(self):
         validate_warp_adguard_contract(ROOT)
