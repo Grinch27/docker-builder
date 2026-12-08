@@ -1,0 +1,355 @@
+# Requirements: bootstrap a general compiler image and reuse the independent VPN tests.
+# Unknowns: Ubuntu devel APT availability, Docker client/daemon compatibility and runtime VPN connectivity.
+# Follow-up: expand build dependencies after the initial Docker capability test.
+# Risk: host Docker socket grants host-level control; use disposable GitHub-hosted runners only.
+# Verification: execute both buildx builds and standalone tests inside compiler; no push or publication.
+# Scope: single workflow, no shared Dockerfile changes, no joint VPN experiment.
+name: "(compiler)test"
+
+'on':
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/(compiler)test.yml'
+
+run-name: >-
+  Compiler -
+  ${{ github.event_name }} -
+  ${{ github.ref_name }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+  DEBCONF_NONINTERACTIVE_SEEN: "true"
+  APT_LISTCHANGES_FRONTEND: none
+  NEEDRESTART_MODE: a
+  FORCE_UNSAFE_CONFIGURE: "1"
+  TZ: Etc/UTC
+  DISPLAY_TZ: Etc/UTC
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+  # Git
+  GIT_TERMINAL_PROMPT: "0"
+  # Docker/BuildKit
+  DOCKER_BUILDKIT: "1"
+
+jobs:
+  runner-image:
+    name: ubuntu-latest - runner-image
+    runs-on: ubuntu-latest
+    outputs:
+      RUNNER_IMAGE: ${{ steps.runner-image_resolve.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Resolve runner-image
+        id: runner-image_resolve
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+
+  test:
+    name: >-
+      ${{ needs.runner-image.outputs.RUNNER_IMAGE }} -
+      Compiler Test
+    needs: runner-image
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    timeout-minutes: 45
+    env:
+      MAC_CONTAINER: "02:00:00:00:81:19"
+      TOTP_PY: |
+        import base64
+        import hmac
+        import sys
+        import time
+        secret = "".join(sys.stdin.read().split())
+        key = base64.b32decode(secret + "=" * (-len(secret) % 8), casefold=True)
+        counter = (int(time.time()) // 30).to_bytes(8, "big")
+        digest = hmac.digest(key, counter, "sha1")
+        offset = digest[-1] & 0x0f
+        value = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
+        print(f"{value % 1_000_000:06d}")
+    steps:
+      - name: Checkout source
+        id: source_checkout
+        uses: actions/checkout@main
+        with:
+          persist-credentials: false
+
+      - name: Build compiler image
+        id: compiler_build
+        if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --pull \
+            --load \
+            --file - \
+            --tag local/compiler:test \
+            . <<'DOCKERFILE'
+          FROM ubuntu:devel
+          ENV DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
+          RUN apt-get -o APT::Update::Error-Mode=any update \
+              && apt-get install -y --no-install-recommends \
+                  bash sudo coreutils findutils diffutils util-linux procps file \
+                  ca-certificates curl wget git git-lfs gnupg jq rsync openssh-client \
+                  tar gzip bzip2 xz-utils zstd zip unzip patch \
+                  build-essential binutils bc bison flex gawk \
+                  autoconf automake libtool pkgconf cmake ninja-build \
+                  python3 python3-pip python3-venv perl \
+                  libssl-dev libelf-dev libncurses-dev zlib1g-dev \
+                  tmux iproute2 iputils-ping docker.io docker-buildx \
+              && apt-get clean \
+              && rm -rf /var/lib/apt/lists/*
+          DOCKERFILE
+
+      - name: Start compiler container
+        id: compiler_start
+        if: ${{ !cancelled() && steps.compiler_build.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          docker run --detach \
+            --name compiler \
+            --platform linux/amd64 \
+            --network host \
+            --volume /var/run/docker.sock:/var/run/docker.sock \
+            --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            --volume "$RUNNER_TEMP:$RUNNER_TEMP" \
+            --workdir "$GITHUB_WORKSPACE" \
+            --env DOCKER_BUILDKIT \
+            --entrypoint /bin/bash \
+            local/compiler:test -euc 'exec sleep infinity'
+          docker exec compiler cat /etc/os-release
+          docker exec compiler docker version
+          docker exec compiler docker buildx version
+
+      - name: Build AdGuard VPN CLI image
+        id: adguardvpn-cli_build
+        if: ${{ !cancelled() && steps.compiler_start.outcome == 'success' }}
+        shell: docker exec compiler bash --noprofile --norc -e -o pipefail {0}
+        run: |
+          set -euo pipefail
+          # Requirements: isolate anonymous version discovery to this test build.
+          # Risk: upstream metadata or the shared Dockerfile layout may change.
+          dockerfile="$(sed -f /dev/stdin application/adguardvpn-cli/release.Dockerfile <<'SED'
+          s/^RUN --mount=type=secret,id=github_token,required=false /RUN /
+          /^    # https:\/\/api\.github\.com\/repos\/AdguardTeam\/AdGuardVPNCLI\/tags$/,/^    && if \[ "${tag_target}" = beta \]/c\
+              \&\& tag_download=$(set -o pipefail; curl -fsSL "https://raw.githubusercontent.com/AdguardTeam/AdGuardVPNCLI/master/scripts/${tag_target}/badge.json" | jq -er '.message | strings') \\\
+              \&\& test -n "${tag_download}" \\\
+              \&\& asset_version=${tag_download#v} \\
+          s|curl -fsSL \${URL_download} -o \${FILE_download}|curl -fsSL "${URL_download}" -o "${FILE_download}"|
+          SED
+          )"
+          grep -Fq '/badge.json' <<< "$dockerfile"
+          if grep -Eq 'github_token|api\.github\.com|adguard-github\.curlrc' <<< "$dockerfile"; then
+            echo 'Unexpected AdGuard Dockerfile layout' >&2
+            exit 1
+          fi
+          printf '%s\n' "$dockerfile" | docker buildx build \
+            --platform linux/amd64 \
+            --pull \
+            --load \
+            --file - \
+            --build-arg base_image=alpine:edge \
+            --build-arg build_arg=update_channel=release \
+            --tag local/adguardvpn-cli:release \
+            application/adguardvpn-cli
+
+      - name: Prepare and log in to AdGuard VPN
+        id: adguardvpn-cli_config
+        if: ${{ !cancelled() && steps.adguardvpn-cli_build.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
+          ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
+          ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
+        shell: docker exec --env RUNNER_TEMP --env GITHUB_ENV --env ADGUARD_USERNAME --env ADGUARD_PASSWORD --env ADGUARD_TOTP --env TOTP_PY compiler bash --noprofile --norc -e -o pipefail {0}
+        run: |
+          # Non-loopback SOCKS listeners require authentication in AdGuard CLI.
+          # Generate a disposable, job-local proxy password; never reuse VPN credentials.
+          umask 077
+          SOCKS_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+          echo "::add-mask::$SOCKS_PASSWORD"
+          export SOCKS_PASSWORD
+          printf 'SOCKS_PASSWORD=%s\n' "$SOCKS_PASSWORD" >> "$GITHUB_ENV"
+          docker run --detach \
+            --name adguardvpn-cli \
+            --platform linux/amd64 \
+            --network bridge \
+            --mac-address ${{ env.MAC_CONTAINER }} \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --device /dev/net/tun:/dev/net/tun \
+            --env ADGUARD_USERNAME \
+            --env ADGUARD_PASSWORD \
+            --env ADGUARD_TOTP \
+            --env SOCKS_PASSWORD \
+            --entrypoint /bin/sh \
+            local/adguardvpn-cli:release -euxc 'exec sleep infinity'
+          docker exec adguardvpn-cli /bin/sh -euxc '
+              uname -a
+              rm -rf /root/.local/share/adguardvpn-cli
+              adguardvpn-cli --help-all
+              adguardvpn-cli config set-mode socks
+              adguardvpn-cli config set-socks-port 14664
+              adguardvpn-cli config set-socks-username runner
+              adguardvpn-cli config set-socks-password "$SOCKS_PASSWORD"
+              adguardvpn-cli config set-socks-host 0.0.0.0
+              adguardvpn-cli config set-tun-routing-mode none
+              adguardvpn-cli config set-change-system-dns off
+              adguardvpn-cli config set-crash-reporting off
+              adguardvpn-cli config set-telemetry off
+              adguardvpn-cli config set-protocol http2
+              adguardvpn-cli config set-bound-if-override ""
+              adguardvpn-cli config set-debug-logging on
+              adguardvpn-cli config set-show-hints off
+              adguardvpn-cli config set-show-notifications off
+              # adguardvpn-cli config set-dns 127.0.0.1
+              adguardvpn-cli --version
+            '
+
+          tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 "exec docker exec --interactive --tty adguardvpn-cli /bin/sh -euxc 'exec adguardvpn-cli login --username \"\$ADGUARD_USERNAME\" --password \"\$ADGUARD_PASSWORD\"'" \; set-option -w remain-on-exit on
+          sleep 3
+          totp="$(docker exec adguardvpn-cli printenv ADGUARD_TOTP | python3 -c "$TOTP_PY")"
+          tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
+          sleep 3
+          tmux -L adguard-login kill-server 2>/dev/null || true
+
+          docker cp \
+            adguardvpn-cli:/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf \
+            "$RUNNER_TEMP/adguardvpn-cli.conf"
+          sudo chown 0:0 "$RUNNER_TEMP/adguardvpn-cli.conf"
+          sudo chmod 600 "$RUNNER_TEMP/adguardvpn-cli.conf"
+          docker exec adguardvpn-cli adguardvpn-cli logout
+          docker stop adguardvpn-cli
+          docker rm --volumes adguardvpn-cli
+
+      - name: Connect AdGuard VPN (60s)
+        id: adguardvpn-cli_test
+        if: ${{ !cancelled() && steps.adguardvpn-cli_config.outcome == 'success' }}
+        timeout-minutes: 3
+        shell: docker exec --env RUNNER_TEMP --env SOCKS_PASSWORD compiler bash --noprofile --norc -e -o pipefail {0}
+        run: |
+          test -s "$RUNNER_TEMP/adguardvpn-cli.conf"
+          docker run --detach \
+            --name adguardvpn-cli \
+            --platform linux/amd64 \
+            --network bridge \
+            --publish 127.0.0.1:14664:14664/tcp \
+            --mac-address ${{ env.MAC_CONTAINER }} \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --device /dev/net/tun:/dev/net/tun \
+            --volume "$RUNNER_TEMP/adguardvpn-cli.conf:/tmp/adguardvpn-cli.conf:ro" \
+            --entrypoint /bin/sh \
+            local/adguardvpn-cli:release -euxc 'exec sleep infinity'
+          docker exec adguardvpn-cli /bin/sh -euxc '
+              umask 077
+              mkdir -p /root/.local/share/adguardvpn-cli
+              cp /tmp/adguardvpn-cli.conf /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
+              chmod 600 /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
+            '
+          docker exec --detach adguardvpn-cli /bin/sh -euxc '
+              exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
+            '
+          timeout --kill-after 3s 60s docker logs --follow --timestamps adguardvpn-cli || [[ $? == 124 ]]
+          curl --disable --fail --silent --show-error \
+            --proxy socks5h://127.0.0.1:14664 --noproxy '' \
+            --proxy-user "runner:$SOCKS_PASSWORD" \
+            --connect-timeout 5 --max-time 20 \
+            --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
+            https://connectivity.cloudflareclient.com/cdn-cgi/trace
+          docker exec adguardvpn-cli adguardvpn-cli logout
+          docker stop --time 10 adguardvpn-cli
+          docker rm --volumes adguardvpn-cli
+
+      - name: Build Cloudflare WARP image
+        id: warp-cli_build
+        if: ${{ !cancelled() && steps.compiler_start.outcome == 'success' }}
+        shell: docker exec --env GITHUB_OUTPUT compiler bash --noprofile --norc -e -o pipefail {0}
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 ubuntu:devel
+          base_image="$(docker image inspect --format '{{index .RepoDigests 0}}' ubuntu:devel)"
+          echo "base_image=$base_image" >> "$GITHUB_OUTPUT"
+          docker buildx build \
+            --platform linux/amd64 \
+            --pull \
+            --load \
+            --file application/cloudflare-warp/latest.Dockerfile \
+            --build-arg base_image="$base_image" \
+            --tag local/cloudflare-warp:latest \
+            application/cloudflare-warp
+
+      - name: Test WARP standalone (60s)
+        id: warp-cli_test
+        if: ${{ !cancelled() && steps.warp-cli_build.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          WARP_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
+          WARP_CLIENT_ID: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
+          WARP_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
+        shell: docker exec --env RUNNER_TEMP --env WARP_ORGANIZATION --env WARP_CLIENT_ID --env WARP_CLIENT_SECRET compiler bash --noprofile --norc -e -o pipefail {0}
+        run: |
+          umask 077
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from xml.sax.saxutils import escape
+          
+          values = {
+              'organization': os.environ['WARP_ORGANIZATION'],
+              'auth_client_id': os.environ['WARP_CLIENT_ID'],
+              'auth_client_secret': os.environ['WARP_CLIENT_SECRET'],
+          }
+          xml = '<dict>\n' + ''.join(
+              f'<key>{key}</key><string>{escape(value)}</string>\n'
+              for key, value in values.items()
+          ) + (
+              '<key>auto_connect</key><integer>0</integer>\n'
+              '<key>switch_locked</key><false/>\n'
+              '<key>onboarding</key><false/>\n'
+              '<key>service_mode</key><string>warp</string>\n</dict>\n'
+          )
+          (Path(os.environ['RUNNER_TEMP']) / 'compiler-mdm.xml').write_text(xml, encoding='utf-8')
+          PY
+          docker run --detach \
+            --name warp-cli \
+            --platform linux/amd64 \
+            --network bridge \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --device /dev/net/tun:/dev/net/tun \
+            --cap-add NET_ADMIN --cap-add NET_RAW \
+            --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+            --sysctl net.ipv6.conf.default.disable_ipv6=0 \
+            --volume "$RUNNER_TEMP/compiler-mdm.xml:/tmp/mdm.xml:ro" \
+            --entrypoint /bin/sh \
+            local/cloudflare-warp:latest -euxc '
+              umask 077
+              mkdir --parents /var/lib/cloudflare-warp
+              chmod 700 /var/lib/cloudflare-warp
+              rm -f /var/lib/cloudflare-warp/mdm.xml
+              cp /tmp/mdm.xml /var/lib/cloudflare-warp/mdm.xml
+              chmod 600 /var/lib/cloudflare-warp/mdm.xml
+              exec /bin/warp-svc
+            '
+          timeout 30s bash -c 'until docker exec warp-cli warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done'
+          docker exec warp-cli warp-cli --accept-tos disconnect
+          docker exec warp-cli warp-cli --accept-tos connect
+          timeout --kill-after 3s 60s docker logs --follow --timestamps warp-cli || [[ $? == 124 ]]
+          docker rm --force --volumes warp-cli
+
+      - name: Remove compiler container
+        id: compiler_cleanup
+        if: ${{ always() && steps.compiler_start.outcome != 'skipped' }}
+        timeout-minutes: 3
+        run: |
+          docker rm --force --volumes compiler
+          sudo rm -f "$RUNNER_TEMP/compiler-mdm.xml" "$RUNNER_TEMP/adguardvpn-cli.conf"
