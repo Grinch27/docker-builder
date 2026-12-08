@@ -373,3 +373,6 @@ if ! docker exec "$container" /bin/sh -ec '
 fi
 report "PASS: online APK update and tree installation"
 report "PASS: WAN internet and APK integration"
+
+# Reuse the live test containers before EXIT cleanup.
+source application/openwrt/setup-container-ci.sh
