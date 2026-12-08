@@ -153,7 +153,8 @@ jobs:
                   lvm2 dmsetup parted fdisk e2fsprogs dosfstools f2fs-tools btrfs-progs xfsprogs \
                   erofs-utils mtd-utils mtools cryptsetup xorriso debootstrap mmdebstrap \
                   fakechroot proot qemu-user qemu-user-static qemu-system-x86 qemu-system-arm \
-                  qemu-utils binfmt-support systemd-container"; \
+                  qemu-utils binfmt-support systemd-container \
+                  libffi-dev libxml2-dev libxslt1-dev"; \
               candidates="$(LC_ALL=C apt-cache policy $optional_packages)"; \
               available_packages="$(printf '%s\n' "$candidates" | awk -v requested="$optional_packages" ' \
                   /^[^[:space:]]+:/ { package = $1; sub(/:$/, "", package) } \
