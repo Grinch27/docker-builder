@@ -115,20 +115,8 @@ jobs:
                   uglifyjs vim xsltproc"; \
               candidates="$(LC_ALL=C apt-cache policy $optional_packages)"; \
               available_packages="$(printf '%s\n' "$candidates" | awk -v requested="$optional_packages" ' \
-                  /^[^[:space:]]+:/ { package =           RUN apt-get -o APT::Update::Error-Mode=any update \
-              && apt-get install -y --no-install-recommends \
-; sub(/:$/, "", package) } \
-                            RUN apt-get -o APT::Update::Error-Mode=any update \
-              && apt-get install -y --no-install-recommends \
- == "Candidate:" &&                   bash sudo coreutils findutils diffutils util-linux procps file \
-                  ca-certificates curl wget git git-lfs gnupg jq rsync openssh-client \
-                  tar gzip bzip2 xz-utils zstd zip unzip patch \
-                  build-essential binutils bc bison flex gawk \
-                  autoconf automake libtool pkgconf cmake ninja-build \
-                  python3 python3-pip python3-venv perl \
-                  libssl-dev libelf-dev libncurses-dev zlib1g-dev \
-                  tmux iproute2 iputils-ping docker.io docker-buildx \
- != "(none)" { available[package] = 1 } \
+                  /^[^[:space:]]+:/ { package = $1; sub(/:$/, "", package) } \
+                  $1 == "Candidate:" && $2 != "(none)" { available[package] = 1 } \
                   END { \
                     count = split(requested, packages); \
                     for (i = 1; i <= count; i++) { \
