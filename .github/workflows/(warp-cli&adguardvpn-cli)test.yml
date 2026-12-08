@@ -314,7 +314,7 @@ jobs:
         timeout-minutes: 25
         run: |
           set -euo pipefail
-          # Research: OFF-first pre-bound HTTP/2; second ON followed by five minutes of sampling.
+          # Research: OFF-first pre-bound QUIC; second ON followed by five minutes of sampling.
           # Unknowns: sustained connectivity and actual egress interface after session recovery.
           # Fixed waits are inputs, not readiness gates.
           # Keep one WARP netns and loopback-only published SOCKS port; fresh AdGuard per cold start.
@@ -415,16 +415,16 @@ jobs:
           }
           # Keep one Connect process and the same binding; do not switch OFF after R3.
           # Five fixed 60s waits, each followed by one trace; no network acceptance gate.
-          start_adguard http2 CloudflareWARP http2-R0
-          observe "http2-R0 protocol=http2 warp=OFF binding=CloudflareWARP cold"
+          start_adguard quic CloudflareWARP quic-R0
+          observe "quic-R0 protocol=quic warp=OFF binding=CloudflareWARP cold"
           switch_warp connect
-          observe "http2-R1 protocol=http2 warp=ON binding=CloudflareWARP dynamic"
+          observe "quic-R1 protocol=quic warp=ON binding=CloudflareWARP dynamic"
           switch_warp disconnect
-          observe "http2-R2 protocol=http2 warp=OFF binding=CloudflareWARP dynamic"
+          observe "quic-R2 protocol=quic warp=OFF binding=CloudflareWARP dynamic"
           switch_warp connect
-          observe "http2-R3 protocol=http2 warp=ON binding=CloudflareWARP dynamic"
+          observe "quic-R3 protocol=quic warp=ON binding=CloudflareWARP dynamic"
           for minute in 1 2 3 4 5; do
-            observe "http2-R3-M$minute protocol=http2 warp=ON binding=CloudflareWARP hold" 60 1
+            observe "quic-R3-M$minute protocol=quic warp=ON binding=CloudflareWARP hold" 60 1
           done
           stop_adguard
           echo "$(date --utc --iso-8601=ns) === MATRIX COMPLETE ==="
