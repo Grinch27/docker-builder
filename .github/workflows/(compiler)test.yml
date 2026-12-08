@@ -95,9 +95,32 @@ jobs:
             . <<'DOCKERFILE'
           FROM ubuntu:devel
           ENV DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
-          RUN apt-get -o APT::Update::Error-Mode=any update \
-              && apt-get install -y --no-install-recommends \
+          # OpenWrt dependencies: Grinch27/github-actions/.github/actions/apt-openwrt/action.yml
+          # Preserve required packages; skip only optional packages without an APT candidate.
+          RUN set -eu; \
+              apt-get -o APT::Update::Error-Mode=any update; \
+              apt-get install -y --no-install-recommends \
                   bash sudo coreutils findutils diffutils util-linux procps file \
+                  ca-certificates curl wget git git-lfs gnupg jq rsync openssh-client tar \
+                  gzip bzip2 xz-utils zstd zip unzip patch build-essential binutils bc \
+                  bison flex gawk autoconf automake libtool pkgconf cmake ninja-build \
+                  python3 python3-pip python3-venv perl libssl-dev libelf-dev \
+                  libncurses-dev zlib1g-dev tmux iproute2 iputils-ping docker.io \
+                  docker-buildx gcc g++ genisoimage make; \
+              optional_packages="7zip ack antlr3 asciidoc autopoint clang clangd cpio device-tree-compiler \
+                  dwarves ecj fastjar gperf haveged help2man intltool libglib2.0-dev \
+                  libgmp-dev libltdl-dev libmpc-dev libmpfr-dev libreadline-dev libxml2 \
+                  libxml2-utils lld lldb lz4 lzop python3-setuptools python3-socks \
+                  python3-unidecode re2c schedtool scons squashfs-tools subversion swig \
+                  uglifyjs vim xsltproc"; \
+              candidates="$(LC_ALL=C apt-cache policy $optional_packages)"; \
+              available_packages="$(printf '%s\n' "$candidates" | awk -v requested="$optional_packages" ' \
+                  /^[^[:space:]]+:/ { package =           RUN apt-get -o APT::Update::Error-Mode=any update \
+              && apt-get install -y --no-install-recommends \
+; sub(/:$/, "", package) } \
+                            RUN apt-get -o APT::Update::Error-Mode=any update \
+              && apt-get install -y --no-install-recommends \
+ == "Candidate:" &&                   bash sudo coreutils findutils diffutils util-linux procps file \
                   ca-certificates curl wget git git-lfs gnupg jq rsync openssh-client \
                   tar gzip bzip2 xz-utils zstd zip unzip patch \
                   build-essential binutils bc bison flex gawk \
@@ -105,8 +128,20 @@ jobs:
                   python3 python3-pip python3-venv perl \
                   libssl-dev libelf-dev libncurses-dev zlib1g-dev \
                   tmux iproute2 iputils-ping docker.io docker-buildx \
-              && apt-get clean \
-              && rm -rf /var/lib/apt/lists/*
+ != "(none)" { available[package] = 1 } \
+                  END { \
+                    count = split(requested, packages); \
+                    for (i = 1; i <= count; i++) { \
+                      if (packages[i] in available) printf "%s ", packages[i]; \
+                      else printf "No APT candidate for %s\n", packages[i] > "/dev/stderr"; \
+                    } \
+                  }')"; \
+              if [ -n "$available_packages" ]; then \
+                  apt-get install -y --no-install-recommends $available_packages; \
+              fi; \
+              ln -sf /usr/bin/python3 /usr/bin/python; \
+              apt-get clean; \
+              rm -rf /var/lib/apt/lists/*
           DOCKERFILE
 
       - name: Start compiler container
