@@ -314,8 +314,8 @@ jobs:
         timeout-minutes: 25
         run: |
           set -euo pipefail
-          # Research: OFF-first pre-bound HTTP/2; two WARP cycles with extended ON holds.
-          # Unknowns: whether time alone or repeated switching enables session recovery.
+          # Research: OFF-first pre-bound HTTP/2; second ON followed by five minutes of sampling.
+          # Unknowns: sustained connectivity and actual egress interface after session recovery.
           # Fixed waits are inputs, not readiness gates.
           # Keep one WARP netns and loopback-only published SOCKS port; fresh AdGuard per cold start.
           # Risk: WARP policy routing or firewall may affect the published ingress path.
@@ -390,13 +390,13 @@ jobs:
           }
 
           observe() {
-            local sample rc
+            local sample rc samples="${3:-3}"
             sleep "${2:-20}"
             echo "$(date --utc --iso-8601=ns) === OBSERVE $1 ==="
             timeout -k 1s 3s docker exec warp-cli warp-cli --accept-tos status || echo "WARP status exit=$?"
-            for sample in 1 2 3; do
+            for ((sample=1; sample<=samples; sample++)); do
               rc=0
-              echo "$(date --utc --iso-8601=ns) AdGuard SOCKS5h trace (Runner) sample=$sample/3:"
+              echo "$(date --utc --iso-8601=ns) AdGuard SOCKS5h trace (Runner) sample=$sample/$samples:"
               timeout -k 1s 13s curl --disable --silent --show-error \
                 --proxy socks5h://127.0.0.1:14664 --noproxy '' \
                 --proxy-user "runner:$SOCKS_PASSWORD" \
@@ -404,7 +404,7 @@ jobs:
                 --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
                 https://connectivity.cloudflareclient.com/cdn-cgi/trace || rc=$?
               echo "TRACE socks5h exit=$rc"
-              if (( sample < 3 )); then sleep 5; fi
+              if (( sample < samples )); then sleep 5; fi
             done
             echo "$(date --utc --iso-8601=ns) === END $1 ==="
           }
@@ -413,16 +413,18 @@ jobs:
             echo "$(date --utc --iso-8601=ns) === WARP $1 ==="
             timeout -k 1s 10s docker exec warp-cli warp-cli --accept-tos "$1" || echo "WARP $1 exit=$?"
           }
-          # Keep one Connect process and the same binding; vary only WARP state.
-          # After each early ON observation, hold ON for 60s before sampling again.
+          # Keep one Connect process and the same binding; do not switch OFF after R3.
+          # Five fixed 60s waits, each followed by one trace; no network acceptance gate.
           start_adguard http2 CloudflareWARP http2-R0
           observe "http2-R0 protocol=http2 warp=OFF binding=CloudflareWARP cold"
-          for cycle in 1 2; do
-            switch_warp connect
-            observe "http2-R$((2 * cycle - 1))a protocol=http2 warp=ON binding=CloudflareWARP dynamic"
-            observe "http2-R$((2 * cycle - 1))b protocol=http2 warp=ON binding=CloudflareWARP hold" 60
-            switch_warp disconnect
-            observe "http2-R$((2 * cycle)) protocol=http2 warp=OFF binding=CloudflareWARP dynamic"
+          switch_warp connect
+          observe "http2-R1 protocol=http2 warp=ON binding=CloudflareWARP dynamic"
+          switch_warp disconnect
+          observe "http2-R2 protocol=http2 warp=OFF binding=CloudflareWARP dynamic"
+          switch_warp connect
+          observe "http2-R3 protocol=http2 warp=ON binding=CloudflareWARP dynamic"
+          for minute in 1 2 3 4 5; do
+            observe "http2-R3-M$minute protocol=http2 warp=ON binding=CloudflareWARP hold" 60 1
           done
           stop_adguard
           echo "$(date --utc --iso-8601=ns) === MATRIX COMPLETE ==="
