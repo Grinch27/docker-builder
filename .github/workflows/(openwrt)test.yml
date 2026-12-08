@@ -112,6 +112,7 @@ jobs:
           docker network create --driver bridge "$network" >/dev/null
           docker run --detach --platform linux/amd64 --name "$container" --network "$network" --cap-add NET_ADMIN "$image"
           wait_openwrt
+          timeout 45s bash -c 'until docker exec "$container" /bin/sh -ec "test \"\$(ubus call network.interface.lan status | jsonfilter -e @.up)\" = true"; do sleep 2; done'
           docker inspect --format 'AppArmor={{.AppArmorProfile}} SecurityOpt={{json .HostConfig.SecurityOpt}} CapAdd={{json .HostConfig.CapAdd}}' "$container"
           docker exec "$container" /bin/sh -ec '
             cat /etc/openwrt_release
@@ -201,36 +202,6 @@ jobs:
             --network "name=$lan,ip=192.168.1.1,driver-opt=com.docker.network.endpoint.ifname=eth0" \
             --network "name=$wan,ip=192.168.200.2,driver-opt=com.docker.network.endpoint.ifname=eth1" "$image"
           wait_openwrt
-          docker exec "$container" /bin/sh -ec '
-                  test "$(cat /proc/1/comm)" = procd
-                  ubus call system board >/dev/null
-                  ubus call service list >/dev/null
-                  ubus call network.interface dump >/dev/null
-                ' >/dev/null 2>&1; then
-                  echo "PASS: procd PID 1, ubus, service and netifd API ($profile)"
-                  echo "::endgroup::"
-                  return 0
-                fi
-                sleep 2
-              done
-            fi
-            echo "::endgroup::"
-            echo "::warning::Boot profile $profile did not reach readiness"
-            return 1
-          }
-
-          docker network create --driver bridge --internal --subnet 192.168.1.0/24 \
-            --gateway 192.168.1.254 --ip-range 192.168.1.0/26 "$lan" >/dev/null
-          docker network create --driver bridge --subnet 192.168.200.0/24 \
-            --gateway 192.168.200.1 "$wan" >/dev/null
-          docker pull --platform linux/amd64 "$peer"
-          echo "START: LAN/WAN integration"
-          if ! start_openwrt lan-wan --cap-add NET_ADMIN --sysctl net.ipv4.ip_forward=1 \
-            --network "name=$lan,ip=192.168.1.1,driver-opt=com.docker.network.endpoint.ifname=eth0" \
-            --network "name=$wan,ip=192.168.200.2,driver-opt=com.docker.network.endpoint.ifname=eth1"; then
-            echo "FAIL: LAN/WAN startup"
-            exit 1
-          fi
           docker exec "$container" /bin/sh -ec '
             ip link show eth0
             ip link show eth1
