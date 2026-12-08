@@ -140,7 +140,16 @@ jobs:
                   libsdl2-dev graphviz imagemagick uuid-dev python3-sphinx \
                   python3-sphinx-rtd-theme python3-sphinxcontrib.apidoc doxygen universal-ctags \
                   gdisk lzma-alone liblzma-dev libguestfs-tools rustc cargo bindgen libclang-dev \
-                  rust-src"; \
+                  rust-src \
+                  default-jdk ant ant-optional maven gradle \
+                  repo adb fastboot android-sdk-libsparse-utils android-sdk-ext4-utils abootimg img2simg \
+                  x11proto-dev libx11-dev libxext-dev libxrender-dev libxi-dev libxtst-dev \
+                  libgl-dev libgl1-mesa-dev libegl-dev fontconfig libfontconfig1-dev libfreetype-dev \
+                  libpng-dev libjpeg-dev flex-old tofrodos dos2unix pngcrush xmlto texinfo xxd \
+                  golang-go python3-mako python3-markdown python3-networkx python3-protobuf \
+                  python3-yaml python3-requests protobuf-compiler libprotobuf-dev liblz4-dev \
+                  libbz2-dev libbrotli-dev libc6-i386 lib32stdc++6 lib32gcc-s1 \
+                  libarchive-tools libarchive-dev fakeroot debhelper devscripts equivs"; \
               candidates="$(LC_ALL=C apt-cache policy $optional_packages)"; \
               available_packages="$(printf '%s\n' "$candidates" | awk -v requested="$optional_packages" ' \
                   /^[^[:space:]]+:/ { package = $1; sub(/:$/, "", package) } \
@@ -153,7 +162,7 @@ jobs:
                     } \
                   }')"; \
               if [ -n "$available_packages" ]; then \
-                  apt-get install -y --no-install-recommends $available_packages; \
+                  apt-get install -y --no-install-recommends --no-remove $available_packages; \
               fi; \
               ln -sf /usr/bin/python3 /usr/bin/python; \
               apt-get clean; \
