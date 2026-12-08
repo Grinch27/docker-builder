@@ -314,8 +314,8 @@ jobs:
         timeout-minutes: 25
         run: |
           set -euo pipefail
-          # Research: 12 cold-start combinations and 12 dynamic transitions.
-          # Unknowns: config reuse after logout, live binding, protocol fallback.
+          # Research: OFF-first pre-bound AdGuard; three WARP cycles per protocol.
+          # Unknowns: interface reselection after WARP activation, protocol fallback.
           # Fixed waits are inputs, not readiness gates.
           # Keep one WARP netns and loopback-only published SOCKS port; fresh AdGuard per cold start.
           # Risk: WARP policy routing or firewall may affect the published ingress path.
@@ -390,18 +390,22 @@ jobs:
           }
 
           observe() {
-            local rc=0
+            local sample rc
             sleep 20
             echo "$(date --utc --iso-8601=ns) === OBSERVE $1 ==="
             timeout -k 1s 3s docker exec warp-cli warp-cli --accept-tos status || echo "WARP status exit=$?"
-            echo "$(date --utc --iso-8601=ns) AdGuard SOCKS5h trace (Runner):"
-            timeout -k 1s 13s curl --disable --silent --show-error \
-              --proxy socks5h://127.0.0.1:14664 --noproxy '' \
-              --proxy-user "runner:$SOCKS_PASSWORD" \
-              --connect-timeout 3 --max-time 12 \
-              --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
-              https://connectivity.cloudflareclient.com/cdn-cgi/trace || rc=$?
-            echo "TRACE socks5h exit=$rc"
+            for sample in 1 2 3; do
+              rc=0
+              echo "$(date --utc --iso-8601=ns) AdGuard SOCKS5h trace (Runner) sample=$sample/3:"
+              timeout -k 1s 13s curl --disable --silent --show-error \
+                --proxy socks5h://127.0.0.1:14664 --noproxy '' \
+                --proxy-user "runner:$SOCKS_PASSWORD" \
+                --connect-timeout 3 --max-time 12 \
+                --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
+                https://connectivity.cloudflareclient.com/cdn-cgi/trace || rc=$?
+              echo "TRACE socks5h exit=$rc"
+              if (( sample < 3 )); then sleep 5; fi
+            done
             echo "$(date --utc --iso-8601=ns) === END $1 ==="
           }
 
@@ -409,50 +413,17 @@ jobs:
             echo "$(date --utc --iso-8601=ns) === WARP $1 ==="
             timeout -k 1s 10s docker exec warp-cli warp-cli --accept-tos "$1" || echo "WARP $1 exit=$?"
           }
-          bind_adguard() {
-            echo "$(date --utc --iso-8601=ns) === BIND ${1:-Auto} ==="
-            timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli config set-bound-if-override "$1" || echo "Binding exit=$?"
-          }
-          cold_test() {
-            start_adguard "$1" "$2" "$3"
-            observe "$3 protocol=$1 warp=$4 binding=${2:-Auto} cold"
+          # Start on the ordinary network with the WARP interface preconfigured.
+          # Keep the same Connect process and binding through all three cycles.
+          for protocol in http2 quic; do
+            start_adguard "$protocol" CloudflareWARP "$protocol-R0"
+            observe "$protocol-R0 protocol=$protocol warp=OFF binding=CloudflareWARP cold"
+            for cycle in 1 2 3; do
+              switch_warp connect
+              observe "$protocol-R$((2 * cycle - 1)) protocol=$protocol warp=ON binding=CloudflareWARP dynamic"
+              switch_warp disconnect
+              observe "$protocol-R$((2 * cycle)) protocol=$protocol warp=OFF binding=CloudflareWARP dynamic"
+            done
             stop_adguard
-          }
-          dynamic_test() {
-            local protocol="$1" id="$2" prefix="$3"
-            start_adguard "$protocol" "" "$id"
-            observe "$id protocol=$protocol warp=OFF binding=Auto cold"
-            switch_warp connect
-            observe "${prefix}1 protocol=$protocol warp=ON binding=Auto dynamic"
-            bind_adguard CloudflareWARP
-            observe "${prefix}2 protocol=$protocol warp=ON binding=CloudflareWARP dynamic"
-            bind_adguard ""
-            observe "${prefix}3 protocol=$protocol warp=ON binding=Auto dynamic"
-            bind_adguard eth0
-            observe "${prefix}4 protocol=$protocol warp=ON binding=eth0 dynamic"
-            bind_adguard ""
-            observe "${prefix}5 protocol=$protocol warp=ON binding=Auto dynamic"
-            switch_warp disconnect
-            observe "${prefix}6 protocol=$protocol warp=OFF binding=Auto dynamic"
-            stop_adguard
-          }
-
-          # OFF -> ON -> OFF (HTTP/2 dynamic), shared ON cold-start window,
-          # then OFF -> ON -> OFF (QUIC dynamic). No protocol hot reload.
-          cold_test http2 CloudflareWARP S03 OFF
-          cold_test http2 eth0 S02 OFF
-          dynamic_test http2 S01 H
-          switch_warp connect
-          sleep 20
-          cold_test http2 "" S04 ON
-          cold_test http2 eth0 S05 ON
-          cold_test http2 CloudflareWARP S06 ON
-          cold_test quic CloudflareWARP S12 ON
-          cold_test quic eth0 S11 ON
-          cold_test quic "" S10 ON
-          switch_warp disconnect
-          sleep 20
-          cold_test quic CloudflareWARP S09 OFF
-          cold_test quic eth0 S08 OFF
-          dynamic_test quic S07 Q
+          done
           echo "$(date --utc --iso-8601=ns) === MATRIX COMPLETE ==="
