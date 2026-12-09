@@ -494,6 +494,110 @@ jobs:
           check_feature dns bind9-dnsutils
           echo 'Compiler functional tests completed'
 
+      - name: Test real project builds
+        id: compiler_project_test
+        if: ${{ !cancelled() && steps.compiler_start.outcome == 'success' }}
+        timeout-minutes: 5
+        shell: docker exec compiler bash --noprofile --norc -e -o pipefail {0}
+        run: |
+          set -euo pipefail
+
+          # Requirements: build fixed upstream releases without system installation.
+          # Risk: ubuntu:devel compiler changes and upstream network availability.
+          # Verify: use freshly built artifacts, not distribution-installed binaries.
+
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+
+          fetch_source() {
+            local name="$1" url="$2" tag="$3"
+            git clone --depth 1 --branch "$tag" "$url" "$name"
+            git -C "$name" rev-parse HEAD
+          }
+
+          echo 'Build R10 zlib'
+          fetch_source zlib https://github.com/madler/zlib.git v1.3.2
+          (
+            cd zlib
+            ./configure
+            make -j2
+            make test
+            test -s libz.a
+            test -s libz.so
+          )
+          echo 'PASS: R10 zlib'
+
+          echo 'Build R10 dtc'
+          fetch_source dtc https://github.com/dgibson/dtc.git v1.7.2
+          (
+            cd dtc
+            meson setup build --wrap-mode=nodownload \
+              -Dpython=disabled \
+              -Dvalgrind=disabled \
+              -Dyaml=disabled \
+              -Dtests=false
+            meson compile -C build -j2
+
+            printf '/dts-v1/;\n/ { answer = <42>; };\n' > probe.dts
+
+            build/dtc --version
+            build/dtc -I dts -O dtb -o probe.dtb probe.dts
+            test "$(build/fdtget -t u probe.dtb / answer)" = 42
+          )
+          echo 'PASS: R10 dtc'
+
+          echo 'Build R10 libuv'
+          fetch_source libuv https://github.com/libuv/libuv.git v1.52.0
+          (
+            cd libuv
+            cmake -S . -B build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DLIBUV_BUILD_SHARED=ON \
+              -DBUILD_TESTING=OFF
+            cmake --build build --parallel 2
+
+            test -s build/libuv.a
+            test -s build/libuv.so
+
+            cat > probe.c <<'EOF'
+          #include <uv.h>
+
+          static int result;
+
+          static void on_timer(uv_timer_t *timer) {
+              result = 42;
+              uv_close((uv_handle_t *)timer, NULL);
+          }
+
+          int main(void) {
+              uv_loop_t loop;
+              uv_timer_t timer;
+
+              if (uv_loop_init(&loop) != 0)
+                  return 1;
+              if (uv_timer_init(&loop, &timer) != 0)
+                  return 1;
+              if (uv_timer_start(&timer, on_timer, 1, 0) != 0)
+                  return 1;
+
+              uv_run(&loop, UV_RUN_DEFAULT);
+
+              if (uv_loop_close(&loop) != 0)
+                  return 1;
+
+              return result != 42;
+          }
+          EOF
+
+            cc -I include probe.c build/libuv.a \
+              -pthread -ldl -lrt -o probe
+            ./probe
+          )
+          echo 'PASS: R10 libuv'
+
+          echo 'Compiler real project builds completed'
+
       - name: Build AdGuard VPN CLI image
         id: adguardvpn-cli_build
         if: ${{ !cancelled() && steps.compiler_start.outcome == 'success' }}
