@@ -174,7 +174,8 @@ jobs:
                   libswscale-dev \
                   dash psmisc acl attr locales debianutils aria2 dnsutils bind9-dnsutils netcat-openbsd mercurial patchutils \
                   quilt pbzip2 libtool-bin meson gettext ruby ruby-dev nodejs npm asciidoctor time strace ltrace \
-                  parallel moreutils pv docker-compose-v2 gh yq openssl dpkg-dev reprepro aptly"; \
+                  parallel moreutils pv docker-compose-v2 gh yq openssl dpkg-dev reprepro aptly \
+                  libvmaf-dev libopenh264-dev libfdk-aac-dev liblcms2-dev liblc3-dev libkvazaar-dev"; \
               candidates="$(LC_ALL=C apt-cache policy $optional_packages)"; \
               available_packages="$(printf '%s\n' "$candidates" | awk -v requested="$optional_packages" ' \
                   /^[^[:space:]]+:/ { package = $1; sub(/:$/, "", package) } \
