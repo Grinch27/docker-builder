@@ -533,6 +533,7 @@ jobs:
           (
             cd dtc
             meson setup build --wrap-mode=nodownload \
+              -Dc_args=-Wno-error=discarded-qualifiers \
               -Dpython=disabled \
               -Dvalgrind=disabled \
               -Dyaml=disabled \
