@@ -172,7 +172,7 @@ jobs:
                   libssh-dev libtesseract-dev libzmq3-dev \
                   libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev libswresample-dev \
                   libswscale-dev \
-                  dash psmisc acl attr locales debianutils aria2 dnsutils netcat-openbsd mercurial patchutils \
+                  dash psmisc acl attr locales debianutils aria2 dnsutils bind9-dnsutils netcat-openbsd mercurial patchutils \
                   quilt pbzip2 libtool-bin meson gettext ruby ruby-dev nodejs npm asciidoctor time strace ltrace \
                   parallel moreutils pv docker-compose-v2 gh yq openssl dpkg-dev reprepro aptly"; \
               candidates="$(LC_ALL=C apt-cache policy $optional_packages)"; \
@@ -291,6 +291,205 @@ jobs:
             done
           done
           echo 'Compiler toolchain tests passed'
+          # R9: local functional probes; optional missing packages remain explicit skips.
+          # Runtime compatibility, including rolling Ubuntu packages, is verified by this job.
+          check_feature() {
+            local name="$1" pkg
+            shift
+            for pkg in "$@"; do
+              if ! dpkg-query -s "$pkg" 2>/dev/null | grep -x 'Status: install ok installed' >/dev/null; then
+                echo "SKIP: R9 $name ($pkg unavailable)"
+                return 0
+              fi
+            done
+            ( "probe_$name" )
+            echo "PASS: R9 $name"
+          }
+          probe_python() {
+            python3 -m venv venv
+            venv/bin/python -m pip --version
+            cat > python-ext.c <<'EOF'
+          #include <Python.h>
+          static PyObject *value(PyObject *self, PyObject *args) {
+            return PyLong_FromLong(42);
+          }
+          static PyMethodDef methods[] = {
+            {"value", value, METH_NOARGS, NULL},
+            {NULL, NULL, 0, NULL}
+          };
+          static struct PyModuleDef module = {
+            PyModuleDef_HEAD_INIT, "r9_ext", NULL, -1, methods
+          };
+          PyMODINIT_FUNC PyInit_r9_ext(void) { return PyModule_Create(&module); }
+          EOF
+            gcc -shared -fPIC $(python3-config --includes) python-ext.c -o "r9_ext$(python3-config --extension-suffix)"
+            venv/bin/python -c 'import r9_ext; assert r9_ext.value() == 42'
+          }
+          probe_go() {
+            printf 'package main\nimport "fmt"\nfunc main() { fmt.Println(42) }\n' > main.go
+            GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=0 go build -o go-probe main.go
+            test "$(./go-probe)" = 42
+          }
+          probe_rust() {
+            mkdir -p rust/src
+            printf '[package]\nname = "r9-probe"\nversion = "0.1.0"\nedition = "2021"\n' > rust/Cargo.toml
+            printf 'fn main() { println!("42"); }\n' > rust/src/main.rs
+            cargo build --offline --manifest-path rust/Cargo.toml
+            test "$(rust/target/debug/r9-probe)" = 42
+          }
+          probe_java() {
+            printf 'class Main { public static void main(String[] args) { System.out.println(42); } }\n' > Main.java
+            javac Main.java
+            test "$(java -cp . Main)" = 42
+          }
+          probe_node() {
+            mkdir node-project
+            cd node-project
+            printf '{"private":true,"scripts":{"check":"node check.js"}}\n' > package.json
+            printf 'require("node:assert/strict").equal(6 * 7, 42);\n' > check.js
+            node --version
+            npm --version
+            npm --offline --no-audit --no-fund run check
+          }
+          probe_ruby() {
+            mkdir ruby-project
+            cd ruby-project
+            printf 'require "mkmf"\ncreate_makefile("r9_ext")\n' > extconf.rb
+            cat > r9_ext.c <<'EOF'
+          #include <ruby.h>
+          static VALUE value(VALUE self) { return INT2NUM(42); }
+          void Init_r9_ext(void) {
+            rb_define_global_function("r9_value", value, 0);
+          }
+          EOF
+            ruby extconf.rb
+            make -j2
+            ruby -I. -r r9_ext -e 'abort unless r9_value == 42'
+          }
+          probe_cmake() {
+            mkdir cmake-project
+            cp main.c main.cpp cmake-project/
+            printf 'cmake_minimum_required(VERSION 3.20)\nproject(r9 LANGUAGES C CXX)\nadd_executable(r9-c main.c)\nadd_executable(r9-cxx main.cpp)\n' > cmake-project/CMakeLists.txt
+            cmake -S cmake-project -B cmake-build -G Ninja
+            cmake --build cmake-build --parallel 2
+            test "$(cmake-build/r9-c)" = 'C OK'
+            test "$(cmake-build/r9-cxx)" = 'C++ OK'
+          }
+          probe_meson() {
+            mkdir meson-project
+            cp main.c main.cpp meson-project/
+            printf "project('r9', 'c', 'cpp')\nexecutable('r9-c', 'main.c')\nexecutable('r9-cxx', 'main.cpp')\n" > meson-project/meson.build
+            meson setup --wrap-mode=nodownload meson-build meson-project
+            meson compile -C meson-build -j 2
+            test "$(meson-build/r9-c)" = 'C OK'
+            test "$(meson-build/r9-cxx)" = 'C++ OK'
+          }
+          probe_autotools() {
+            mkdir autotools-project
+            cp main.c autotools-project/
+            cd autotools-project
+            printf 'AC_INIT([r9], [1.0])\nAM_INIT_AUTOMAKE([foreign])\nAC_PROG_CC\nAC_CONFIG_FILES([Makefile])\nAC_OUTPUT\n' > configure.ac
+            printf 'bin_PROGRAMS = r9\nr9_SOURCES = main.c\n' > Makefile.am
+            autoreconf -fi
+            ./configure
+            make -j2
+            test "$(./r9)" = 'C OK'
+          }
+          probe_qemu() {
+            local arch triplet
+            for arch in aarch64 arm riscv64; do
+              case "$arch" in
+                arm) triplet=arm-linux-gnueabihf ;;
+                *) triplet="$arch-linux-gnu" ;;
+              esac
+              test "$("qemu-$arch" -L "/usr/$triplet" "./$triplet-c")" = 'C OK'
+              test "$("qemu-$arch" -L "/usr/$triplet" "./$triplet-cxx")" = 'C++ OK'
+              echo "PASS: QEMU $triplet C/C++"
+            done
+          }
+          probe_ffmpeg() {
+            cat > ffmpeg-probe.c <<'EOF'
+          #include <libavcodec/avcodec.h>
+          #include <libavdevice/avdevice.h>
+          #include <libavfilter/avfilter.h>
+          #include <libavformat/avformat.h>
+          #include <libavutil/avutil.h>
+          #include <libswresample/swresample.h>
+          #include <libswscale/swscale.h>
+          int main(void) {
+            return !(avcodec_version() && avdevice_version() && avfilter_version()
+                && avformat_version() && avutil_version()
+                && swresample_version() && swscale_version());
+          }
+          EOF
+            local libs='libavcodec libavdevice libavfilter libavformat libavutil libswresample libswscale'
+            pkg-config --modversion $libs
+            gcc $(pkg-config --cflags $libs) ffmpeg-probe.c -o ffmpeg-probe $(pkg-config --libs $libs)
+            ./ffmpeg-probe
+          }
+          probe_compose() {
+            printf 'services:\n  probe:\n    image: local/compiler:test\n' > compose.yaml
+            docker compose version
+            test "$(docker compose -f compose.yaml config --services)" = probe
+          }
+          probe_parallel() {
+            dpkg-query -W parallel moreutils
+            dpkg-query -S "$(command -v parallel)" "$(command -v sponge)"
+            dpkg-query -L moreutils | grep -E '/(parallel[^/]*|sponge)$'
+            parallel --version
+            test "$(parallel --will-cite --keep-order -j 2 echo ::: 1 2)" = "$(printf '1\n2')"
+            printf '42\n' | sponge moreutils-probe
+            test "$(cat moreutils-probe)" = 42
+          }
+          probe_yq() {
+            dpkg-query -W yq
+            dpkg-query -S "$(command -v yq)"
+            yq --version
+            printf 'answer: 42\n' | yq -e '.answer == 42'
+          }
+          probe_deb() {
+            mkdir -p deb-package/DEBIAN deb-package/usr/share/compiler-r9-probe deb
+            printf 'Package: compiler-r9-probe\nVersion: 1.0\nArchitecture: all\nMaintainer: Compiler Test <test@example.invalid>\nDescription: Local compiler test package\n' > deb-package/DEBIAN/control
+            printf '42\n' > deb-package/usr/share/compiler-r9-probe/value
+            dpkg-deb --build deb-package deb/compiler-r9-probe_1.0_all.deb
+            test "$(dpkg-deb -f deb/compiler-r9-probe_1.0_all.deb Package)" = compiler-r9-probe
+            (cd deb; dpkg-scanpackages . /dev/null > Packages)
+            grep -x 'Package: compiler-r9-probe' deb/Packages
+          }
+          probe_reprepro() {
+            mkdir -p reprepro/conf
+            printf 'Codename: r9\nArchitectures: amd64\nComponents: main\n' > reprepro/conf/distributions
+            reprepro -b "$work/reprepro" includedeb r9 "$work/deb/compiler-r9-probe_1.0_all.deb"
+            reprepro -b "$work/reprepro" list r9 | grep -F 'compiler-r9-probe 1.0'
+          }
+          probe_aptly() {
+            printf '{"rootDir":"%s/aptly"}\n' "$work" > aptly.conf
+            aptly -config="$work/aptly.conf" repo create -distribution=r9 -component=main r9
+            aptly -config="$work/aptly.conf" repo add r9 "$work/deb/compiler-r9-probe_1.0_all.deb"
+            aptly -config="$work/aptly.conf" repo show -with-packages r9 | grep -F 'compiler-r9-probe_1.0_all'
+          }
+          probe_dns() {
+            dig -v
+          }
+          check_feature python python3-venv python3-pip python3-dev
+          check_feature go golang-go
+          check_feature rust rustc cargo
+          check_feature java default-jdk
+          check_feature node nodejs npm
+          check_feature ruby ruby ruby-dev
+          check_feature cmake cmake ninja-build
+          check_feature meson meson ninja-build
+          check_feature autotools autoconf automake
+          check_feature qemu qemu-user
+          check_feature ffmpeg libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev
+          check_feature compose docker-compose-v2
+          check_feature parallel parallel moreutils
+          check_feature yq yq
+          check_feature deb dpkg-dev
+          check_feature reprepro dpkg-dev reprepro
+          check_feature aptly dpkg-dev aptly
+          check_feature dns bind9-dnsutils
+          echo 'Compiler functional tests completed'
 
       - name: Build AdGuard VPN CLI image
         id: adguardvpn-cli_build
