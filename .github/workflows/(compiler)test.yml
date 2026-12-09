@@ -451,7 +451,7 @@ jobs:
           }
           probe_deb() {
             mkdir -p deb-package/DEBIAN deb-package/usr/share/compiler-r9-probe deb
-            printf 'Package: compiler-r9-probe\nVersion: 1.0\nArchitecture: all\nMaintainer: Compiler Test <test@example.invalid>\nDescription: Local compiler test package\n' > deb-package/DEBIAN/control
+            printf 'Package: compiler-r9-probe\nVersion: 1.0\nArchitecture: all\nSection: devel\nPriority: optional\nMaintainer: Compiler Test <test@example.invalid>\nDescription: Local compiler test package\n' > deb-package/DEBIAN/control
             printf '42\n' > deb-package/usr/share/compiler-r9-probe/value
             dpkg-deb --build deb-package deb/compiler-r9-probe_1.0_all.deb
             test "$(dpkg-deb -f deb/compiler-r9-probe_1.0_all.deb Package)" = compiler-r9-probe
