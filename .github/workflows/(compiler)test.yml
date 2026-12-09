@@ -59,7 +59,7 @@ jobs:
     needs: runner-image
     if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
-    timeout-minutes: 45
+    timeout-minutes: 120
     env:
       MAC_CONTAINER: "02:00:00:00:81:19"
       TOTP_PY: |
@@ -84,7 +84,7 @@ jobs:
       - name: Build compiler image
         id: compiler_build
         if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
-        timeout-minutes: 25
+        timeout-minutes: 75
         run: |
           docker buildx build \
             --platform linux/amd64 \
