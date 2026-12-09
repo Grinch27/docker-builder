@@ -443,7 +443,9 @@ jobs:
           }
           probe_yq() {
             dpkg-query -W yq
-            dpkg-query -S "$(command -v yq)"
+            readlink -f "$(command -v yq)"
+            dpkg-query -L yq
+            dpkg-query -S "$(readlink -f "$(command -v yq)")" || echo "yq executable ownership not directly registered"
             yq --version
             printf 'answer: 42\n' | yq -e '.answer == 42'
           }
