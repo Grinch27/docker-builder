@@ -61,8 +61,8 @@ jobs:
           if (-not $vs) { throw 'Visual Studio 2022 not found' }
           $toolset = Join-Path $vs 'VC\Tools\MSVC'
           if (-not (Get-ChildItem -LiteralPath $toolset -Directory -Filter '14.29.*' -ErrorAction SilentlyContinue)) {
-            $args = "modify --installPath `"$vs`" --add Microsoft.VisualStudio.ComponentGroup.VC.Tools.142.x86.x64 --quiet --norestart"
-            $process = Start-Process -FilePath (Join-Path $installerDir 'setup.exe') -ArgumentList $args -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
+            $installerArgs = "modify --installPath `"$vs`" --add Microsoft.VisualStudio.ComponentGroup.VC.Tools.142.x86.x64 --quiet --norestart"
+            $process = Start-Process -FilePath (Join-Path $installerDir 'setup.exe') -ArgumentList $installerArgs -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
             if ($process.ExitCode -notin @(0, 3010)) { throw "v142 installation failed: $($process.ExitCode)" }
           }
           if (-not (Get-ChildItem -LiteralPath $toolset -Directory -Filter '14.29.*' -ErrorAction SilentlyContinue)) {
@@ -134,35 +134,7 @@ jobs:
           $variables = & cmd.exe /d /c $batch
           if ($LASTEXITCODE -ne 0) { throw 'v142 environment initialization failed' }
           foreach ($line in $variables) {
-            if ($line -match '^([^=]+)=(.*)
-          $output = Join-Path $env:RUNNER_TEMP 'win7-cli-dist'
-          Set-Location -LiteralPath $stage
-          $env:PYTHONPATH = $stage
-          $modules = $env:LOCAL_MODULES -split '\s+' | Where-Object { $_ }
-          $include = $modules | ForEach-Object { "--include-module=$_" }
-          $options = @(
-            '--mode=onefile'
-            '--onefile-no-dll'
-            '--follow-imports'
-            '--windows-console-mode=force'
-            '--assume-yes-for-downloads'
-            "--output-dir=$output"
-            "--output-filename=$($env:OUTPUT_NAME)"
-            "--report=$output\compilation-report.xml"
-          )
-          python -m nuitka @options @include $env:ENTRY_SCRIPT
-          if ($LASTEXITCODE -ne 0) { throw 'Nuitka compilation failed' }
-          if (-not (Test-Path -LiteralPath (Join-Path $output $env:OUTPUT_NAME) -PathType Leaf)) {
-            throw 'Expected executable missing'
-          }
-      - name: Upload executable to caller
-        uses: actions/upload-artifact@main
-        with:
-          name: ${{ inputs.output_name }}-win7-x64
-          path: ${{ runner.temp }}/win7-cli-dist/${{ inputs.output_name }}
-          if-no-files-found: error
-          retention-days: 7
-) {
+            if ($line -match '^([^=]+)=(.*)$') {
               [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
             }
           }
@@ -179,7 +151,6 @@ jobs:
             '--mode=onefile'
             '--onefile-no-dll'
             '--follow-imports'
-            '--msvc=14.2'
             '--windows-console-mode=force'
             '--assume-yes-for-downloads'
             "--output-dir=$output"
