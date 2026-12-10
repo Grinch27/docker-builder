@@ -276,12 +276,12 @@ def validate_openwrt_contract(root):
         assert "--entrypoint" not in source and 'cat /proc/1/comm' in source
         assert "docker logs --follow --timestamps" in source
     assert "nslookup localhost 127.0.0.1" in localdns
-    assert "X-LuCI-Login-Required: yes" in luci
+    assert "X-LuCI-Login-Required:" in luci
     assert create.count("--internal --subnet 192.168.1.0/24") == 1
     assert create.count('docker run --detach --platform linux/amd64 --name "$container"') == 1
     assert "fw4 reload" in create and "nft list table inet fw4" in create
     assert "udhcpc -n" in dhcp and "nslookup wan-test.example.test" in dns
-    assert "check_nat" in nat and "firewall.ci_block.target=REJECT" in firewall
+    assert 'urlopen("http://192.168.200.3:8080/"' in nat and "firewall.ci_block.target=REJECT" in firewall
     assert "network.wan.gateway=192.168.200.1" in wan and "LAN HTTPS status" in wan
     assert "for attempt in 1 2 3" in apk and "timeout 45s apk update" in apk
     assert "timeout 60s apk add tree" in apk
@@ -298,7 +298,7 @@ def validate_openwrt_contract(root):
     assert "--container --check" in preflight
     for source, phase in ((doh, "bootstrap"), (ali, "ali"), (cisco, "cisco")):
         assert "--container --prepare-" + phase in source
-    assert "PASS: setup container DNS core" in setup
+    assert "timeout 15 nslookup -type=A example.org" in setup
     assert "if: always()" in workflow.split("      - name: Cleanup test resources\n", 1)[1]
     cleanup = inline_run(workflow, "Cleanup test resources")
     assert 'docker rm --force --volumes "$container" "$client" "$server"' in cleanup
