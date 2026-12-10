@@ -22,6 +22,7 @@ TEXT = (ROOT / ".github/workflows/gpt_dev.yml").read_text(encoding="utf-8")
 WARP_WORKFLOW_NAME = "(warp-cli&adguardvpn-cli)test.yml"
 OPENWRT_WORKFLOW_NAME = "(openwrt)test.yml"
 COMPILER_WORKFLOW_NAME = "(compiler)test.yml"
+WIN7_CLI_WORKFLOW_NAME = "build-win7-cli.yml"
 def job_blocks(text):
     body = text.split("\njobs:\n", 1)[1]
     matches = list(re.finditer(r"^  ([a-zA-Z0-9_-]+):\s*$", body, re.MULTILINE))
@@ -41,7 +42,7 @@ def validate_workflow(root):
     flow = root / ".github/workflows"
     files = {p.name for p in flow.glob("*.y*ml")}
     expected = {"gpt_dev.yml", "download_artifact.yml", WARP_WORKFLOW_NAME,
-                OPENWRT_WORKFLOW_NAME, COMPILER_WORKFLOW_NAME}
+                OPENWRT_WORKFLOW_NAME, COMPILER_WORKFLOW_NAME, WIN7_CLI_WORKFLOW_NAME}
     assert files == expected, f"Unexpected workflow set: {sorted(files)}"
     for path in flow.glob("*.y*ml"):
         for ref in re.findall(r"uses:\s+\./\.github/workflows/([a-zA-Z0-9_.-]+\.yml)", path.read_text(encoding="utf-8")):
@@ -417,6 +418,7 @@ def write_warp_test_fixtures(root):
         ".github/workflows/" + WARP_WORKFLOW_NAME,
         ".github/workflows/" + OPENWRT_WORKFLOW_NAME,
         ".github/workflows/" + COMPILER_WORKFLOW_NAME,
+        ".github/workflows/" + WIN7_CLI_WORKFLOW_NAME,
         "application/openwrt/setup-container.sh",
         "application/openwrt/setup-modules.sh",
     )
