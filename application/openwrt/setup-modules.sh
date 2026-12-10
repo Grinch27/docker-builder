@@ -4,6 +4,10 @@
 # Scope: fixture-only UCI/file configuration and display; preserve DNS Core and network topology.
 # Follow-up: actual DHCPv4/v6/PPPoE, offload, hardware, boot tasks, nested Docker require separate environments.
 # Risks/verification: no credential defaults, host clock changes, live firewall changes, reboot, or privilege expansion.
+# v9-R2: synthetic bridge, 802.1Q, bridge VLAN, static IPv4 interface and DHCP host configuration.
+# Pending: actual OpenWrt UCI/CI run; no live network operation or new dependencies.
+# v9-R4: separate AP/radio defaults, DHCP-only composition and explicit IPv6 hybrid profile.
+# Verify target odhcpd/netifd behavior in OpenWrt; preserve the public DNS profile.
 set +x
 set -Eeuo pipefail
 
@@ -471,6 +475,8 @@ source_network_interface_dhcp() {
         [peerdns]=""
         [dns_interface]=""
         [ip6ifaceid]=""
+        [configure_network]="1"
+        [ra_slaac]=""
     )
     _PARAMS_args "$@" || return $?
     local if_name="${PARAMS[if_name]}"
@@ -494,12 +500,17 @@ source_network_interface_dhcp() {
     local peerdns="${PARAMS[peerdns]}"
     local dns_interface="${PARAMS[dns_interface]}"
     local ip6ifaceid="${PARAMS[ip6ifaceid]}"
+    local configure_network="${PARAMS[configure_network]}" ra_slaac="${PARAMS[ra_slaac]}"
     local -a list_ra_flags=() list_ntp=() list_dp_option=() list_dns_interface=()
     local each_ra_flag each_ntp each_dhcp_option each_dns_interface
     _valid_ipv4 "$dp_ipaddr" && _valid_uint "$dp_ipmask" 1 32 || return 2
 
+    [[ "$configure_network" == 0 || "$configure_network" == 1 ]] || return 2
+    [[ -z "$ra_slaac" || "$ra_slaac" == 0 || "$ra_slaac" == 1 ]] || return 2
+    # Both modes require an existing logical interface; DHCP-only does not touch network.
+    [[ $(fu get "network.$if_name") == interface ]] || return 2
     # /etc/config/dhcp
-    fu set "dhcp.${if_name}=dhcp" || return $?
+    _uci_ensure_type "dhcp.$if_name" dhcp || return $?
     fu set "dhcp.${if_name}.interface=${if_name}" || return $?
     fu set "dhcp.${if_name}.force=${dp_force}" || return $?
     fu set "dhcp.${if_name}.start=${dp_start}" || return $?
@@ -509,6 +520,9 @@ source_network_interface_dhcp() {
     fu set "dhcp.${if_name}.dhcpv6=${dhcpv6}" || return $?
     fu set "dhcp.${if_name}.ndp=${ndp}" || return $?
     fu set "dhcp.${if_name}.ra_default=${ra_default}" || return $?
+    if [[ -n "$ra_slaac" ]]; then
+        fu set "dhcp.${if_name}.ra_slaac=$ra_slaac" || return $?
+    fi
     _uci_optional delete "dhcp.${if_name}.dns" || return $?
     fu add_list "dhcp.${if_name}.dns=::ffff:${dp_ipaddr}" || return $?
     if [ -n "${dp_ignore}" ]; then
@@ -539,6 +553,7 @@ source_network_interface_dhcp() {
         done
     fi
     fu commit "dhcp" || return $?
+    [[ "$configure_network" == 1 ]] || return 0
 
     # /etc/config/network
     fu set "network.${if_name}.device=${if_device}" || return $?
@@ -679,6 +694,17 @@ network_interface_dhcp() {
     expect dhcp.lan.ndp hybrid
     expect dhcp.lan.ra_flags 'managed-config other-config'
     expect dhcp.lan.ntp ntp.ntsc.ac.cn
+    # Compose an independently configured static interface with DHCP-only options.
+    source_network_interface_static lan br-lan 192.168.1.1/24 192.0.2.53 64 ::1
+    fu add_list network.lan.ipaddr=192.168.1.2/24
+    fu commit network
+    source_network_interface_dhcp --configure_network 0 --dp_ipaddr 192.168.1.1 \
+        --dp_ignore 0 --dp_option '6,192.168.1.1' --ra_slaac 1
+    expect network.lan.ipaddr '192.168.1.1/24 192.168.1.2/24'
+    expect network.lan.dns 192.0.2.53
+    expect network.lan.ip6assign 64
+    expect network.lan.ip6ifaceid ::1
+    expect dhcp.lan.ra_slaac 1
     # Existing runtime DHCP Step covers lease acquisition; this is configuration only.
 }
 
@@ -932,13 +958,13 @@ source_network_wireless_ap() {
         [mode]="ap"
         [wifi_device]="radio0"
         [network]="lan"
-        [country]="00"
-        [channel]="11"
+        [country]=""
+        [channel]=""
         [ssid]=""
         [encryption]="psk2+ccmp"
         [password]=""
         [isolate]="0"
-        [cell_density]="0"
+        [cell_density]=""
         [rea_ddl]="20000"
         [proxy_arp]="0"
     )
@@ -958,11 +984,17 @@ source_network_wireless_ap() {
     local proxy_arp="${PARAMS[proxy_arp]}"
     local nas_id=ci-nas
     [[ -n "$ssid" && ${#password} -ge 8 ]] || return 2
-    # Synthetic fixture only.
-    fu set "wireless.${wifi_device}.channel=${channel}" || return $?
-    fu set "wireless.${wifi_device}.country=${country}" || return $?
-    fu set "wireless.${wifi_device}.cell_density=${cell_density}" || return $?
-    fu set "wireless.${wifinet}=wifi-iface" || return $?
+    # Radio owns its defaults. Keep explicit legacy AP radio overrides, never implicit ones.
+    [[ $(fu get "wireless.$wifi_device") == wifi-device && "$mode" == ap ]] || return 2
+    [[ -z "$country" || "$country" =~ ^([A-Z]{2}|00)$ ]] || return 2
+    [[ -z "$cell_density" ]] || _valid_uint "$cell_density" 0 3 || return 2
+    local current
+    current=$(_uci_read_optional "wireless.$wifinet.mode") || return $?
+    [[ -z "$current" || "$current" == ap ]] || return 2
+    _uci_ensure_type "wireless.$wifinet" wifi-iface || return $?
+    [[ -z "$channel" ]] || _uci_set_if_changed "wireless.$wifi_device.channel=$channel" || return $?
+    [[ -z "$country" ]] || _uci_set_if_changed "wireless.$wifi_device.country=$country" || return $?
+    [[ -z "$cell_density" ]] || _uci_set_if_changed "wireless.$wifi_device.cell_density=$cell_density" || return $?
     _uci_optional delete "wireless.${wifinet}.disabled" || return $?
     fu set "wireless.${wifinet}.mode=${mode}" || return $?
     fu set "wireless.${wifinet}.device=${wifi_device}" || return $?
@@ -1208,6 +1240,7 @@ etc_wireless_disable() {
 }
 network_wireless_ap() {
     fixture_wireless
+    source_network_wireless_radio radio0 5g 36 HE80 00 1
     local test_psk
     # Synthetic fixture only, not a real wireless credential.
     printf -v test_psk '%04x' "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" \
@@ -1225,6 +1258,11 @@ network_wireless_ap() {
     expect wireless.ci_ap.ieee80211r 1
     expect wireless.ci_ap.bss_transition 1
     expect wireless.ci_ap.nasid ci-nas
+    expect wireless.radio0.band 5g
+    expect wireless.radio0.channel 36
+    expect wireless.radio0.htmode HE80
+    expect wireless.radio0.country 00
+    expect wireless.radio0.cell_density 1
     expect wireless.unrelated.disabled 0
 }
 network_firewall_rule_allowlocal() {
@@ -1493,6 +1531,542 @@ activate_ali() {
     # No DNSCrypt activation or restart. Existing public DNS Step covers actual services.
 }
 
+# v9-R2 candidate: five isolated network configuration modules.
+# Requirements: preserve existing v8-F1 modules; reuse UCI and DHCP helpers.
+# Unknowns: native UCI execution in the target OpenWrt image is not yet verified.
+# Follow-up: wireless binding, additional interface variants and service modules remain separate.
+# Scope/risk: synthetic configuration only; no live interfaces, service reload or device changes.
+
+# Resolve an existing device by its UCI name before choosing a new named section.
+# The name is the Linux device name; the fallback is a UCI section identifier.
+_network_device_section() {
+    local section=$1 name=$2 found rc current
+    if found=$(find_section_id --namespace network --section device --option name --value "$name"); then
+        printf '%s\n' "$found"
+        return 0
+    else
+        rc=$?
+    fi
+    [[ $rc == 3 ]] || return "$rc"
+    current=$(_uci_read_optional "network.$section.name") || return $?
+    [[ -z "$current" || "$current" == "$name" ]] || return 2
+    printf '%s\n' "$section"
+}
+
+# ax3000t/vlan.sh L456-469: create/update a bridge without deleting the section.
+source_network_device_bridge() {
+    local section=$1 name=$2 current
+    shift 2
+    [[ "$section" =~ ^[a-zA-Z0-9_]+$ && "$name" =~ ^[a-zA-Z0-9_.-]+$ && ${#name} -le 15 && $# -gt 0 ]] || return 2
+    section=$(_network_device_section "$section" "$name") || return $?
+    _uci_ensure_type "network.$section" device || return $?
+    current=$(_uci_read_optional "network.$section.type") || return $?
+    [[ -z "$current" || "$current" == bridge ]] || return 2
+    _uci_set_if_changed "network.$section.name=$name" || return $?
+    _uci_set_if_changed "network.$section.type=bridge" || return $?
+    _uci_replace_list_if_changed "network.$section.ports" "$@" || return $?
+    _uci_commit_if_pending network
+}
+
+# ax3000t/vlan.sh L471-484: 802.1Q device, not a bridge-vlan section.
+source_network_device_vlan() {
+    local section=$1 parent=$2 vid=$3 name current
+    [[ "$section" =~ ^[a-zA-Z0-9_]+$ && "$parent" =~ ^[a-zA-Z0-9_.-]+$ ]] && _valid_uint "$vid" 1 4094 || return 2
+    vid=$((10#$vid))
+    name="$parent.$vid"
+    [[ ${#name} -le 15 ]] || return 2
+    section=$(_network_device_section "$section" "$name") || return $?
+    _uci_ensure_type "network.$section" device || return $?
+    current=$(_uci_read_optional "network.$section.type") || return $?
+    [[ -z "$current" || "$current" == 8021q ]] || return 2
+    _uci_set_if_changed "network.$section.type=8021q" || return $?
+    _uci_set_if_changed "network.$section.ifname=$parent" || return $?
+    _uci_set_if_changed "network.$section.vid=$vid" || return $?
+    _uci_set_if_changed "network.$section.name=$name" || return $?
+    _uci_commit_if_pending network
+}
+
+# AX3000T-DIY-2F.sh L671-699: reuse the (bridge, VID) identity, not @bridge-vlan[-1].
+source_network_bridge_vlan_add() {
+    local section=$1 bridge=$2 vid=$3 sections candidate device vlan found='' port
+    shift 3
+    [[ "$section" =~ ^[a-zA-Z0-9_]+$ && "$bridge" =~ ^[a-zA-Z0-9_.-]+$ && ${#bridge} -le 15 && $# -gt 0 ]] && _valid_uint "$vid" 1 4094 || return 2
+    vid=$((10#$vid))
+    for port in "$@"; do
+        [[ "$port" =~ ^[a-zA-Z0-9_.-]+(:[tu]\*?)?$ ]] || return 2
+    done
+    sections=$(_uci_sections network bridge-vlan) || return $?
+    while IFS= read -r candidate; do
+        [[ -n "$candidate" ]] || continue
+        device=$(_uci_read_optional "network.$candidate.device") || return $?
+        vlan=$(_uci_read_optional "network.$candidate.vlan") || return $?
+        [[ "$device" == "$bridge" && "$vlan" == "$vid" ]] || continue
+        [[ -z "$found" ]] || return 2
+        found=$candidate
+    done <<< "$sections"
+    if [[ -n "$found" ]]; then
+        section=$found
+    else
+        device=$(_uci_read_optional "network.$section.device") || return $?
+        vlan=$(_uci_read_optional "network.$section.vlan") || return $?
+        [[ -z "$device" || "$device" == "$bridge" ]] || return 2
+        [[ -z "$vlan" || "$vlan" == "$vid" ]] || return 2
+    fi
+    _uci_ensure_type "network.$section" bridge-vlan || return $?
+    _uci_set_if_changed "network.$section.device=$bridge" || return $?
+    _uci_set_if_changed "network.$section.vlan=$vid" || return $?
+    _uci_replace_list_if_changed "network.$section.ports" "$@" || return $?
+    _uci_commit_if_pending network
+}
+
+# ax3000t/vlan.sh L486-505: independent static IPv4 interface.
+# Optional DNS, IPv6 prefix delegation length and interface ID are set when supplied.
+# DHCP, RA and NDP stay with source_network_interface_dhcp.
+source_network_interface_static() {
+    local section=$1 device=$2 cidr=$3 dns=${4:-} ip6assign=${5:-} ip6ifaceid=${6:-} current
+    [[ "$section" =~ ^[a-zA-Z0-9_]+$ && "$device" =~ ^[a-zA-Z0-9_.-]+$ && ${#device} -le 15 && "$cidr" == */* ]] || return 2
+    _valid_ipv4 "${cidr%/*}" && _valid_uint "${cidr##*/}" 1 32 || return 2
+    [[ -z "$ip6assign" ]] || _valid_uint "$ip6assign" 1 64 || return 2
+    _uci_ensure_type "network.$section" interface || return $?
+    current=$(_uci_read_optional "network.$section.proto") || return $?
+    [[ -z "$current" || "$current" == static ]] || return 2
+    _uci_set_if_changed "network.$section.device=$device" || return $?
+    _uci_set_if_changed "network.$section.proto=static" || return $?
+    _uci_replace_list_if_changed "network.$section.ipaddr" "$cidr" || return $?
+    if [[ -n "$dns" ]]; then
+        _uci_replace_list_if_changed "network.$section.dns" "$dns" || return $?
+    fi
+    if [[ -n "$ip6assign" ]]; then
+        _uci_set_if_changed "network.$section.ip6assign=$ip6assign" || return $?
+    fi
+    if [[ -n "$ip6ifaceid" ]]; then
+        _uci_set_if_changed "network.$section.ip6ifaceid=$ip6ifaceid" || return $?
+    fi
+    _uci_commit_if_pending network
+}
+
+# R5: ax3000t/vlan.sh L781-796, unmanaged logical interface for L2 composition.
+# Unknowns: target netifd runtime, device presence and link activation are not tested here.
+# Preserve other fields; never convert an existing managed interface or touch live networking.
+source_network_interface_unmanaged() {
+    local section=$1 device=$2 force_link=${3:-} auto=${4:-} current
+    [[ "$section" =~ ^[a-zA-Z0-9_]+$ && "$device" =~ ^[a-zA-Z0-9_.-]+$ && ${#device} -le 15 ]] || return 2
+    [[ -z "$force_link" || "$force_link" == 0 || "$force_link" == 1 ]] || return 2
+    [[ -z "$auto" || "$auto" == 0 || "$auto" == 1 ]] || return 2
+    current=$(_uci_read_optional "network.$section.proto") || return $?
+    [[ -z "$current" || "$current" == none ]] || return 2
+    _uci_ensure_type "network.$section" interface || return $?
+    _uci_set_if_changed "network.$section.proto=none" || return $?
+    _uci_set_if_changed "network.$section.device=$device" || return $?
+    if [[ -n "$force_link" ]]; then
+        _uci_set_if_changed "network.$section.force_link=$force_link" || return $?
+    fi
+    if [[ -n "$auto" ]]; then
+        _uci_set_if_changed "network.$section.auto=$auto" || return $?
+    fi
+    _uci_commit_if_pending network
+}
+
+# Route-1.sh L350-363: static lease. Reuse an existing host matching the MAC.
+# Preserve additional MACs in a matching host and refuse an ambiguous match.
+source_network_dhcp_leases() {
+    local section=$1 name=$2 mac=${3,,} ip=$4 leasetime=${5:-infinite}
+    local sections candidate existing item found=''
+    local -a macs=()
+    [[ "$section" =~ ^[a-zA-Z0-9_]+$ && "$name" =~ ^[a-zA-Z0-9_-]+$ && "$mac" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || return 2
+    _valid_ipv4 "$ip" || return 2
+    sections=$(_uci_sections dhcp host) || return $?
+    while IFS= read -r candidate; do
+        [[ -n "$candidate" ]] || continue
+        existing=$(_uci_read_optional "dhcp.$candidate.mac") || return $?
+        IFS=' ' read -r -a macs <<< "$existing"
+        for item in "${macs[@]}"; do
+            [[ "${item,,}" == "$mac" ]] || continue
+            [[ -z "$found" || "$found" == "$candidate" ]] || return 2
+            found=$candidate
+        done
+    done <<< "$sections"
+    if [[ -n "$found" ]]; then
+        section=$found
+    else
+        existing=$(_uci_read_optional "dhcp.$section.mac") || return $?
+        [[ -z "$existing" ]] || return 2
+    fi
+    _uci_ensure_type "dhcp.$section" host || return $?
+    _uci_set_if_changed "dhcp.$section.name=$name" || return $?
+    if [[ -z "$found" ]]; then
+        _uci_replace_list_if_changed "dhcp.$section.mac" "$mac" || return $?
+    fi
+    _uci_set_if_changed "dhcp.$section.ip=$ip" || return $?
+    _uci_set_if_changed "dhcp.$section.leasetime=$leasetime" || return $?
+    _uci_commit_if_pending dhcp
+}
+
+network_device_bridge() {
+    new_config network
+    source_network_device_bridge ci_bridge br-ci lan1 lan2
+    fu set network.ci_bridge.mtu=1500
+    fu commit network
+    source_network_device_bridge ci_bridge br-ci lan1 lan2 lan3
+    expect network.ci_bridge device
+    expect network.ci_bridge.name br-ci
+    expect network.ci_bridge.type bridge
+    expect network.ci_bridge.ports 'lan1 lan2 lan3'
+    expect network.ci_bridge.mtu 1500
+}
+
+network_device_vlan() {
+    new_config network
+    source_network_device_vlan ci_vlan10 eth0 10
+    source_network_device_vlan ci_vlan20 eth0 20
+    source_network_device_vlan ci_vlan10 eth0 10
+    expect network.ci_vlan10 device
+    expect network.ci_vlan10.type 8021q
+    expect network.ci_vlan10.ifname eth0
+    expect network.ci_vlan10.vid 10
+    expect network.ci_vlan10.name eth0.10
+    expect network.ci_vlan20.vid 20
+    expect network.ci_vlan20.name eth0.20
+}
+
+network_bridge_vlan_add() {
+    new_config network
+    source_network_device_bridge ci_bridge br-ci lan1 lan2 lan3
+    _uci_set_if_changed network.ci_bridge.vlan_filtering=1
+    _uci_commit_if_pending network
+    source_network_bridge_vlan_add ci_bv10 br-ci 10 'lan1:u*' lan3:t
+    source_network_bridge_vlan_add ci_bv20 br-ci 20 'lan2:u*' lan3:t
+    # Same tuple, different requested section: reuse the existing section.
+    source_network_bridge_vlan_add ci_duplicate br-ci 10 'lan1:u*' lan3:t
+    expect_missing network.ci_duplicate
+    expect network.ci_bridge.vlan_filtering 1
+    expect network.ci_bv10 bridge-vlan
+    expect network.ci_bv10.device br-ci
+    expect network.ci_bv10.vlan 10
+    expect network.ci_bv10.ports 'lan1:u* lan3:t'
+    expect network.ci_bv20.vlan 20
+    expect network.ci_bv20.ports 'lan2:u* lan3:t'
+}
+
+network_interface_static() {
+    new_config network
+    fu set network.ci_static=interface
+    fu set network.ci_static.metric=20
+    fu commit network
+    source_network_interface_static ci_static eth0.10 192.0.2.1/24 192.0.2.53 64 ::1
+    expect network.ci_static interface
+    expect network.ci_static.device eth0.10
+    expect network.ci_static.proto static
+    expect network.ci_static.ipaddr 192.0.2.1/24
+    expect network.ci_static.dns 192.0.2.53
+    expect network.ci_static.ip6assign 64
+    expect network.ci_static.ip6ifaceid ::1
+    expect network.ci_static.metric 20
+}
+
+network_interface_unmanaged() {
+    new_config network
+    source_network_device_bridge ci_bridge br-ci lan1 lan2
+    _uci_set_if_changed network.ci_bridge.vlan_filtering=1
+    _uci_commit_if_pending network
+    source_network_bridge_vlan_add ci_bv10 br-ci 10 'lan1:u*' lan2:t
+    source_network_interface_unmanaged ci_unmanaged br-ci.10 1 1
+    # Omitted optional fields are preserved, not silently reset.
+    source_network_interface_unmanaged ci_unmanaged br-ci.10
+    source_network_interface_static ci_management eth0 192.0.2.1/24
+    expect network.ci_unmanaged interface
+    expect network.ci_unmanaged.proto none
+    expect network.ci_unmanaged.device br-ci.10
+    expect network.ci_unmanaged.force_link 1
+    expect network.ci_unmanaged.auto 1
+    expect_missing network.ci_unmanaged.ipaddr
+    expect_missing network.ci_unmanaged.dns
+    expect network.ci_bv10.ports 'lan1:u* lan2:t'
+    expect network.ci_management.proto static
+    expect network.ci_management.ipaddr 192.0.2.1/24
+    # CONFIG_ONLY: no netifd reload, IP assignment or L2 forwarding.
+}
+
+network_dhcp_leases() {
+    fixture_lan
+    configure_lan_dhcp
+    # Synthetic locally administered MAC, not taken from any physical device.
+    source_network_dhcp_leases ci_host ci-client 02:00:00:00:00:10 192.168.1.20
+    source_network_dhcp_leases ci_duplicate ci-client 02:00:00:00:00:10 192.168.1.20 24h
+    expect_missing dhcp.ci_duplicate
+    expect dhcp.ci_host host
+    expect dhcp.ci_host.name ci-client
+    expect dhcp.ci_host.mac 02:00:00:00:00:10
+    expect dhcp.ci_host.ip 192.168.1.20
+    expect dhcp.ci_host.leasetime 24h
+    expect dhcp.lan.start 100
+    expect dhcp.lan.limit 50
+}
+
+# v9-R3: independent wireless / relay / firewall configuration candidates.
+# Requirements: reuse the accepted isolated UCI helpers; N1 is historical reference only.
+# Unknowns: target netifd, odhcpd, firewall4 and real Wi-Fi driver behavior are unverified.
+# Follow-up: IPv4 relayd/WDS, regulatory/driver capabilities, full configuration API optionality.
+# Risks: radio changes affect all attached interfaces; relay/rules change traffic only if applied.
+# Verification boundary: synthetic sections only, no service reload, wireless or firewall activation.
+
+# setup.sh L937-939, ax3000t/vlan.sh L415-426 and NCPD.sh L325-326.
+# band/htmode follow native netifd wifi-device fields; never infer the actual PHY.
+source_network_wireless_radio() {
+    local radio=$1 band=$2 channel=$3 htmode=$4 country=$5 density=$6
+    [[ "$radio" =~ ^[a-zA-Z0-9_]+$ && "$country" =~ ^([A-Z]{2}|00)$ ]] || return 2
+    case "$band" in 2g|5g|6g) ;; *) return 2 ;; esac
+    [[ "$channel" == auto ]] || _valid_uint "$channel" 1 233 || return 2
+    [[ "$htmode" =~ ^(HT|VHT|HE|EHT)(20|40|80|160|320|80\+80)$ || "$htmode" == NOHT ]] || return 2
+    _valid_uint "$density" 0 3 || return 2
+    # Require an existing radio; no hardware discovery or invented driver/path.
+    [[ $(fu get "wireless.$radio") == wifi-device ]] || return 2
+    _uci_set_if_changed "wireless.$radio.band=$band" || return $?
+    _uci_set_if_changed "wireless.$radio.channel=$channel" || return $?
+    _uci_set_if_changed "wireless.$radio.htmode=$htmode" || return $?
+    _uci_set_if_changed "wireless.$radio.country=$country" || return $?
+    _uci_set_if_changed "wireless.$radio.cell_density=$density" || return $?
+    _uci_commit_if_pending wireless
+}
+
+# NCPD.sh L305-327 / AP-mode.sh L93-104: station only.
+# Do not disable other APs, force a channel or change DHCP/DNS/firewall here.
+source_network_wireless_sta() {
+    local -A PARAMS=([wifinet]='' [radio]='' [network]='' [ssid]='' [password]='' [bssid]='' [encryption]=psk2)
+    _PARAMS_args "$@" || return $?
+    local section=${PARAMS[wifinet]} radio=${PARAMS[radio]} network=${PARAMS[network]}
+    local ssid=${PARAMS[ssid]} password=${PARAMS[password]} bssid=${PARAMS[bssid]}
+    local encryption=${PARAMS[encryption]} current
+    local LC_ALL=C
+    [[ "$section" =~ ^[a-zA-Z0-9_]+$ && "$radio" =~ ^[a-zA-Z0-9_]+$ && "$network" =~ ^[a-zA-Z0-9_]+$ ]] || return 2
+    [[ -n "$ssid" && ${#ssid} -le 32 && ${#password} -ge 8 && ${#password} -le 63 ]] || return 2
+    case "$encryption" in psk2|psk2+ccmp) ;; *) return 2 ;; esac
+    [[ -z "$bssid" || "$bssid" =~ ^([a-fA-F0-9]{2}:){5}[a-fA-F0-9]{2}$ ]] || return 2
+    [[ $(fu get "wireless.$radio") == wifi-device && $(fu get "network.$network") == interface ]] || return 2
+    current=$(_uci_read_optional "wireless.$section.mode") || return $?
+    [[ -z "$current" || "$current" == sta ]] || return 2
+    _uci_ensure_type "wireless.$section" wifi-iface || return $?
+    _uci_set_if_changed "wireless.$section.mode=sta" || return $?
+    _uci_set_if_changed "wireless.$section.device=$radio" || return $?
+    _uci_replace_list_if_changed "wireless.$section.network" "$network" || return $?
+    _uci_set_if_changed "wireless.$section.ssid=$ssid" || return $?
+    _uci_set_if_changed "wireless.$section.encryption=$encryption" || return $?
+    _uci_set_if_changed "wireless.$section.key=$password" || return $?
+    if [[ -n "$bssid" ]]; then
+        _uci_set_if_changed "wireless.$section.bssid=${bssid,,}" || return $?
+    fi
+    _uci_set_if_changed "wireless.$section.disabled=0" || return $?
+    _uci_commit_if_pending wireless
+}
+
+# ax3000t/vlan.sh L507-515 / NCPD.sh L436-444: binding an existing wifi-iface.
+# Keep credentials and all other wifi-iface options unchanged.
+source_network_wireless_bind() {
+    local section=$1 network
+    shift
+    [[ "$section" =~ ^[a-zA-Z0-9_]+$ && $# -gt 0 ]] || return 2
+    [[ $(fu get "wireless.$section") == wifi-iface ]] || return 2
+    for network in "$@"; do
+        [[ "$network" =~ ^[a-zA-Z0-9_]+$ && $(fu get "network.$network") == interface ]] || return 2
+    done
+    _uci_replace_list_if_changed "wireless.$section.network" "$@" || return $?
+    _uci_commit_if_pending wireless
+}
+
+# NCPD.sh L374-399 / AP-mode.sh L144-168: IPv6 relay, not IPv4 relayd.
+# Explicit master and default relay mode follow odhcpd; optional hybrid profile preserves source service modes.
+# Keep the existing IPv4 pool, DNS and logical network addresses unchanged.
+source_network_dhcpv6_relay() {
+    local upstream=$1 downstream=$2 profile=${3:-relay} interface section current service master found rc service_mode
+    local -A sections=()
+    case "$profile" in relay|hybrid) ;; *) return 2 ;; esac
+    [[ "$upstream" =~ ^[a-zA-Z0-9_]+$ && "$downstream" =~ ^[a-zA-Z0-9_]+$ && "$upstream" != "$downstream" ]] || return 2
+    for interface in "$upstream" "$downstream"; do
+        [[ $(fu get "network.$interface") == interface ]] || return 2
+        section=$interface
+        if found=$(find_section_id --namespace dhcp --section dhcp --option interface --value "$interface"); then
+            section=$found
+        else
+            rc=$?
+            [[ $rc == 3 ]] || return "$rc"
+        fi
+        current=$(_uci_read_optional "dhcp.$section") || return $?
+        [[ -z "$current" || "$current" == dhcp ]] || return 2
+        current=$(_uci_read_optional "dhcp.$section.interface") || return $?
+        [[ -z "$current" || "$current" == "$interface" ]] || return 2
+        sections[$interface]=$section
+    done
+    [[ "${sections[$upstream]}" != "${sections[$downstream]}" ]] || return 2
+    for interface in "$upstream" "$downstream"; do
+        section=${sections[$interface]}
+        master=0
+        [[ "$interface" != "$upstream" ]] || master=1
+        _uci_ensure_type "dhcp.$section" dhcp || return $?
+        _uci_set_if_changed "dhcp.$section.interface=$interface" || return $?
+        _uci_set_if_changed "dhcp.$section.master=$master" || return $?
+        for service in ra dhcpv6 ndp; do
+            service_mode=relay
+            # NCPD/AP-mode: upstream all hybrid; downstream RA hybrid, DHCPv6/NDP relay.
+            if [[ "$profile" == hybrid && ( "$master" == 1 || "$service" == ra ) ]]; then
+                service_mode=hybrid
+            fi
+            _uci_set_if_changed "dhcp.$section.$service=$service_mode" || return $?
+        done
+    done
+    _uci_commit_if_pending dhcp
+}
+
+# Route-1.sh L375-387: named traffic rule with MAC list and optional time window.
+# Require an explicit protocol rather than broadening the old implicit default.
+source_network_firewall_rule_custom() {
+    local section=$1 name=$2 src=$3 dest=$4 target=$5 protocol=$6 start=$7 stop=$8 mac found rc current
+    shift 8
+    [[ "$section" =~ ^[a-zA-Z0-9_]+$ && "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || return 2
+    [[ "$src" =~ ^[a-zA-Z0-9_-]+$ && "$dest" =~ ^[a-zA-Z0-9_-]+$ ]] || return 2
+    case "$target" in ACCEPT|DROP|REJECT) ;; *) return 2 ;; esac
+    case "$protocol" in tcp|udp|icmp|all) ;; *) return 2 ;; esac
+    [[ $# -gt 0 ]] || return 2
+    for mac in "$@"; do
+        [[ "$mac" =~ ^([a-fA-F0-9]{2}:){5}[a-fA-F0-9]{2}$ ]] || return 2
+    done
+    if [[ -n "$start" || -n "$stop" ]]; then
+        [[ "$start" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$ && "$stop" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$ ]] || return 2
+    fi
+    find_section_id --namespace firewall --section zone --option name --value "$src" >/dev/null || return $?
+    find_section_id --namespace firewall --section zone --option name --value "$dest" >/dev/null || return $?
+    if found=$(find_section_id --namespace firewall --section rule --option name --value "$name"); then
+        section=$found
+    else
+        rc=$?
+        [[ $rc == 3 ]] || return "$rc"
+        current=$(_uci_read_optional "firewall.$section.name") || return $?
+        [[ -z "$current" || "$current" == "$name" ]] || return 2
+    fi
+    _uci_ensure_type "firewall.$section" rule || return $?
+    _uci_set_if_changed "firewall.$section.name=$name" || return $?
+    _uci_set_if_changed "firewall.$section.src=$src" || return $?
+    _uci_set_if_changed "firewall.$section.dest=$dest" || return $?
+    _uci_set_if_changed "firewall.$section.target=$target" || return $?
+    _uci_set_if_changed "firewall.$section.proto=$protocol" || return $?
+    _uci_replace_list_if_changed "firewall.$section.src_mac" "$@" || return $?
+    if [[ -n "$start" ]]; then
+        _uci_set_if_changed "firewall.$section.start_time=$start" || return $?
+        _uci_set_if_changed "firewall.$section.stop_time=$stop" || return $?
+    else
+        _uci_delete_if_present "firewall.$section.start_time" || return $?
+        _uci_delete_if_present "firewall.$section.stop_time" || return $?
+    fi
+    _uci_commit_if_pending firewall
+}
+
+network_wireless_radio() {
+    fixture_wireless
+    fu set wireless.radio0.type=mac80211
+    source_network_wireless_radio radio0 5g 36 HE80 00 0
+    expect wireless.radio0 wifi-device
+    expect wireless.radio0.type mac80211
+    expect wireless.radio0.band 5g
+    expect wireless.radio0.channel 36
+    expect wireless.radio0.htmode HE80
+    expect wireless.radio0.country 00
+    expect wireless.radio0.cell_density 0
+    expect wireless.default_radio0.device radio0
+    expect wireless.unrelated.disabled 0
+}
+
+network_wireless_sta() {
+    fixture_wireless
+    new_config network
+    fu set network.ci_wwan=interface
+    fu set network.ci_wwan.proto=dhcp
+    fu commit network
+    local test_psk
+    printf -v test_psk '%04x' "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" \
+        "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"
+    source_network_wireless_sta --wifinet ci_sta --radio radio0 --network ci_wwan \
+        --ssid ci-sta-fixture --password "$test_psk" --bssid 02:00:00:00:00:30
+    expect wireless.ci_sta wifi-iface
+    expect wireless.ci_sta.mode sta
+    expect wireless.ci_sta.device radio0
+    expect wireless.ci_sta.network ci_wwan
+    expect wireless.ci_sta.ssid ci-sta-fixture
+    expect wireless.ci_sta.encryption psk2
+    expect wireless.ci_sta.bssid 02:00:00:00:00:30
+    [[ $(fu get wireless.ci_sta.key) == "$test_psk" ]]
+    expect network.ci_wwan.proto dhcp
+    expect wireless.unrelated.disabled 0
+}
+
+network_wireless_bind() {
+    fixture_wireless
+    new_config network
+    source_network_interface_static ci_lan eth0 192.0.2.1/24
+    source_network_interface_static ci_guest eth1 198.51.100.1/24
+    fu set wireless.default_radio0.mode=ap
+    fu set wireless.default_radio0.ssid=ci-bind-fixture
+    fu set wireless.default_radio0.network=ci_lan
+    source_network_wireless_bind default_radio0 ci_guest
+    expect wireless.default_radio0.network ci_guest
+    expect wireless.default_radio0.mode ap
+    expect wireless.default_radio0.ssid ci-bind-fixture
+    expect wireless.default_radio0.device radio0
+    expect wireless.unrelated.disabled 0
+}
+
+network_dhcpv6_relay() {
+    fixture_lan
+    configure_lan_dhcp
+    fu set network.ci_uplink=interface
+    fu set network.ci_uplink.proto=dhcpv6
+    fu set network.ci_uplink.device=eth1
+    fu commit network
+    source_network_dhcpv6_relay ci_uplink lan
+    expect dhcp.ci_uplink.interface ci_uplink
+    expect dhcp.ci_uplink.master 1
+    expect dhcp.lan.master 0
+    local section service
+    for section in ci_uplink lan; do
+        for service in ra dhcpv6 ndp; do
+            expect "dhcp.$section.$service" relay
+        done
+    done
+    # Also project the modern source's mixed hybrid/relay mode; same isolated interfaces.
+    source_network_dhcpv6_relay ci_uplink lan hybrid
+    for service in ra dhcpv6 ndp; do expect "dhcp.ci_uplink.$service" hybrid; done
+    expect dhcp.ci_uplink.master 1
+    expect dhcp.lan.master 0
+    expect dhcp.lan.ra hybrid
+    expect dhcp.lan.dhcpv6 relay
+    expect dhcp.lan.ndp relay
+    expect dhcp.lan.start 100
+    expect dhcp.lan.limit 50
+    expect network.lan.ipaddr 192.168.1.1/24
+    expect network.ci_uplink.proto dhcpv6
+}
+
+network_firewall_rule_custom() {
+    new_config firewall
+    fu set firewall.ci_lan=zone
+    fu set firewall.ci_lan.name=ci_lan
+    fu set firewall.ci_wan=zone
+    fu set firewall.ci_wan.name=ci_wan
+    fu set firewall.unrelated=rule
+    fu set firewall.unrelated.name=ci-unrelated
+    fu commit firewall
+    source_network_firewall_rule_custom ci_rule ci-timed-drop ci_lan ci_wan DROP tcp 08:00:00 18:00:00 \
+        02:00:00:00:00:40 02:00:00:00:00:41
+    expect firewall.ci_rule rule
+    expect firewall.ci_rule.name ci-timed-drop
+    expect firewall.ci_rule.src ci_lan
+    expect firewall.ci_rule.dest ci_wan
+    expect firewall.ci_rule.target DROP
+    expect firewall.ci_rule.proto tcp
+    expect firewall.ci_rule.start_time 08:00:00
+    expect firewall.ci_rule.stop_time 18:00:00
+    expect firewall.ci_rule.src_mac '02:00:00:00:00:40 02:00:00:00:00:41'
+    expect firewall.unrelated.name ci-unrelated
+}
+
 show_products() {
     local file package pending listing shown=0
     for file in "$work"/config/*; do
@@ -1538,6 +2112,9 @@ main() {
     local mode
     case "$2" in
         network_wireless_delete|etc_wireless_enable|etc_wireless_disable|system_general_timesync|network_firewall_zones|network_firewall_rule_allowlocal|network_globals_ula|network_interface_wan|network_interface_wan6|network_interface_pppoe|network_interface_dhcp|network_wireless_ap|etc_crontab|etc_led|etc_system_led|etc_squid_hosts|etc_config_docker|network_lan_dns_address|system_admin_dropbear|etc_config_nginx|etc_config_nginx_template|etc_wifi_sh|etc_reboot_sh|create_ipv6_gw_monitor|etc_chrony|install_recovery|apply|activate_ali) mode=CONFIG_ONLY ;;
+        network_device_bridge|network_device_vlan|network_bridge_vlan_add|network_interface_static|network_dhcp_leases) mode=CONFIG_ONLY ;;
+        network_wireless_radio|network_wireless_sta|network_wireless_bind|network_dhcpv6_relay|network_firewall_rule_custom) mode=CONFIG_ONLY ;;
+        network_interface_unmanaged) mode=CONFIG_ONLY ;;
         *) echo 'Unsupported or deferred module' >&2; return 2 ;;
     esac
     require_container

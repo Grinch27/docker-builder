@@ -828,6 +828,94 @@ jobs:
           set -euo pipefail
           docker exec -i "$container" bash -s -- --container activate_ali < application/openwrt/setup-modules.sh
 
+      - name: Module network_device_bridge (CONFIG_ONLY)
+        id: openwrt_bridge_device_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_device_bridge < application/openwrt/setup-modules.sh
+
+      - name: Module network_device_vlan (CONFIG_ONLY)
+        id: openwrt_vlan_device_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_device_vlan < application/openwrt/setup-modules.sh
+
+      - name: Module network_bridge_vlan_add (CONFIG_ONLY)
+        id: openwrt_bridge_vlan_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_bridge_vlan_add < application/openwrt/setup-modules.sh
+
+      - name: Module network_interface_static (CONFIG_ONLY)
+        id: openwrt_static_interface_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_interface_static < application/openwrt/setup-modules.sh
+
+      - name: Module network_dhcp_leases (CONFIG_ONLY)
+        id: openwrt_dhcp_leases_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_dhcp_leases < application/openwrt/setup-modules.sh
+
+      - name: Module network_wireless_radio (CONFIG_ONLY)
+        id: openwrt_wireless_radio_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_wireless_radio < application/openwrt/setup-modules.sh
+
+      - name: Module network_wireless_sta (CONFIG_ONLY)
+        id: openwrt_wireless_sta_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_wireless_sta < application/openwrt/setup-modules.sh
+
+      - name: Module network_wireless_bind (CONFIG_ONLY)
+        id: openwrt_wireless_bind_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_wireless_bind < application/openwrt/setup-modules.sh
+
+      - name: Module network_dhcpv6_relay (CONFIG_ONLY)
+        id: openwrt_dhcpv6_relay_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_dhcpv6_relay < application/openwrt/setup-modules.sh
+
+      - name: Module network_firewall_rule_custom (CONFIG_ONLY)
+        id: openwrt_firewall_custom_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_firewall_rule_custom < application/openwrt/setup-modules.sh
+
+      - name: Module network_interface_unmanaged (CONFIG_ONLY)
+        id: openwrt_unmanaged_interface_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_interface_unmanaged < application/openwrt/setup-modules.sh
+
       - name: Cleanup test resources
         id: openwrt_cleanup
         if: always()
