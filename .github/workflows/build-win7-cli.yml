@@ -52,6 +52,23 @@ jobs:
         with:
           python-version: "3.8.10"
           architecture: x64
+      - name: Install MSVC v142 toolset
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installerDir = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+          $vswhere = Join-Path $installerDir 'vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -property installationPath
+          if (-not $vs) { throw 'Visual Studio 2022 not found' }
+          $toolset = Join-Path $vs 'VC\Tools\MSVC'
+          if (-not (Get-ChildItem -LiteralPath $toolset -Directory -Filter '14.29.*' -ErrorAction SilentlyContinue)) {
+            $args = "modify --installPath `"$vs`" --add Microsoft.VisualStudio.ComponentGroup.VC.Tools.142.x86.x64 --quiet --norestart"
+            $process = Start-Process -FilePath (Join-Path $installerDir 'setup.exe') -ArgumentList $args -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
+            if ($process.ExitCode -notin @(0, 3010)) { throw "v142 installation failed: $($process.ExitCode)" }
+          }
+          if (-not (Get-ChildItem -LiteralPath $toolset -Directory -Filter '14.29.*' -ErrorAction SilentlyContinue)) {
+            throw 'MSVC 14.29 toolset missing'
+          }
+          "WIN7_VS_PATH=$vs" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
       - name: Install build dependencies
         env:
           DEPENDENCIES: ${{ inputs.dependencies }}
@@ -106,6 +123,52 @@ jobs:
           OUTPUT_NAME: ${{ inputs.output_name }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $vcvars = Join-Path $env:WIN7_VS_PATH 'VC\Auxiliary\Build\vcvarsall.bat'
+          $batch = Join-Path $env:RUNNER_TEMP 'win7-v142-env.cmd'
+          @(
+            '@echo off'
+            "call `"$vcvars`" amd64 -vcvars_ver=14.29 >nul"
+            'if errorlevel 1 exit /b 1'
+            'set'
+          ) | Set-Content -LiteralPath $batch -Encoding ascii
+          $variables = & cmd.exe /d /c $batch
+          if ($LASTEXITCODE -ne 0) { throw 'v142 environment initialization failed' }
+          foreach ($line in $variables) {
+            if ($line -match '^([^=]+)=(.*)
+          $output = Join-Path $env:RUNNER_TEMP 'win7-cli-dist'
+          Set-Location -LiteralPath $stage
+          $env:PYTHONPATH = $stage
+          $modules = $env:LOCAL_MODULES -split '\s+' | Where-Object { $_ }
+          $include = $modules | ForEach-Object { "--include-module=$_" }
+          $options = @(
+            '--mode=onefile'
+            '--onefile-no-dll'
+            '--follow-imports'
+            '--windows-console-mode=force'
+            '--assume-yes-for-downloads'
+            "--output-dir=$output"
+            "--output-filename=$($env:OUTPUT_NAME)"
+            "--report=$output\compilation-report.xml"
+          )
+          python -m nuitka @options @include $env:ENTRY_SCRIPT
+          if ($LASTEXITCODE -ne 0) { throw 'Nuitka compilation failed' }
+          if (-not (Test-Path -LiteralPath (Join-Path $output $env:OUTPUT_NAME) -PathType Leaf)) {
+            throw 'Expected executable missing'
+          }
+      - name: Upload executable to caller
+        uses: actions/upload-artifact@main
+        with:
+          name: ${{ inputs.output_name }}-win7-x64
+          path: ${{ runner.temp }}/win7-cli-dist/${{ inputs.output_name }}
+          if-no-files-found: error
+          retention-days: 7
+) {
+              [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+            }
+          }
+          $cl = (Get-Command cl.exe -ErrorAction Stop).Source
+          if ($cl -notmatch '[\\/]14\.29\.[^\\/]+[\\/]') { throw 'Unexpected compiler toolset' }
+          Write-Host "Compiler: $cl"
           $stage = Join-Path $env:RUNNER_TEMP 'win7-cli-src'
           $output = Join-Path $env:RUNNER_TEMP 'win7-cli-dist'
           Set-Location -LiteralPath $stage
