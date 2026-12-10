@@ -1,0 +1,69 @@
+# Requirements: build and consume the compiler image without publishing.
+# Unknowns: Docker layer export duration, storage, package maintainer scripts.
+# Follow-up: integrate with existing gpt_dev.yml only after separate approval.
+# Optimization: one daemon and one job for build/test; no image archive transfer.
+# Risks/verification: manual trusted-main validation only, no registry credentials.
+name: "(compiler-image)build"
+'on':
+  workflow_dispatch:
+run-name: Compiler Image - ${{ github.ref_name }}
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  BASE_IMAGE: ubuntu:devel
+  COMPILER_IMAGE: local/compiler:devel
+  DOWNSTREAM_IMAGE: local/compiler-downstream:test
+jobs:
+  runner-image:
+    name: ubuntu-latest - runner-image
+    runs-on: ubuntu-latest
+    outputs:
+      RUNNER_IMAGE: ${{ steps.resolve-runner-image.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Resolve runner-image
+        id: resolve-runner-image
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+  build-test:
+    name: Compiler image build and downstream test
+    needs: runner-image
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    timeout-minutes: 120
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@main
+        with:
+          persist-credentials: false
+      - name: Build compiler image
+        id: compiler_image_build
+        timeout-minutes: 75
+        run: |
+          set -euo pipefail
+          docker version
+          docker buildx version
+          docker info --format 'DockerRootDir={{.DockerRootDir}}'
+          df -h
+          docker buildx build --builder default --platform linux/amd64 \
+            --pull --load --progress plain \
+            --file compiler/devel.Dockerfile \
+            --build-arg "base_image=$BASE_IMAGE" \
+            --tag "$COMPILER_IMAGE" compiler
+          docker image inspect --format 'ID={{.Id}} OS={{.Os}} ARCH={{.Architecture}} SIZE={{.Size}}' "$COMPILER_IMAGE"
+      - name: Build downstream image from compiler
+        id: compiler_downstream_build
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          docker buildx build --builder default --platform linux/amd64 \
+            --pull=false --network=none --load --progress plain \
+            --file compiler/downstream.Dockerfile \
+            --build-arg "compiler_image=$COMPILER_IMAGE" \
+            --tag "$DOWNSTREAM_IMAGE" compiler
+      - name: Run downstream image
+        id: compiler_downstream_test
+        timeout-minutes: 2
+        run: |
+          docker run --rm --network none --platform linux/amd64 "$DOWNSTREAM_IMAGE"
