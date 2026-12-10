@@ -826,6 +826,141 @@ jobs:
           mingw_zlib x86_64-w64-mingw32 x86_64 pe-x86-64 pei-x86-64
           echo 'Compiler real MinGW cross builds completed (runtime not run)'
 
+      - name: Test ARM bare-metal firmware link
+        id: compiler_baremetal_project_test
+        if: ${{ !cancelled() && steps.compiler_mingw_project_test.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          # Requirements: link a freestanding Cortex-M3 C/C++ firmware without Newlib.
+          # Unknowns: actual rolling GNU toolchain compatibility; no board/runtime target.
+          # Follow-up: board-specific startup and runtime testing are out of scope.
+          # Risk: synthetic memory layout must not be treated as a flashable board image.
+          # Verification: ELF, vector table, initialized data, BSS, symbols and BIN.
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+
+          cat > startup.S <<'ASM'
+          .syntax unified
+          .cpu cortex-m3
+          .thumb
+          .section .isr_vector,"a",%progbits
+          .balign 4
+          .word __stack_top
+          .word Reset_Handler
+          .word Default_Handler, Default_Handler, Default_Handler
+          .word Default_Handler, Default_Handler
+          .word 0, 0, 0, 0
+          .word Default_Handler, Default_Handler, 0
+          .word Default_Handler, Default_Handler
+          ASM
+          cat > startup.c <<'C'
+          extern unsigned char __data_load[], __data_start[], __data_end[];
+          extern unsigned char __bss_start[], __bss_end[];
+          extern void firmware_main(void);
+
+          __attribute__((noreturn)) void Default_Handler(void) {
+              for (;;) __asm__ volatile ("wfi");
+          }
+
+          __attribute__((noreturn)) void Reset_Handler(void) {
+              const volatile unsigned char *src = __data_load;
+              for (volatile unsigned char *dst = __data_start;
+                   dst != __data_end; ++dst)
+                  *dst = *src++;
+              for (volatile unsigned char *dst = __bss_start;
+                   dst != __bss_end; ++dst)
+                  *dst = 0;
+              firmware_main();
+              Default_Handler();
+          }
+          C
+          cat > firmware.cpp <<'CPP'
+          volatile unsigned int seed = 0x12345678u;
+          volatile unsigned int result;
+          extern "C" void firmware_main(void) {
+              result = seed ^ 0x55aa55aau;
+          }
+          CPP
+          cat > firmware.ld <<'LD'
+          ENTRY(Reset_Handler)
+          MEMORY {
+              FLASH (rx)  : ORIGIN = 0x08000000, LENGTH = 64K
+              RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 16K
+          }
+          __stack_top = ORIGIN(RAM) + LENGTH(RAM);
+          SECTIONS {
+              .isr_vector : { KEEP(*(.isr_vector)) } > FLASH
+              .text : { *(.text*) *(.rodata*) } > FLASH
+              .ARM.extab : { *(.ARM.extab*) } > FLASH
+              .ARM.exidx : { *(.ARM.exidx*) } > FLASH
+              .data : {
+                  __data_start = .;
+                  *(.data*)
+                  __data_end = .;
+              } > RAM AT> FLASH
+              __data_load = LOADADDR(.data);
+              .bss (NOLOAD) : {
+                  __bss_start = .;
+                  *(.bss*) *(COMMON)
+                  __bss_end = .;
+              } > RAM
+          }
+          ASSERT(SIZEOF(.isr_vector) == 64, "invalid core vector table")
+          ASSERT(__bss_end <= __stack_top - 1024, "insufficient stack space")
+          LD
+
+          flags=(-mcpu=cortex-m3 -mthumb -ffreestanding -fno-builtin
+                 -fno-unwind-tables -fno-asynchronous-unwind-tables
+                 -ffunction-sections -fdata-sections -Os)
+          arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -c startup.S -o vectors.o
+          arm-none-eabi-gcc "${flags[@]}" -c startup.c -o startup.o
+          arm-none-eabi-g++ "${flags[@]}" -fno-exceptions -fno-rtti \
+            -c firmware.cpp -o firmware.o
+          arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -nostdlib \
+            -T firmware.ld -Wl,--gc-sections,--no-undefined,-Map=firmware.map \
+            vectors.o startup.o firmware.o -o firmware.elf
+          arm-none-eabi-objcopy -O binary firmware.elf firmware.bin
+          arm-none-eabi-readelf -h -A -SW -l firmware.elf | tee firmware.headers
+          arm-none-eabi-nm -P --defined-only firmware.elf > firmware.symbols
+          arm-none-eabi-nm -u firmware.elf > firmware.undefined
+          test ! -s firmware.undefined
+          test -s firmware.map
+          grep -Eq '\.bss[[:space:]]+NOBITS' firmware.headers
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+
+          elf = Path('firmware.elf').read_bytes()
+          image = Path('firmware.bin').read_bytes()
+          symbols = {
+              fields[0]: int(fields[2], 16)
+              for line in Path('firmware.symbols').read_text().splitlines()
+              if len(fields := line.split()) >= 3
+          }
+          assert elf[:7] == b'\x7fELF\x01\x01\x01'
+          assert struct.unpack_from('<HH', elf, 16) == (2, 40)
+          entry, = struct.unpack_from('<I', elf, 24)
+          stack, reset = struct.unpack_from('<II', image)
+          flash, ram, ram_end = 0x08000000, 0x20000000, 0x20004000
+          assert stack == symbols['__stack_top'] == ram_end
+          assert reset == entry == symbols['Reset_Handler'] | 1
+          assert flash + 64 <= (reset & ~1) < flash + 65536
+          data_load = symbols['__data_load'] - flash
+          assert 64 <= data_load <= len(image) - 4
+          assert symbols['__data_end'] - symbols['__data_start'] == 4
+          assert ram <= symbols['__data_start'] < symbols['__data_end']
+          assert image[data_load:data_load + 4] == struct.pack('<I', 0x12345678)
+          assert symbols['__data_end'] <= symbols['__bss_start']
+          assert symbols['__bss_end'] - symbols['__bss_start'] == 4
+          assert symbols['__bss_end'] <= ram_end - 1024
+          assert len(image) <= 65536
+          print(f'Cortex-M3 ELF entry={entry:#010x}; MSP={stack:#010x}; BIN={len(image)} bytes')
+          print('Vector table, .data load image, .bss and memory layout OK')
+          PY
+          echo 'PASS: R12-C Cortex-M3 freestanding C/C++ firmware link (runtime not run)'
+
       - name: Build AdGuard VPN CLI image
         id: adguardvpn-cli_build
         if: ${{ !cancelled() && steps.compiler_runtime.outcome == 'success' }}
