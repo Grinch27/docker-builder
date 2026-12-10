@@ -1,8 +1,10 @@
 # Requirements: bootstrap a general compiler image and reuse the independent VPN tests.
 # Unknowns: Ubuntu devel APT availability, Docker client/daemon compatibility and runtime VPN connectivity.
 # Follow-up: expand build dependencies after the initial Docker capability test.
-# Risk: host Docker socket grants host-level control; use disposable GitHub-hosted runners only.
-# Verification: execute both buildx builds and standalone tests inside compiler; no push or publication.
+# Risk: write-all, privileged mode and Docker socket grant broad control; use trusted main on disposable GitHub-hosted runners only.
+# Verification: install the compiler environment in the native job container and run existing tests.
+# Unknowns: native job container APT setup, package maintainer scripts, checkout and VPN compatibility.
+# Scope: development only; no compiler image export, registry push, or artifact transfer.
 # Scope: single workflow, no shared Dockerfile changes, no joint VPN experiment.
 name: "(compiler)test"
 
@@ -19,8 +21,7 @@ run-name: >-
   ${{ github.event_name }} -
   ${{ github.ref_name }}
 
-permissions:
-  contents: read
+permissions: write-all
 
 defaults:
   run:
@@ -40,26 +41,50 @@ env:
   GIT_TERMINAL_PROMPT: "0"
   # Docker/BuildKit
   DOCKER_BUILDKIT: "1"
+  COMPOSE_DOCKER_CLI_BUILD: "1"
 
 jobs:
   runner-image:
     name: ubuntu-latest - runner-image
     runs-on: ubuntu-latest
     outputs:
-      RUNNER_IMAGE: ${{ steps.runner-image_resolve.outputs.RUNNER_IMAGE }}
+      RUNNER_IMAGE: ${{ steps.resolve-runner-image.outputs.RUNNER_IMAGE }}
     steps:
       - name: Resolve runner-image
-        id: runner-image_resolve
+        id: resolve-runner-image
         uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
 
-  test:
+  build-test:
     name: >-
       ${{ needs.runner-image.outputs.RUNNER_IMAGE }} -
-      Compiler Test
+      Compiler Build and Test
     needs: runner-image
     if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     timeout-minutes: 120
+    container:
+      image: ubuntu:devel
+      options: >-
+        --privileged
+        --user=0:0
+        --pid=host
+        --ipc=host
+        --uts=host
+        --cgroupns=host
+        --cap-add=ALL
+        --security-opt apparmor=unconfined
+        --security-opt seccomp=unconfined
+        --init
+        --pids-limit=-1
+        --shm-size=12g
+        --ulimit nofile=1048576:1048576
+      volumes:
+        - /dev:/dev
+        - /sys:/sys:rw
+        - /sys/fs/cgroup:/sys/fs/cgroup:rw
+        - /run/udev:/run/udev:ro
+        - /lib/modules:/lib/modules:ro
+        - /var/run/docker.sock:/var/run/docker.sock
     env:
       MAC_CONTAINER: "02:00:00:00:81:19"
       TOTP_PY: |
@@ -75,151 +100,125 @@ jobs:
         value = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
         print(f"{value % 1_000_000:06d}")
     steps:
+      - name: Build compiler environment
+        id: compiler_build
+        timeout-minutes: 75
+        run: |
+          set -euo pipefail
+          apt-get -o APT::Update::Error-Mode=any update; \
+          apt-get install -y --no-install-recommends \
+              bash sudo coreutils findutils diffutils util-linux procps file \
+              ca-certificates curl wget git git-lfs gnupg jq rsync openssh-client tar \
+              gzip bzip2 xz-utils zstd zip unzip patch build-essential binutils bc \
+              bison flex gawk autoconf automake libtool pkgconf cmake ninja-build \
+              python3 python3-pip python3-venv perl libssl-dev libelf-dev \
+              libncurses-dev zlib1g-dev tmux iproute2 iputils-ping docker.io \
+              docker-buildx gcc g++ genisoimage make \
+              gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+              libc6-dev-arm64-cross gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
+              binutils-arm-linux-gnueabihf libc6-dev-armhf-cross gcc-riscv64-linux-gnu \
+              g++-riscv64-linux-gnu binutils-riscv64-linux-gnu libc6-dev-riscv64-cross \
+              gcc-arm-none-eabi binutils-arm-none-eabi gcc-mingw-w64 g++-mingw-w64 \
+              binutils-mingw-w64 \
+              kmod pahole u-boot-tools libfdt-dev libbpf-dev libcap-dev libdw-dev libzstd-dev \
+              python3-dev; \
+          optional_packages="7zip ack antlr3 asciidoc autopoint clang clangd cpio device-tree-compiler \
+              dwarves ecj fastjar gperf haveged help2man intltool libglib2.0-dev \
+              libgmp-dev libltdl-dev libmpc-dev libmpfr-dev libreadline-dev libxml2 \
+              libxml2-utils lld lldb lz4 lzop python3-setuptools python3-socks \
+              python3-unidecode re2c schedtool scons squashfs-tools subversion swig \
+              uglifyjs vim xsltproc \
+              gfortran gdb gdb-multiarch llvm llvm-dev clang-format clang-tidy libc++-dev \
+              libc++abi-dev gcc-arm-linux-gnueabi g++-arm-linux-gnueabi \
+              binutils-arm-linux-gnueabi libc6-dev-armel-cross gcc-mips-linux-gnu \
+              g++-mips-linux-gnu binutils-mips-linux-gnu libc6-dev-mips-cross \
+              gcc-mipsel-linux-gnu g++-mipsel-linux-gnu binutils-mipsel-linux-gnu \
+              libc6-dev-mipsel-cross gcc-mips64el-linux-gnuabi64 g++-mips64el-linux-gnuabi64 \
+              binutils-mips64el-linux-gnuabi64 libc6-dev-mips64el-cross gcc-powerpc-linux-gnu \
+              g++-powerpc-linux-gnu binutils-powerpc-linux-gnu libc6-dev-powerpc-cross \
+              gcc-powerpc64le-linux-gnu g++-powerpc64le-linux-gnu \
+              binutils-powerpc64le-linux-gnu libc6-dev-ppc64el-cross libnewlib-arm-none-eabi \
+              ccache sccache distcc \
+              coccinelle pigz global dfu-util python3-libfdt efitools sbsigntool pesign \
+              gnu-efi libefivar-dev bpftool libcap-ng-dev libudev-dev libmount-dev \
+              libblkid-dev libpython3-dev python3-asteval python3-coverage python3-filelock \
+              python3-pkg-resources python3-pycryptodome python3-pyelftools python3-pytest \
+              python3-pytest-xdist python3-subunit python3-testtools libgnutls28-dev \
+              libsdl2-dev graphviz imagemagick uuid-dev python3-sphinx \
+              python3-sphinx-rtd-theme python3-sphinxcontrib.apidoc doxygen universal-ctags \
+              gdisk lzma-alone liblzma-dev libguestfs-tools rustc cargo bindgen libclang-dev \
+              rust-src \
+              default-jdk ant ant-optional maven gradle \
+              repo adb fastboot android-sdk-libsparse-utils android-sdk-ext4-utils abootimg img2simg \
+              x11proto-dev libx11-dev libxext-dev libxrender-dev libxi-dev libxtst-dev \
+              libgl-dev libgl1-mesa-dev libegl-dev fontconfig libfontconfig1-dev libfreetype-dev \
+              libpng-dev libjpeg-dev flex-old tofrodos dos2unix pngcrush xmlto texinfo xxd \
+              golang-go python3-mako python3-markdown python3-networkx python3-protobuf \
+              python3-yaml python3-requests protobuf-compiler libprotobuf-dev liblz4-dev \
+              libbz2-dev libbrotli-dev libc6-i386 lib32stdc++6 lib32gcc-s1 \
+              libarchive-tools libarchive-dev fakeroot debhelper devscripts equivs \
+              lvm2 dmsetup parted fdisk e2fsprogs dosfstools f2fs-tools btrfs-progs xfsprogs \
+              erofs-utils mtd-utils mtools cryptsetup xorriso debootstrap mmdebstrap \
+              fakechroot proot qemu-user qemu-user-static qemu-system-x86 qemu-system-arm \
+              qemu-utils binfmt-support systemd-container \
+              libffi-dev libxml2-dev libxslt1-dev \
+              nasm yasm glslang-tools frei0r-plugins-dev frei0r-plugins ladspa-sdk liblilv-dev spirv-headers \
+              libaom-dev libdav1d-dev libjxl-dev libopenjp2-7-dev librav1e-dev libsvtav1enc-dev libtheora-dev \
+              libwebp-dev libx264-dev libx265-dev libvpx-dev libxvidcore-dev \
+              flite1-dev libbs2b-dev libcdio-paranoia-dev libchromaprint-dev libcodec2-dev libgme-dev \
+              libgsm1-dev libjack-jackd2-dev libmp3lame-dev libmysofa-dev libopenal-dev libopencore-amrnb-dev \
+              libopencore-amrwb-dev libopenmpt-dev libopus-dev libpulse-dev librubberband-dev libshine-dev \
+              libsoxr-dev libspeex-dev libtwolame-dev libvo-amrwbenc-dev libvorbis-dev libasound2-dev \
+              libaribb24-dev libass-dev libfontconfig-dev libfribidi-dev libharfbuzz-dev librsvg2-dev \
+              libxcb-shape0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxv-dev libzimg-dev libzvbi-dev \
+              libvidstab-dev \
+              libdrm-dev libffmpeg-nvenc-dev libplacebo-dev libva-dev libvdpau-dev libvpl-dev libvulkan-dev \
+              ocl-icd-opencl-dev libshaderc-dev \
+              libbluray-dev libdvdnav-dev libdvdread-dev libdc1394-dev libiec61883-dev libavc1394-dev \
+              librabbitmq-dev librist-dev libsctp-dev libsmbclient-dev libsnappy-dev libsrt-gnutls-dev \
+              libssh-dev libtesseract-dev libzmq3-dev \
+              libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev libswresample-dev \
+              libswscale-dev \
+              dash psmisc acl attr locales debianutils aria2 dnsutils bind9-dnsutils netcat-openbsd mercurial patchutils \
+              quilt pbzip2 libtool-bin meson gettext ruby ruby-dev nodejs npm asciidoctor time strace ltrace \
+              parallel moreutils pv docker-compose-v2 gh yq openssl dpkg-dev reprepro aptly \
+              libvmaf-dev libopenh264-dev libfdk-aac-dev liblcms2-dev liblc3-dev libkvazaar-dev"; \
+          candidates="$(LC_ALL=C apt-cache policy $optional_packages)"; \
+          available_packages="$(printf '%s\n' "$candidates" | awk -v requested="$optional_packages" ' \
+              /^[^[:space:]]+:/ { package = $1; sub(/:$/, "", package) } \
+              $1 == "Candidate:" && $2 != "(none)" { available[package] = 1 } \
+              END { \
+                count = split(requested, packages); \
+                for (i = 1; i <= count; i++) { \
+                  if (packages[i] in available) printf "%s ", packages[i]; \
+                  else printf "No APT candidate for %s\n", packages[i] > "/dev/stderr"; \
+                } \
+              }')"; \
+          if [ -n "$available_packages" ]; then \
+              apt-get install -y --no-install-recommends --no-remove $available_packages; \
+          fi; \
+          ln -sf /usr/bin/python3 /usr/bin/python; \
+          apt-get clean; \
+          rm -rf /var/lib/apt/lists/*
+
       - name: Checkout source
         id: source_checkout
         uses: actions/checkout@main
         with:
           persist-credentials: false
 
-      - name: Build compiler image
-        id: compiler_build
-        if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
-        timeout-minutes: 75
-        run: |
-          docker buildx build \
-            --platform linux/amd64 \
-            --pull \
-            --load \
-            --file - \
-            --tag local/compiler:test \
-            . <<'DOCKERFILE'
-          FROM ubuntu:devel
-          ENV DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
-          # OpenWrt dependencies: Grinch27/github-actions/.github/actions/apt-openwrt/action.yml
-          # Preserve required packages; skip only optional packages without an APT candidate.
-          RUN set -eu; \
-              apt-get -o APT::Update::Error-Mode=any update; \
-              apt-get install -y --no-install-recommends \
-                  bash sudo coreutils findutils diffutils util-linux procps file \
-                  ca-certificates curl wget git git-lfs gnupg jq rsync openssh-client tar \
-                  gzip bzip2 xz-utils zstd zip unzip patch build-essential binutils bc \
-                  bison flex gawk autoconf automake libtool pkgconf cmake ninja-build \
-                  python3 python3-pip python3-venv perl libssl-dev libelf-dev \
-                  libncurses-dev zlib1g-dev tmux iproute2 iputils-ping docker.io \
-                  docker-buildx gcc g++ genisoimage make \
-                  gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-                  libc6-dev-arm64-cross gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
-                  binutils-arm-linux-gnueabihf libc6-dev-armhf-cross gcc-riscv64-linux-gnu \
-                  g++-riscv64-linux-gnu binutils-riscv64-linux-gnu libc6-dev-riscv64-cross \
-                  gcc-arm-none-eabi binutils-arm-none-eabi gcc-mingw-w64 g++-mingw-w64 \
-                  binutils-mingw-w64 \
-                  kmod pahole u-boot-tools libfdt-dev libbpf-dev libcap-dev libdw-dev libzstd-dev \
-                  python3-dev; \
-              optional_packages="7zip ack antlr3 asciidoc autopoint clang clangd cpio device-tree-compiler \
-                  dwarves ecj fastjar gperf haveged help2man intltool libglib2.0-dev \
-                  libgmp-dev libltdl-dev libmpc-dev libmpfr-dev libreadline-dev libxml2 \
-                  libxml2-utils lld lldb lz4 lzop python3-setuptools python3-socks \
-                  python3-unidecode re2c schedtool scons squashfs-tools subversion swig \
-                  uglifyjs vim xsltproc \
-                  gfortran gdb gdb-multiarch llvm llvm-dev clang-format clang-tidy libc++-dev \
-                  libc++abi-dev gcc-arm-linux-gnueabi g++-arm-linux-gnueabi \
-                  binutils-arm-linux-gnueabi libc6-dev-armel-cross gcc-mips-linux-gnu \
-                  g++-mips-linux-gnu binutils-mips-linux-gnu libc6-dev-mips-cross \
-                  gcc-mipsel-linux-gnu g++-mipsel-linux-gnu binutils-mipsel-linux-gnu \
-                  libc6-dev-mipsel-cross gcc-mips64el-linux-gnuabi64 g++-mips64el-linux-gnuabi64 \
-                  binutils-mips64el-linux-gnuabi64 libc6-dev-mips64el-cross gcc-powerpc-linux-gnu \
-                  g++-powerpc-linux-gnu binutils-powerpc-linux-gnu libc6-dev-powerpc-cross \
-                  gcc-powerpc64le-linux-gnu g++-powerpc64le-linux-gnu \
-                  binutils-powerpc64le-linux-gnu libc6-dev-ppc64el-cross libnewlib-arm-none-eabi \
-                  ccache sccache distcc \
-                  coccinelle pigz global dfu-util python3-libfdt efitools sbsigntool pesign \
-                  gnu-efi libefivar-dev bpftool libcap-ng-dev libudev-dev libmount-dev \
-                  libblkid-dev libpython3-dev python3-asteval python3-coverage python3-filelock \
-                  python3-pkg-resources python3-pycryptodome python3-pyelftools python3-pytest \
-                  python3-pytest-xdist python3-subunit python3-testtools libgnutls28-dev \
-                  libsdl2-dev graphviz imagemagick uuid-dev python3-sphinx \
-                  python3-sphinx-rtd-theme python3-sphinxcontrib.apidoc doxygen universal-ctags \
-                  gdisk lzma-alone liblzma-dev libguestfs-tools rustc cargo bindgen libclang-dev \
-                  rust-src \
-                  default-jdk ant ant-optional maven gradle \
-                  repo adb fastboot android-sdk-libsparse-utils android-sdk-ext4-utils abootimg img2simg \
-                  x11proto-dev libx11-dev libxext-dev libxrender-dev libxi-dev libxtst-dev \
-                  libgl-dev libgl1-mesa-dev libegl-dev fontconfig libfontconfig1-dev libfreetype-dev \
-                  libpng-dev libjpeg-dev flex-old tofrodos dos2unix pngcrush xmlto texinfo xxd \
-                  golang-go python3-mako python3-markdown python3-networkx python3-protobuf \
-                  python3-yaml python3-requests protobuf-compiler libprotobuf-dev liblz4-dev \
-                  libbz2-dev libbrotli-dev libc6-i386 lib32stdc++6 lib32gcc-s1 \
-                  libarchive-tools libarchive-dev fakeroot debhelper devscripts equivs \
-                  lvm2 dmsetup parted fdisk e2fsprogs dosfstools f2fs-tools btrfs-progs xfsprogs \
-                  erofs-utils mtd-utils mtools cryptsetup xorriso debootstrap mmdebstrap \
-                  fakechroot proot qemu-user qemu-user-static qemu-system-x86 qemu-system-arm \
-                  qemu-utils binfmt-support systemd-container \
-                  libffi-dev libxml2-dev libxslt1-dev \
-                  nasm yasm glslang-tools frei0r-plugins-dev frei0r-plugins ladspa-sdk liblilv-dev spirv-headers \
-                  libaom-dev libdav1d-dev libjxl-dev libopenjp2-7-dev librav1e-dev libsvtav1enc-dev libtheora-dev \
-                  libwebp-dev libx264-dev libx265-dev libvpx-dev libxvidcore-dev \
-                  flite1-dev libbs2b-dev libcdio-paranoia-dev libchromaprint-dev libcodec2-dev libgme-dev \
-                  libgsm1-dev libjack-jackd2-dev libmp3lame-dev libmysofa-dev libopenal-dev libopencore-amrnb-dev \
-                  libopencore-amrwb-dev libopenmpt-dev libopus-dev libpulse-dev librubberband-dev libshine-dev \
-                  libsoxr-dev libspeex-dev libtwolame-dev libvo-amrwbenc-dev libvorbis-dev libasound2-dev \
-                  libaribb24-dev libass-dev libfontconfig-dev libfribidi-dev libharfbuzz-dev librsvg2-dev \
-                  libxcb-shape0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxv-dev libzimg-dev libzvbi-dev \
-                  libvidstab-dev \
-                  libdrm-dev libffmpeg-nvenc-dev libplacebo-dev libva-dev libvdpau-dev libvpl-dev libvulkan-dev \
-                  ocl-icd-opencl-dev libshaderc-dev \
-                  libbluray-dev libdvdnav-dev libdvdread-dev libdc1394-dev libiec61883-dev libavc1394-dev \
-                  librabbitmq-dev librist-dev libsctp-dev libsmbclient-dev libsnappy-dev libsrt-gnutls-dev \
-                  libssh-dev libtesseract-dev libzmq3-dev \
-                  libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev libavutil-dev libswresample-dev \
-                  libswscale-dev \
-                  dash psmisc acl attr locales debianutils aria2 dnsutils bind9-dnsutils netcat-openbsd mercurial patchutils \
-                  quilt pbzip2 libtool-bin meson gettext ruby ruby-dev nodejs npm asciidoctor time strace ltrace \
-                  parallel moreutils pv docker-compose-v2 gh yq openssl dpkg-dev reprepro aptly \
-                  libvmaf-dev libopenh264-dev libfdk-aac-dev liblcms2-dev liblc3-dev libkvazaar-dev"; \
-              candidates="$(LC_ALL=C apt-cache policy $optional_packages)"; \
-              available_packages="$(printf '%s\n' "$candidates" | awk -v requested="$optional_packages" ' \
-                  /^[^[:space:]]+:/ { package = $1; sub(/:$/, "", package) } \
-                  $1 == "Candidate:" && $2 != "(none)" { available[package] = 1 } \
-                  END { \
-                    count = split(requested, packages); \
-                    for (i = 1; i <= count; i++) { \
-                      if (packages[i] in available) printf "%s ", packages[i]; \
-                      else printf "No APT candidate for %s\n", packages[i] > "/dev/stderr"; \
-                    } \
-                  }')"; \
-              if [ -n "$available_packages" ]; then \
-                  apt-get install -y --no-install-recommends --no-remove $available_packages; \
-              fi; \
-              ln -sf /usr/bin/python3 /usr/bin/python; \
-              apt-get clean; \
-              rm -rf /var/lib/apt/lists/*
-          DOCKERFILE
-
-      - name: Start compiler container
-        id: compiler_start
-        if: ${{ !cancelled() && steps.compiler_build.outcome == 'success' }}
+      - name: Verify compiler runtime
+        id: compiler_runtime
         timeout-minutes: 3
         run: |
-          docker run --detach \
-            --name compiler \
-            --platform linux/amd64 \
-            --network host \
-            --volume /var/run/docker.sock:/var/run/docker.sock \
-            --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
-            --volume "$RUNNER_TEMP:$RUNNER_TEMP" \
-            --workdir "$GITHUB_WORKSPACE" \
-            --env DOCKER_BUILDKIT \
-            --entrypoint /bin/bash \
-            local/compiler:test -euc 'exec sleep infinity'
-          docker exec compiler cat /etc/os-release
-          docker exec compiler docker version
-          docker exec compiler docker buildx version
+          cat /etc/os-release
+          docker version
+          docker buildx version
 
       - name: Test compiler toolchains
         id: compiler_toolchain_test
-        if: ${{ !cancelled() && steps.compiler_start.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.compiler_runtime.outcome == 'success' }}
         timeout-minutes: 5
-        shell: docker exec compiler bash --noprofile --norc -e -o pipefail {0}
         run: |
           set -euo pipefail
           work="$(mktemp -d)"
@@ -429,7 +428,7 @@ jobs:
             ./ffmpeg-probe
           }
           probe_compose() {
-            printf 'services:\n  probe:\n    image: local/compiler:test\n' > compose.yaml
+            printf 'services:\n  probe:\n    image: ubuntu:devel\n' > compose.yaml
             docker compose version
             test "$(docker compose -f compose.yaml config --services)" = probe
           }
@@ -496,9 +495,8 @@ jobs:
 
       - name: Test real project builds
         id: compiler_project_test
-        if: ${{ !cancelled() && steps.compiler_start.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.compiler_runtime.outcome == 'success' }}
         timeout-minutes: 5
-        shell: docker exec compiler bash --noprofile --norc -e -o pipefail {0}
         run: |
           set -euo pipefail
 
@@ -601,8 +599,7 @@ jobs:
 
       - name: Build AdGuard VPN CLI image
         id: adguardvpn-cli_build
-        if: ${{ !cancelled() && steps.compiler_start.outcome == 'success' }}
-        shell: docker exec compiler bash --noprofile --norc -e -o pipefail {0}
+        if: ${{ !cancelled() && steps.compiler_runtime.outcome == 'success' }}
         run: |
           set -euo pipefail
           # Requirements: isolate anonymous version discovery to this test build.
@@ -639,7 +636,6 @@ jobs:
           ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
           ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
           ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
-        shell: docker exec --env RUNNER_TEMP --env GITHUB_ENV --env ADGUARD_USERNAME --env ADGUARD_PASSWORD --env ADGUARD_TOTP --env TOTP_PY compiler bash --noprofile --norc -e -o pipefail {0}
         run: |
           # Non-loopback SOCKS listeners require authentication in AdGuard CLI.
           # Generate a disposable, job-local proxy password; never reuse VPN credentials.
@@ -704,21 +700,22 @@ jobs:
         id: adguardvpn-cli_test
         if: ${{ !cancelled() && steps.adguardvpn-cli_config.outcome == 'success' }}
         timeout-minutes: 3
-        shell: docker exec --env RUNNER_TEMP --env SOCKS_PASSWORD compiler bash --noprofile --norc -e -o pipefail {0}
+        env:
+          JOB_CONTAINER_NETWORK: ${{ job.container.network }}
         run: |
+          test -n "$JOB_CONTAINER_NETWORK"
           test -s "$RUNNER_TEMP/adguardvpn-cli.conf"
           docker run --detach \
             --name adguardvpn-cli \
             --platform linux/amd64 \
-            --network bridge \
-            --publish 127.0.0.1:14664:14664/tcp \
+            --network "$JOB_CONTAINER_NETWORK" \
             --mac-address ${{ env.MAC_CONTAINER }} \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
-            --volume "$RUNNER_TEMP/adguardvpn-cli.conf:/tmp/adguardvpn-cli.conf:ro" \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:release -euxc 'exec sleep infinity'
+          docker cp "$RUNNER_TEMP/adguardvpn-cli.conf" adguardvpn-cli:/tmp/adguardvpn-cli.conf
           docker exec adguardvpn-cli /bin/sh -euxc '
               umask 077
               mkdir -p /root/.local/share/adguardvpn-cli
@@ -730,7 +727,7 @@ jobs:
             '
           timeout --kill-after 3s 60s docker logs --follow --timestamps adguardvpn-cli || [[ $? == 124 ]]
           curl --disable --fail --silent --show-error \
-            --proxy socks5h://127.0.0.1:14664 --noproxy '' \
+            --proxy socks5h://adguardvpn-cli:14664 --noproxy '' \
             --proxy-user "runner:$SOCKS_PASSWORD" \
             --connect-timeout 5 --max-time 20 \
             --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
@@ -741,8 +738,7 @@ jobs:
 
       - name: Build Cloudflare WARP image
         id: warp-cli_build
-        if: ${{ !cancelled() && steps.compiler_start.outcome == 'success' }}
-        shell: docker exec --env GITHUB_OUTPUT compiler bash --noprofile --norc -e -o pipefail {0}
+        if: ${{ !cancelled() && steps.compiler_runtime.outcome == 'success' }}
         run: |
           set -euo pipefail
           docker pull --platform linux/amd64 ubuntu:devel
@@ -765,7 +761,6 @@ jobs:
           WARP_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
           WARP_CLIENT_ID: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
           WARP_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
-        shell: docker exec --env RUNNER_TEMP --env WARP_ORGANIZATION --env WARP_CLIENT_ID --env WARP_CLIENT_SECRET compiler bash --noprofile --norc -e -o pipefail {0}
         run: |
           umask 077
           python3 - <<'PY'
@@ -789,7 +784,7 @@ jobs:
           )
           (Path(os.environ['RUNNER_TEMP']) / 'compiler-mdm.xml').write_text(xml, encoding='utf-8')
           PY
-          docker run --detach \
+          docker create \
             --name warp-cli \
             --platform linux/amd64 \
             --network bridge \
@@ -799,7 +794,6 @@ jobs:
             --cap-add NET_ADMIN --cap-add NET_RAW \
             --sysctl net.ipv6.conf.all.disable_ipv6=0 \
             --sysctl net.ipv6.conf.default.disable_ipv6=0 \
-            --volume "$RUNNER_TEMP/compiler-mdm.xml:/tmp/mdm.xml:ro" \
             --entrypoint /bin/sh \
             local/cloudflare-warp:latest -euxc '
               umask 077
@@ -810,16 +804,22 @@ jobs:
               chmod 600 /var/lib/cloudflare-warp/mdm.xml
               exec /bin/warp-svc
             '
+          docker cp "$RUNNER_TEMP/compiler-mdm.xml" warp-cli:/tmp/mdm.xml
+          docker start warp-cli
           timeout 30s bash -c 'until docker exec warp-cli warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done'
           docker exec warp-cli warp-cli --accept-tos disconnect
           docker exec warp-cli warp-cli --accept-tos connect
           timeout --kill-after 3s 60s docker logs --follow --timestamps warp-cli || [[ $? == 124 ]]
           docker rm --force --volumes warp-cli
 
-      - name: Remove compiler container
+      - name: Clean up VPN test resources
         id: compiler_cleanup
-        if: ${{ always() && steps.compiler_start.outcome != 'skipped' }}
+        if: ${{ always() }}
         timeout-minutes: 3
         run: |
-          docker rm --force --volumes compiler
-          sudo rm -f "$RUNNER_TEMP/compiler-mdm.xml" "$RUNNER_TEMP/adguardvpn-cli.conf"
+          rm -f "$RUNNER_TEMP/compiler-mdm.xml" "$RUNNER_TEMP/adguardvpn-cli.conf"
+          for container in adguardvpn-cli warp-cli; do
+            if docker container inspect "$container" >/dev/null 2>&1; then
+              docker rm --force --volumes "$container"
+            fi
+          done
