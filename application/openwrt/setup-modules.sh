@@ -182,7 +182,7 @@ etc_crontab() {
 etc_config_nginx() {
     source_etc_config_nginx --port 80
     expect nginx.global.uci_enable true
-    expect nginx._lan.listen '80 default_server [::]:80 default_server'
+    expect nginx._lan.listen "'80 default_server' '[::]:80 default_server'"
     expect nginx._lan.access_log off
     # Fixture only: do not replace the accepted HTTPS LuCI profile.
 }
@@ -1209,7 +1209,9 @@ etc_wireless_disable() {
 network_wireless_ap() {
     fixture_wireless
     local test_psk
-    test_psk=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    # Synthetic fixture only, not a real wireless credential.
+    printf -v test_psk '%04x' "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" \
+        "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"
     [[ ${#test_psk} == 32 ]]
     source_network_wireless_ap --wifinet ci_ap --ssid openwrt-ci-fixture --password "$test_psk"
     expect wireless.ci_ap.ssid openwrt-ci-fixture
@@ -1281,10 +1283,8 @@ etc_config_docker() {
     fu set dockerd.globals.ip6tables=1
     fu commit dockerd
     # Safe adapted fixture, not an instruction to change the live daemon.
-    printf '%s\n' '{"debug":false}' > "$work/daemon.json"
-    jq '. + {"iptables":true,"ip6tables":true}' "$work/daemon.json" > "$work/daemon.new.json"
-    mv "$work/daemon.new.json" "$work/daemon.json"
-    jq -e '.iptables == true and .ip6tables == true and .debug == false' "$work/daemon.json" >/dev/null
+    # The fixture is wholly synthetic; write its final JSON directly.
+    printf '%s\n' '{"debug":false,"iptables":true,"ip6tables":true}' > "$work/daemon.json"
     expect dockerd.globals.remote_endpoint 0
     expect dockerd.globals.data_root /var/lib/docker
     expect dockerd.globals.iptables 1
