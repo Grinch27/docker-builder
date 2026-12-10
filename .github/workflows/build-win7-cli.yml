@@ -1,0 +1,137 @@
+# Pending: clean Win7 SP1 x64 runtime and app-local CRT qualification.
+# Assumptions: caller supplies Python entry and local module names; no GUI.
+# Research/risks: v142 availability, runtime DLL compatibility, onefile extraction.
+# Optimization: avoid unrelated project dependencies and preserve caller source.
+# Verification: compile explicit modules; upload only the final executable.
+name: Build Win7 CLI
+
+on:
+  workflow_call:
+    inputs:
+      entry_script:
+        type: string
+        required: true
+      modules:
+        description: Space-separated root-level Python module names
+        type: string
+        required: true
+      dependencies:
+        description: Space-separated pip requirement specifiers
+        type: string
+        required: true
+      output_name:
+        type: string
+        required: true
+      adapt_source_path_guard:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  PYTHONUTF8: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  build:
+    name: Win7 x64 - Nuitka Onefile CLI
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - name: Checkout caller source
+        uses: actions/checkout@main
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@main
+        with:
+          python-version: "3.8.10"
+          architecture: x64
+      - name: Install build dependencies
+        env:
+          DEPENDENCIES: ${{ inputs.dependencies }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install 'pip==24.3.1' 'setuptools==68.2.2' 'wheel==0.41.2'
+          if ($LASTEXITCODE -ne 0) { throw 'pip bootstrap failed' }
+          $packages = $env:DEPENDENCIES -split '\s+' | Where-Object { $_ }
+          python -m pip install 'Nuitka==2.7.7' 'zstandard==0.23.0' @packages
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          python -m nuitka --version
+          if ($LASTEXITCODE -ne 0) { throw 'Nuitka setup failed' }
+      - name: Prepare isolated build sources
+        env:
+          ENTRY_SCRIPT: ${{ inputs.entry_script }}
+          LOCAL_MODULES: ${{ inputs.modules }}
+          ADAPT_SOURCE_PATH_GUARD: ${{ inputs.adapt_source_path_guard }}
+        run: |
+          @'
+          import ast
+          import os
+          import shutil
+          from pathlib import Path
+
+          root = Path.cwd().resolve()
+          stage = Path(os.environ["RUNNER_TEMP"]) / "win7-cli-src"
+          stage.mkdir()
+          entry = Path(os.environ["ENTRY_SCRIPT"])
+          modules = os.environ["LOCAL_MODULES"].split()
+          files = [entry] + [Path(name + ".py") for name in modules]
+          adapt = os.environ["ADAPT_SOURCE_PATH_GUARD"].lower() == "true"
+          for relative in files:
+              source = (root / relative).resolve()
+              source.relative_to(root)
+              destination = stage / source.relative_to(root)
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(source, destination)
+              code = destination.read_text(encoding="utf-8-sig")
+              if adapt:
+                  code = code.replace(
+                      'if __package__ in (None, ""):',
+                      'if "__compiled__" not in globals() and __package__ in (None, ""):',
+                  )
+                  destination.write_text(code, encoding="utf-8")
+              ast.parse(code, filename=str(relative), feature_version=(3, 8))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Source preparation failed' }
+      - name: Compile onefile executable
+        env:
+          ENTRY_SCRIPT: ${{ inputs.entry_script }}
+          LOCAL_MODULES: ${{ inputs.modules }}
+          OUTPUT_NAME: ${{ inputs.output_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'win7-cli-src'
+          $output = Join-Path $env:RUNNER_TEMP 'win7-cli-dist'
+          Set-Location -LiteralPath $stage
+          $env:PYTHONPATH = $stage
+          $modules = $env:LOCAL_MODULES -split '\s+' | Where-Object { $_ }
+          $include = $modules | ForEach-Object { "--include-module=$_" }
+          $options = @(
+            '--mode=onefile'
+            '--onefile-no-dll'
+            '--follow-imports'
+            '--msvc=14.2'
+            '--windows-console-mode=force'
+            '--assume-yes-for-downloads'
+            "--output-dir=$output"
+            "--output-filename=$($env:OUTPUT_NAME)"
+            "--report=$output\compilation-report.xml"
+          )
+          python -m nuitka @options @include $env:ENTRY_SCRIPT
+          if ($LASTEXITCODE -ne 0) { throw 'Nuitka compilation failed' }
+          if (-not (Test-Path -LiteralPath (Join-Path $output $env:OUTPUT_NAME) -PathType Leaf)) {
+            throw 'Expected executable missing'
+          }
+      - name: Upload executable to caller
+        uses: actions/upload-artifact@main
+        with:
+          name: ${{ inputs.output_name }}-win7-x64
+          path: ${{ runner.temp }}/win7-cli-dist/${{ inputs.output_name }}
+          if-no-files-found: error
+          retention-days: 7
