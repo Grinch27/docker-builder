@@ -1,8 +1,8 @@
 # Pending: clean Win7 SP1 x64 runtime and app-local CRT qualification.
-# Assumptions: caller supplies Python entry and local module names; no GUI.
+# Contract: one repository-relative Python entry; private caller; no GUI.
 # Research/risks: v142 availability, runtime DLL compatibility, onefile extraction.
 # Optimization: avoid unrelated project dependencies and preserve caller source.
-# Verification: compile explicit modules; upload only the final executable.
+# Verification: follow local imports, report native module kinds and DLL names; upload only the EXE.
 name: Build Win7 CLI
 
 on:
@@ -11,20 +11,6 @@ on:
       entry_script:
         type: string
         required: true
-      modules:
-        description: Space-separated root-level Python module names
-        type: string
-        required: true
-      dependencies:
-        description: Space-separated pip requirement specifiers
-        type: string
-        required: true
-      output_name:
-        type: string
-        required: true
-      adapt_source_path_guard:
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -43,6 +29,11 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
+      - name: Require private caller
+        env:
+          CALLER_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if ($env:CALLER_PRIVATE -ne 'true') { throw 'Private caller repository required' }
       - name: Checkout caller source
         uses: actions/checkout@main
         with:
@@ -69,58 +60,158 @@ jobs:
             throw 'MSVC 14.29 toolset missing'
           }
           "WIN7_VS_PATH=$vs" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
-      - name: Install build dependencies
-        env:
-          DEPENDENCIES: ${{ inputs.dependencies }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          python -m pip install 'pip==24.3.1' 'setuptools==68.2.2' 'wheel==0.41.2'
-          if ($LASTEXITCODE -ne 0) { throw 'pip bootstrap failed' }
-          $packages = $env:DEPENDENCIES -split '\s+' | Where-Object { $_ }
-          python -m pip install 'Nuitka==2.7.7' 'zstandard==0.23.0' @packages
-          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
-          python -m nuitka --version
-          if ($LASTEXITCODE -ne 0) { throw 'Nuitka setup failed' }
-      - name: Prepare isolated build sources
+      - name: Resolve entry and prepare build sources
         env:
           ENTRY_SCRIPT: ${{ inputs.entry_script }}
-          LOCAL_MODULES: ${{ inputs.modules }}
-          ADAPT_SOURCE_PATH_GUARD: ${{ inputs.adapt_source_path_guard }}
         run: |
           @'
           import ast
           import os
           import shutil
+          import subprocess
+          import tokenize
           from pathlib import Path
 
           root = Path.cwd().resolve()
+          requested = Path(os.environ["ENTRY_SCRIPT"])
+          if requested.is_absolute() or requested.drive or requested.suffix != ".py":
+              raise ValueError("Expected a repository-relative .py entry")
+          entry = (root / requested).resolve()
+          relative_entry = entry.relative_to(root)
+          if not entry.is_file():
+              raise FileNotFoundError("Entry script not found")
+
+          # Stage tracked Python sources, preserving layout. Staging does not
+          # force inclusion: Nuitka follows only the target's imports.
           stage = Path(os.environ["RUNNER_TEMP"]) / "win7-cli-src"
           stage.mkdir()
-          entry = Path(os.environ["ENTRY_SCRIPT"])
-          modules = os.environ["LOCAL_MODULES"].split()
-          files = [entry] + [Path(name + ".py") for name in modules]
-          adapt = os.environ["ADAPT_SOURCE_PATH_GUARD"].lower() == "true"
-          for relative in files:
-              source = (root / relative).resolve()
-              source.relative_to(root)
-              destination = stage / source.relative_to(root)
-              destination.parent.mkdir(parents=True, exist_ok=True)
-              shutil.copyfile(source, destination)
-              code = destination.read_text(encoding="utf-8-sig")
-              if adapt:
-                  code = code.replace(
-                      'if __package__ in (None, ""):',
-                      'if "__compiled__" not in globals() and __package__ in (None, ""):',
+          tracked = subprocess.run(
+              ["git", "ls-files", "-z", "--", "*.py"],
+              cwd=root, check=True, stdout=subprocess.PIPE,
+          ).stdout.decode("utf-8").split("\0")
+          staged = set()
+          adapted = []
+          guard = 'if __package__ in (None, ""):'
+          guard_test = ast.dump(
+              ast.parse('__package__ in (None, "")', mode="eval").body
+          )
+
+          for name in filter(None, tracked):
+              relative = Path(name)
+              source = root / relative
+              source.resolve().relative_to(root)
+              if not source.is_file():
+                  continue
+              dest = stage / relative
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(source, dest)
+              staged.add(relative)
+
+              # Only adapt the known source-tree root lookup idiom,
+              # not arbitrary package guards or business validation.
+              if guard.encode("ascii") not in dest.read_bytes():
+                  continue
+              with tokenize.open(str(dest)) as stream:
+                  code = stream.read()
+                  encoding = stream.encoding
+              try:
+                  tree = ast.parse(code, filename=str(relative))
+              except SyntaxError:
+                  if relative == relative_entry:
+                      raise
+                  continue
+              lines = code.splitlines(keepends=True)
+              changed = False
+              for node in ast.walk(tree):
+                  if not isinstance(node, ast.If) or ast.dump(node.test) != guard_test:
+                      continue
+                  if lines[node.lineno - 1].strip() != guard:
+                      continue
+                  children = list(ast.walk(node))
+                  marker = any(
+                      isinstance(child, ast.Constant)
+                      and child.value == "ConfigManager.py"
+                      for child in children
                   )
-                  destination.write_text(code, encoding="utf-8")
-              ast.parse(code, filename=str(relative), feature_version=(3, 8))
+                  lookup = any(
+                      isinstance(child, ast.Call)
+                      and isinstance(child.func, ast.Name)
+                      and child.func.id == "next"
+                      for child in children
+                  )
+                  exists = any(
+                      isinstance(child, ast.Call)
+                      and isinstance(child.func, ast.Attribute)
+                      and child.func.attr == "exists"
+                      for child in children
+                  )
+                  if marker and lookup and exists:
+                      lines[node.lineno - 1] = lines[node.lineno - 1].replace(
+                          guard,
+                          'if "__compiled__" not in globals() and __package__ in (None, ""):',
+                          1,
+                      )
+                      changed = True
+              if changed:
+                  dest.write_text("".join(lines), encoding=encoding)
+                  adapted.append(relative.as_posix())
+
+          if relative_entry not in staged:
+              raise ValueError("Entry must be a tracked Python file")
+          staged_entry = stage / relative_entry
+          with tokenize.open(str(staged_entry)) as stream:
+              ast.parse(stream.read(), filename=str(relative_entry))
+
+          ancestors = [entry.parent]
+          while ancestors[-1] != root:
+              ancestors.append(ancestors[-1].parent)
+
+          candidates = [entry.with_suffix(".requirements.txt")]
+          candidates.extend(d / "requirements-win7.txt" for d in ancestors)
+          candidates.extend(d / "requirements.txt" for d in ancestors)
+          requirements = next((p for p in candidates if p.is_file()), None)
+          if requirements is not None:
+              requirements.resolve().relative_to(root)
+
+          stem = entry.stem
+          if stem.startswith("_dev-"):
+              stem = stem[len("_dev-"):]
+          if not stem:
+              raise ValueError("Empty executable name")
+          values = {
+              "WIN7_ENTRY": relative_entry.as_posix(),
+              "WIN7_OUTPUT_NAME": stem + ".exe",
+              "WIN7_SOURCE_PATH": os.pathsep.join(
+                  str(stage / d.relative_to(root)) for d in ancestors
+              ),
+              "WIN7_REQUIREMENTS": str(requirements) if requirements else "",
+          }
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as stream:
+              for key, value in values.items():
+                  if "\n" in value or "\r" in value:
+                      raise ValueError("Invalid newline in path")
+                  stream.write(f"{key}={value}\n")
+          print("Entry:", values["WIN7_ENTRY"])
+          print("Output:", values["WIN7_OUTPUT_NAME"])
+          print("Tracked Python sources staged:", len(staged))
+          print("Requirements:", requirements.relative_to(root) if requirements else "none")
+          print("Source-tree guards adapted:", ", ".join(adapted) or "none")
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'Source preparation failed' }
+      - name: Install build dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install 'pip==24.3.1' 'setuptools==68.2.2' 'wheel==0.41.2'
+          if ($LASTEXITCODE -ne 0) { throw 'pip bootstrap failed' }
+          $packages = @('Nuitka==2.7.7', 'zstandard==0.23.0')
+          if ($env:WIN7_REQUIREMENTS) {
+            $packages += @('-r', $env:WIN7_REQUIREMENTS)
+          }
+          python -m pip install @packages
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          python -m nuitka --version
+          if ($LASTEXITCODE -ne 0) { throw 'Nuitka setup failed' }
       - name: Compile onefile executable
-        env:
-          ENTRY_SCRIPT: ${{ inputs.entry_script }}
-          LOCAL_MODULES: ${{ inputs.modules }}
-          OUTPUT_NAME: ${{ inputs.output_name }}
         run: |
           $ErrorActionPreference = 'Stop'
           $vcvars = Join-Path $env:WIN7_VS_PATH 'VC\Auxiliary\Build\vcvarsall.bat'
@@ -144,28 +235,73 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP 'win7-cli-src'
           $output = Join-Path $env:RUNNER_TEMP 'win7-cli-dist'
           Set-Location -LiteralPath $stage
-          $env:PYTHONPATH = $stage
-          $modules = $env:LOCAL_MODULES -split '\s+' | Where-Object { $_ }
-          $include = $modules | ForEach-Object { "--include-module=$_" }
+          $env:PYTHONPATH = $env:WIN7_SOURCE_PATH
           $options = @(
             '--mode=onefile'
             '--onefile-no-dll'
-            '--follow-imports'
+            '--onefile-cache-mode=temporary'
+            '--lto=yes'
+            '--python-flag=no_docstrings'
+            '--python-flag=isolated'
+            '--python-flag=-B'
+            '--python-flag=unbuffered'
+            '--noinclude-data-files=selenium/webdriver/common/linux/*'
+            '--noinclude-data-files=selenium/webdriver/common/macos/*'
+            '--show-scons'
             '--windows-console-mode=force'
             '--assume-yes-for-downloads'
             "--output-dir=$output"
-            "--output-filename=$($env:OUTPUT_NAME)"
+            "--output-filename=$($env:WIN7_OUTPUT_NAME)"
             "--report=$output\compilation-report.xml"
           )
-          python -m nuitka @options @include $env:ENTRY_SCRIPT
+          python -m nuitka @options $env:WIN7_ENTRY
           if ($LASTEXITCODE -ne 0) { throw 'Nuitka compilation failed' }
-          if (-not (Test-Path -LiteralPath (Join-Path $output $env:OUTPUT_NAME) -PathType Leaf)) {
+          if (-not (Test-Path -LiteralPath (Join-Path $output $env:WIN7_OUTPUT_NAME) -PathType Leaf)) {
             throw 'Expected executable missing'
           }
+      - name: Report native modules and runtime inventory
+        run: |
+          @'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          stage = Path(os.environ["RUNNER_TEMP"]) / "win7-cli-src"
+          output = Path(os.environ["RUNNER_TEMP"]) / "win7-cli-dist"
+          report = ET.parse(output / "compilation-report.xml").getroot()
+          print("=== Local module kinds ===")
+          local_modules = 0
+          for module in report.findall("module"):
+              source = module.get("source_path", "")
+              prefix = "$" + "{cwd}"
+              if source.startswith(prefix):
+                  source = str(stage) + source[len(prefix):]
+              candidate = Path(source)
+              if not candidate.is_absolute():
+                  candidate = stage / candidate
+              try:
+                  candidate.resolve().relative_to(stage)
+              except ValueError:
+                  continue
+              if not candidate.is_file():
+                  continue
+              name, kind = module.get("name"), module.get("kind")
+              print(name, kind)
+              local_modules += 1
+              if kind in ("UncompiledPythonModule", "UncompiledPythonPackage"):
+                  raise RuntimeError("Local Python module was not natively compiled")
+          print("Local modules identified:", local_modules)
+          print("=== Packaged runtime binaries ===")
+          for dist in sorted(output.glob("*.dist")):
+              for binary in sorted(dist.rglob("*")):
+                  if binary.is_file() and binary.suffix.lower() in (".dll", ".pyd", ".exe"):
+                      print(binary.relative_to(dist), binary.stat().st_size)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Build evidence extraction failed' }
       - name: Upload executable to caller
         uses: actions/upload-artifact@main
         with:
-          name: ${{ inputs.output_name }}-win7-x64
-          path: ${{ runner.temp }}/win7-cli-dist/${{ inputs.output_name }}
+          name: ${{ env.WIN7_OUTPUT_NAME }}-win7-x64
+          path: ${{ runner.temp }}/win7-cli-dist/${{ env.WIN7_OUTPUT_NAME }}
           if-no-files-found: error
           retention-days: 7
