@@ -303,6 +303,85 @@ def validate_openwrt_contract(root):
     assert 'docker rm --force --volumes "$container" "$client" "$server"' in cleanup
     assert 'docker network rm "$network" "$lan" "$wan"' in cleanup
     validate_inline_steps(workflow, (*names, "Cleanup test resources"))
+    # Verify all newly introduced module steps and their actual dependencies.
+    validate_step_chain(workflow, (
+        ('openwrt_wireless_delete_test', ('openwrt_create',)),
+        ('openwrt_wireless_enable_test', ('openwrt_create',)),
+        ('openwrt_wireless_disable_test', ('openwrt_create',)),
+        ('openwrt_timesync_test', ('openwrt_create',)),
+        ('openwrt_firewall_zones_test', ('openwrt_create',)),
+        ('openwrt_firewall_allowlocal_test', ('openwrt_create',)),
+        ('openwrt_network_globals_test', ('openwrt_create',)),
+        ('openwrt_wan_dhcp_config_test', ('openwrt_create',)),
+        ('openwrt_wan6_test', ('openwrt_create',)),
+        ('openwrt_pppoe_test', ('openwrt_create',)),
+        ('openwrt_dhcp_config_test', ('openwrt_create',)),
+        ('openwrt_wireless_ap_test', ('openwrt_create',)),
+        ('openwrt_dropbear_test', ('openwrt_create',)),
+        ('openwrt_crontab_test', ('openwrt_create',)),
+        ('openwrt_led_script_test', ('openwrt_create',)),
+        ('openwrt_system_led_test', ('openwrt_create',)),
+        ('openwrt_nginx_test', ('openwrt_create',)),
+        ('openwrt_nginx_template_test', ('openwrt_create',)),
+        ('openwrt_squid_hosts_test', ('openwrt_create',)),
+        ('openwrt_chrony_test', ('openwrt_create',)),
+        ('openwrt_wifi_script_test', ('openwrt_create',)),
+        ('openwrt_reboot_script_test', ('openwrt_create',)),
+        ('openwrt_docker_config_test', ('openwrt_create',)),
+        ('openwrt_ipv6_gw_monitor_test', ('openwrt_create',)),
+        ('openwrt_lan_dns_address_test', ('openwrt_create',)),
+        ('openwrt_dns_recovery_test', ('openwrt_create',)),
+        ('openwrt_dns_lan_apply_test', ('openwrt_create',)),
+        ('openwrt_activate_ali_test', ('openwrt_create',)),
+    ))
+    module_steps = (
+        'Module network_wireless_delete (CONFIG_ONLY)',
+        'Module etc_wireless_enable (CONFIG_ONLY)',
+        'Module etc_wireless_disable (CONFIG_ONLY)',
+        'Module system_general_timesync (CONFIG_ONLY)',
+        'Module network_firewall_zones (CONFIG_ONLY)',
+        'Module network_firewall_rule_allowlocal (CONFIG_ONLY)',
+        'Module network_globals_ula (CONFIG_ONLY)',
+        'Module network_interface_wan (CONFIG_ONLY)',
+        'Module network_interface_wan6 (CONFIG_ONLY)',
+        'Module network_interface_pppoe (CONFIG_ONLY)',
+        'Module network_interface_dhcp (CONFIG_ONLY)',
+        'Module network_wireless_ap (CONFIG_ONLY)',
+        'Module system_admin_dropbear (CONFIG_ONLY)',
+        'Module etc_crontab (CONFIG_ONLY)',
+        'Module etc_led (CONFIG_ONLY)',
+        'Module etc_system_led (CONFIG_ONLY)',
+        'Module etc_config_nginx (CONFIG_ONLY)',
+        'Module etc_config_nginx_template (CONFIG_ONLY)',
+        'Module etc_squid_hosts (CONFIG_ONLY)',
+        'Module etc_chrony (CONFIG_ONLY)',
+        'Module etc_wifi_sh (CONFIG_ONLY)',
+        'Module etc_reboot_sh (CONFIG_ONLY)',
+        'Module etc_config_docker (CONFIG_ONLY)',
+        'Module create_ipv6_gw_monitor (CONFIG_ONLY)',
+        'Module network_lan_dns_address (CONFIG_ONLY)',
+        'Module install_recovery (CONFIG_ONLY)',
+        'Module apply (CONFIG_ONLY)',
+        'Module activate_ali (CONFIG_ONLY)',
+        'Module owrt_chrony_status (DEFERRED)',
+        'Module install_compat_binary (DEFERRED)',
+        'Module install_quad9_init (DEFERRED)',
+        'Module activate_quad9_compat (DEFERRED)',
+    )
+    validate_inline_steps(workflow, module_steps)
+    deferred_modules = (
+        'Module owrt_chrony_status (DEFERRED)',
+        'Module install_compat_binary (DEFERRED)',
+        'Module install_quad9_init (DEFERRED)',
+        'Module activate_quad9_compat (DEFERRED)',
+    )
+    for name in deferred_modules:
+        block = workflow.split("      - name: " + name + "\n", 1)[1]
+        block = block.split("\n      - name:", 1)[0]
+        assert "        if: ${{ false }}" in block
+    module_script = (root / "application/openwrt/setup-modules.sh").read_text(encoding="utf-8")
+    result = subprocess.run(["bash", "-n"], input=module_script, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
     script = (root / "application/openwrt/setup-container.sh").read_text(encoding="utf-8")
     for phase in ("bootstrap", "ali", "cisco"):
         assert "--prepare-" + phase in script
@@ -317,6 +396,7 @@ def write_warp_test_fixtures(root):
         ".github/workflows/" + OPENWRT_WORKFLOW_NAME,
         ".github/workflows/" + COMPILER_WORKFLOW_NAME,
         "application/openwrt/setup-container.sh",
+        "application/openwrt/setup-modules.sh",
     )
     for relative in relative_paths:
         source = ROOT / relative

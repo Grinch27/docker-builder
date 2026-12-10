@@ -572,6 +572,262 @@ jobs:
           echo "PASS: LAN client DNS and HTTPS after setup"
           echo "PASS: setup container DNS core"
 
+      - name: Module network_wireless_delete (CONFIG_ONLY)
+        id: openwrt_wireless_delete_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_wireless_delete < application/openwrt/setup-modules.sh
+
+      - name: Module etc_wireless_enable (CONFIG_ONLY)
+        id: openwrt_wireless_enable_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container etc_wireless_enable < application/openwrt/setup-modules.sh
+
+      - name: Module etc_wireless_disable (CONFIG_ONLY)
+        id: openwrt_wireless_disable_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container etc_wireless_disable < application/openwrt/setup-modules.sh
+
+      - name: Module system_general_timesync (CONFIG_ONLY)
+        id: openwrt_timesync_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container system_general_timesync < application/openwrt/setup-modules.sh
+
+      - name: Module network_firewall_zones (CONFIG_ONLY)
+        id: openwrt_firewall_zones_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_firewall_zones < application/openwrt/setup-modules.sh
+
+      - name: Module network_firewall_rule_allowlocal (CONFIG_ONLY)
+        id: openwrt_firewall_allowlocal_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_firewall_rule_allowlocal < application/openwrt/setup-modules.sh
+
+      - name: Module network_globals_ula (CONFIG_ONLY)
+        id: openwrt_network_globals_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_globals_ula < application/openwrt/setup-modules.sh
+
+      - name: Module network_interface_wan (CONFIG_ONLY)
+        id: openwrt_wan_dhcp_config_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_interface_wan < application/openwrt/setup-modules.sh
+
+      - name: Module network_interface_wan6 (CONFIG_ONLY)
+        id: openwrt_wan6_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_interface_wan6 < application/openwrt/setup-modules.sh
+
+      - name: Module network_interface_pppoe (CONFIG_ONLY)
+        id: openwrt_pppoe_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_interface_pppoe < application/openwrt/setup-modules.sh
+
+      - name: Module network_interface_dhcp (CONFIG_ONLY)
+        id: openwrt_dhcp_config_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_interface_dhcp < application/openwrt/setup-modules.sh
+
+      - name: Module network_wireless_ap (CONFIG_ONLY)
+        id: openwrt_wireless_ap_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_wireless_ap < application/openwrt/setup-modules.sh
+
+      - name: Module system_admin_dropbear (CONFIG_ONLY)
+        id: openwrt_dropbear_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container system_admin_dropbear < application/openwrt/setup-modules.sh
+
+      - name: Module etc_crontab (CONFIG_ONLY)
+        id: openwrt_crontab_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container etc_crontab < application/openwrt/setup-modules.sh
+
+      - name: Module etc_led (CONFIG_ONLY)
+        id: openwrt_led_script_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container etc_led < application/openwrt/setup-modules.sh
+
+      - name: Module etc_system_led (CONFIG_ONLY)
+        id: openwrt_system_led_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container etc_system_led < application/openwrt/setup-modules.sh
+
+      - name: Module etc_config_nginx (CONFIG_ONLY)
+        id: openwrt_nginx_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container etc_config_nginx < application/openwrt/setup-modules.sh
+
+      - name: Module etc_config_nginx_template (CONFIG_ONLY)
+        id: openwrt_nginx_template_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container etc_config_nginx_template < application/openwrt/setup-modules.sh
+
+      - name: Module etc_squid_hosts (CONFIG_ONLY)
+        id: openwrt_squid_hosts_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container etc_squid_hosts < application/openwrt/setup-modules.sh
+
+      - name: Module etc_chrony (CONFIG_ONLY)
+        id: openwrt_chrony_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container etc_chrony < application/openwrt/setup-modules.sh
+
+      - name: Module owrt_chrony_status (DEFERRED)
+        id: openwrt_chrony_status_test
+        if: ${{ false }}
+        timeout-minutes: 2
+        run: |
+          echo 'NOT_RUN: module requires a separately authorized environment'
+          exit 1
+
+      - name: Module etc_wifi_sh (CONFIG_ONLY)
+        id: openwrt_wifi_script_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container etc_wifi_sh < application/openwrt/setup-modules.sh
+
+      - name: Module etc_reboot_sh (CONFIG_ONLY)
+        id: openwrt_reboot_script_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container etc_reboot_sh < application/openwrt/setup-modules.sh
+
+      - name: Module etc_config_docker (CONFIG_ONLY)
+        id: openwrt_docker_config_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container etc_config_docker < application/openwrt/setup-modules.sh
+
+      - name: Module create_ipv6_gw_monitor (CONFIG_ONLY)
+        id: openwrt_ipv6_gw_monitor_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container create_ipv6_gw_monitor < application/openwrt/setup-modules.sh
+
+      - name: Module network_lan_dns_address (CONFIG_ONLY)
+        id: openwrt_lan_dns_address_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container network_lan_dns_address < application/openwrt/setup-modules.sh
+
+      - name: Module install_recovery (CONFIG_ONLY)
+        id: openwrt_dns_recovery_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container install_recovery < application/openwrt/setup-modules.sh
+
+      - name: Module install_compat_binary (DEFERRED)
+        id: openwrt_compat_binary_test
+        if: ${{ false }}
+        timeout-minutes: 2
+        run: |
+          echo 'NOT_RUN: module requires a separately authorized environment'
+          exit 1
+
+      - name: Module install_quad9_init (DEFERRED)
+        id: openwrt_quad9_init_test
+        if: ${{ false }}
+        timeout-minutes: 2
+        run: |
+          echo 'NOT_RUN: module requires a separately authorized environment'
+          exit 1
+
+      - name: Module activate_quad9_compat (DEFERRED)
+        id: openwrt_activate_quad9_test
+        if: ${{ false }}
+        timeout-minutes: 2
+        run: |
+          echo 'NOT_RUN: module requires a separately authorized environment'
+          exit 1
+
+      - name: Module apply (CONFIG_ONLY)
+        id: openwrt_dns_lan_apply_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container apply < application/openwrt/setup-modules.sh
+
+      - name: Module activate_ali (CONFIG_ONLY)
+        id: openwrt_activate_ali_test
+        if: ${{ !cancelled() && steps.openwrt_create.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          docker exec -i "$container" bash -s -- --container activate_ali < application/openwrt/setup-modules.sh
+
       - name: Cleanup test resources
         id: openwrt_cleanup
         if: always()
