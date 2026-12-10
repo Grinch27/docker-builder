@@ -597,6 +597,120 @@ jobs:
 
           echo 'Compiler real project builds completed'
 
+      - name: Test real Linux cross builds
+        id: compiler_cross_project_test
+        if: ${{ !cancelled() && steps.compiler_project_test.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          # Requirements: build zlib v1.3.2 for three existing cross toolchains.
+          # Unknowns: rolling compiler/libc compatibility and actual build duration.
+          # Follow-up: consider MinGW and bare-metal separately after acceptance.
+          # Risk: avoid host library resolution and installation into system paths.
+          # Verification: target ELF headers, linkage, loader path and round trips.
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          git clone --depth 1 --branch v1.3.2 https://github.com/madler/zlib.git "$work/zlib"
+          source_commit="$(git -C "$work/zlib" rev-parse HEAD)"
+          printf 'R12-A zlib source commit: %s\n' "$source_commit"
+          test "$source_commit" = da607da739fa6047df13e66a2af6b8bec7c2a498
+
+          cat > "$work/probe.c" <<'C'
+          #include <stdio.h>
+          #include <string.h>
+          #include <zlib.h>
+
+          int main(void) {
+              unsigned char input[4096], compressed[8192], output[4096];
+              uLongf compressed_size = sizeof compressed;
+              uLongf output_size = sizeof output;
+
+              if (strcmp(zlibVersion(), "1.3.2") != 0)
+                  return 1;
+              for (size_t i = 0; i < sizeof input; ++i)
+                  input[i] = (unsigned char)((i * 31u + i / 17u) % 256u);
+              if (compress2(compressed, &compressed_size, input, sizeof input,
+                            Z_BEST_COMPRESSION) != Z_OK)
+                  return 2;
+              if (uncompress(output, &output_size, compressed, compressed_size) != Z_OK)
+                  return 3;
+              if (output_size != sizeof input || memcmp(input, output, sizeof input) != 0)
+                  return 4;
+              printf("zlib %s: %zu bytes -> %lu bytes -> %lu bytes; round-trip OK\n",
+                     zlibVersion(), sizeof input, compressed_size, output_size);
+              return 0;
+          }
+          C
+
+          cross_zlib() {
+            local triplet="$1" processor="$2" qemu="$3" machine="$4" elf_class="$5"
+            local root="/usr/$triplet" build="$work/build-$triplet"
+            local toolchain="$work/$triplet.cmake" cc
+            cc="$(command -v "$triplet-gcc")"
+            test -d "$root"
+            cat > "$toolchain" <<CMAKE
+          set(CMAKE_SYSTEM_NAME Linux)
+          set(CMAKE_SYSTEM_PROCESSOR "$processor")
+          set(CMAKE_C_COMPILER "$cc")
+          set(CMAKE_FIND_ROOT_PATH "$root")
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+          CMAKE
+            echo "Build R12-A zlib $triplet"
+            cmake -S "$work/zlib" -B "$build" -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$toolchain" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DZLIB_BUILD_STATIC=ON \
+              -DZLIB_BUILD_SHARED=ON \
+              -DZLIB_BUILD_TESTING=OFF \
+              -DZLIB_INSTALL=OFF
+            cmake --build "$build" --parallel 2
+            test -s "$build/libz.a"
+            test -s "$build/libz.so.1.3.2"
+            test "$build/libz.so" -ef "$build/libz.so.1.3.2"
+            test "$build/libz.so.1" -ef "$build/libz.so.1.3.2"
+
+            "$cc" -I"$build" -I"$work/zlib" "$work/probe.c" \
+              "$build/libz.a" -o "$build/probe-static"
+            "$cc" -I"$build" -I"$work/zlib" "$work/probe.c" \
+              "$build/libz.so" -Wl,-rpath,'$ORIGIN' -o "$build/probe-shared"
+
+            for artifact in libz.a libz.so.1.3.2 probe-static probe-shared; do
+              "$triplet-readelf" -h "$build/$artifact" > "$build/$artifact.headers"
+              awk -F: -v expected_machine="$machine" -v expected_class="$elf_class" '
+                /^[[:space:]]*Machine:/ {
+                  sub(/^[[:space:]]+/, "", $2); machines++; if ($2 != expected_machine) bad = 1
+                }
+                /^[[:space:]]*Class:/ {
+                  sub(/^[[:space:]]+/, "", $2); classes++; if ($2 != expected_class) bad = 1
+                }
+                END { exit (bad || !machines || machines != classes) }
+              ' "$build/$artifact.headers"
+              file "$build/$artifact"
+            done
+
+            "$triplet-readelf" -d "$build/probe-static" > "$build/static.dynamic"
+            "$triplet-readelf" -d "$build/probe-shared" > "$build/shared.dynamic"
+            if grep -Eq 'NEEDED.*\[libz\.so' "$build/static.dynamic"; then
+              echo 'Unexpected dynamic zlib dependency in static-linked probe' >&2
+              return 1
+            fi
+            grep -E 'NEEDED.*\[libz\.so\.1\]' "$build/shared.dynamic"
+            "$qemu" -L "$root" -E "LD_LIBRARY_PATH=$build" \
+              -E LD_TRACE_LOADED_OBJECTS=1 "$build/probe-shared" | tee "$build/loader.log"
+            grep -F "libz.so.1 => $build/libz.so.1" "$build/loader.log"
+            "$qemu" -L "$root" "$build/probe-static"
+            "$qemu" -L "$root" -E "LD_LIBRARY_PATH=$build" "$build/probe-shared"
+            echo "PASS: R12-A zlib $triplet (static/shared)"
+          }
+
+          cross_zlib aarch64-linux-gnu aarch64 qemu-aarch64 AArch64 ELF64
+          cross_zlib arm-linux-gnueabihf arm qemu-arm ARM ELF32
+          cross_zlib riscv64-linux-gnu riscv64 qemu-riscv64 RISC-V ELF64
+          echo 'Compiler real Linux cross builds completed'
+
       - name: Build AdGuard VPN CLI image
         id: adguardvpn-cli_build
         if: ${{ !cancelled() && steps.compiler_runtime.outcome == 'success' }}
