@@ -299,7 +299,7 @@ jobs:
         timeout-minutes: 2
         run: |
           set -euo pipefail
-          docker exec "$client" nslookup wan-test.example.test 192.168.1.1
+          docker exec "$client" nslookup -type=A wan-test.example.test 192.168.1.1
 
       - name: Test NAT
         id: openwrt_nat_test

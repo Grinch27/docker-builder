@@ -280,7 +280,7 @@ def validate_openwrt_contract(root):
     assert create.count("--internal --subnet 192.168.1.0/24") == 1
     assert create.count('docker run --detach --platform linux/amd64 --name "$container"') == 1
     assert "fw4 reload" in create and "nft list table inet fw4" in create
-    assert "udhcpc -n" in dhcp and "nslookup wan-test.example.test" in dns
+    assert "udhcpc -n" in dhcp and "nslookup -type=A wan-test.example.test" in dns
     assert 'urlopen("http://192.168.200.3:8080/"' in nat and "firewall.ci_block.target=REJECT" in firewall
     assert "network.wan.gateway=192.168.200.1" in wan and "LAN HTTPS status" in wan
     assert "for attempt in 1 2 3" in apk and "timeout 45s apk update" in apk
