@@ -2,7 +2,8 @@
 # Contract: one repository-relative Python entry; private caller; no GUI.
 # Research/risks: v142 availability, runtime DLL compatibility, onefile extraction.
 # Optimization: avoid unrelated project dependencies and preserve caller source.
-# Verification: follow local imports, report native module kinds and DLL names; upload only the EXE.
+# R5: require native first-party modules and source-free distribution; upload only the EXE.
+# Runtime: temporary extraction, external WebDriver; no bundled Selenium Manager.
 name: Build Win7 CLI
 
 on:
@@ -240,6 +241,7 @@ jobs:
             '--mode=onefile'
             '--onefile-no-dll'
             '--onefile-cache-mode=temporary'
+            '--onefile-tempdir-spec={TEMP}/onefile_{PID}_{TIME}'
             '--lto=yes'
             '--python-flag=no_docstrings'
             '--python-flag=isolated'
@@ -247,6 +249,7 @@ jobs:
             '--python-flag=unbuffered'
             '--noinclude-data-files=selenium/webdriver/common/linux/*'
             '--noinclude-data-files=selenium/webdriver/common/macos/*'
+            '--noinclude-dlls=selenium/webdriver/common/windows/selenium-manager.exe'
             '--show-scons'
             '--windows-console-mode=force'
             '--assume-yes-for-downloads'
@@ -259,45 +262,124 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $output $env:WIN7_OUTPUT_NAME) -PathType Leaf)) {
             throw 'Expected executable missing'
           }
-      - name: Report native modules and runtime inventory
+      - name: Verify source protection and report runtime inventory
         run: |
           @'
+          # R5: Nuitka 2.7.7 report / distribution gate for Win7 CLI builds.
+          # Pending: Windows runner validation of report paths and actual Onefile payload.
+          # Scope: private first-party native code; reject loose source and opaque code archives.
+          # Risk: future packages may require explicitly reviewed resource exceptions.
+          # Does not establish resistance to native reverse engineering or inspect arbitrary blobs.
           import os
-          import xml.etree.ElementTree as ET
           from pathlib import Path
+          import xml.etree.ElementTree as ET
 
-          stage = Path(os.environ["RUNNER_TEMP"]) / "win7-cli-src"
-          output = Path(os.environ["RUNNER_TEMP"]) / "win7-cli-dist"
-          report = ET.parse(output / "compilation-report.xml").getroot()
-          print("=== Local module kinds ===")
-          local_modules = 0
-          for module in report.findall("module"):
-              source = module.get("source_path", "")
-              prefix = "$" + "{cwd}"
-              if source.startswith(prefix):
-                  source = str(stage) + source[len(prefix):]
-              candidate = Path(source)
-              if not candidate.is_absolute():
-                  candidate = stage / candidate
+          NATIVE_KINDS = {
+              "PythonMainModule", "CompiledPythonModule", "CompiledPythonPackage",
+              "CompiledPythonNamespacePackage",
+          }
+          FORBIDDEN_SUFFIXES = {
+              ".py", ".pyw", ".pyc", ".pyo", ".pyi", ".pyx", ".pxd", ".pxi",
+              ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".pdb", ".obj", ".lib",
+              ".pyz", ".whl", ".egg", ".zip", ".7z", ".tar", ".gz", ".xz",
+          }
+
+
+          def below(path, root):
               try:
-                  candidate.resolve().relative_to(stage)
+                  path.relative_to(root)
               except ValueError:
-                  continue
-              if not candidate.is_file():
-                  continue
-              name, kind = module.get("name"), module.get("kind")
-              print(name, kind)
-              local_modules += 1
-              if kind in ("UncompiledPythonModule", "UncompiledPythonPackage"):
-                  raise RuntimeError("Local Python module was not natively compiled")
-          print("Local modules identified:", local_modules)
-          print("=== Packaged runtime binaries ===")
-          for dist in sorted(output.glob("*.dist")):
-              for binary in sorted(dist.rglob("*")):
-                  if binary.is_file() and binary.suffix.lower() in (".dll", ".pyd", ".exe"):
+                  return False
+              return True
+
+
+          def verify(stage, output, checkout, entry, output_name):
+              stage, output, checkout = (p.resolve() for p in (stage, output, checkout))
+              entry = (stage / entry).resolve()
+              report_path = output / "compilation-report.xml"
+              report = ET.parse(report_path).getroot()
+              if (report.tag != "nuitka-compilation-report"
+                      or report.get("nuitka_version") != "2.7.7"
+                      or report.get("completion") != "yes"):
+                  raise RuntimeError("Missing successful Nuitka 2.7.7 report")
+
+              def local_path(raw):
+                  if not raw:
+                      return None
+                  prefix = "$" + "{cwd}"
+                  if raw == prefix or raw.startswith((prefix + "/", prefix + "\\")):
+                      path = stage / raw[len(prefix):].lstrip("/\\")
+                  elif raw.startswith(("$" + "{sys.prefix}", "$" + "{sys.real_prefix}")):
+                      return None
+                  elif raw.startswith("$" + "{"):
+                      raise RuntimeError("Unknown report path prefix")
+                  else:
+                      path = Path(raw).expanduser()
+                      if not path.is_absolute():
+                          path = stage / path
+                  path = path.resolve()
+                  return path if below(path, stage) or below(path, checkout) else None
+
+              found_entry = False
+              count = 0
+              print("=== Local module kinds ===")
+              for module in report.findall("module"):
+                  raw = module.get("source_path", "")
+                  kind = module.get("kind", "")
+                  if not raw and kind not in NATIVE_KINDS:
+                      raise RuntimeError("Non-native module has no source provenance")
+                  source = local_path(raw)
+                  if source is None:
+                      continue
+                  if kind not in NATIVE_KINDS:
+                      raise RuntimeError("Non-native or unknown local module kind")
+                  print(module.get("name"), kind)
+                  count += 1
+                  if source == entry and kind == "PythonMainModule":
+                      found_entry = True
+              if not found_entry:
+                  raise RuntimeError("Native entry missing from compilation report")
+
+              dists = [p for p in output.glob("*.dist") if p.is_dir()]
+              if len(dists) != 1:
+                  raise RuntimeError("Expected exactly one distribution directory")
+              dist = dists[0]
+              if not (dist / output_name).is_file() or not (output / output_name).is_file():
+                  raise RuntimeError("Missing backend or Onefile executable")
+              files = [p for p in dist.rglob("*") if p.is_file()]
+              for path in files:
+                  if path.suffix.lower() in FORBIDDEN_SUFFIXES or path.name.lower() == "compilation-report.xml":
+                      raise RuntimeError("Forbidden source, build file or opaque archive in distribution")
+                  if path.name.lower() == "selenium-manager.exe":
+                      raise RuntimeError("Selenium Manager unexpectedly included")
+              # Catch a reported local source copied as data under an innocent extension.
+              for data in report.findall("data_file"):
+                  name = data.get("name", "")
+                  source = local_path(data.get("source", ""))
+                  if source is not None and source.suffix.lower() in FORBIDDEN_SUFFIXES:
+                      tags = data.get("tags", "").split(",")
+                      if "inhibit" not in tags or (dist / name).is_file():
+                          raise RuntimeError("Local source or build data included under another name")
+              for data in report.findall("data_blob"):
+                  name = data.get("name", "")
+                  if name and (dist / name).is_file():
+                      raise RuntimeError("Opaque generated data blob requires provenance review")
+              print("Native local modules:", count)
+              print("Distribution files:", len(files))
+              print("Source protection gate: PASS (report and distribution)")
+              print("=== Packaged runtime binaries ===")
+              for binary in sorted(files):
+                  if binary.suffix.lower() in (".dll", ".pyd", ".exe"):
                       print(binary.relative_to(dist), binary.stat().st_size)
+
+
+          if __name__ == "__main__":
+              temp = Path(os.environ["RUNNER_TEMP"])
+              verify(temp / "win7-cli-src", temp / "win7-cli-dist",
+                     Path(os.environ["GITHUB_WORKSPACE"]), os.environ["WIN7_ENTRY"],
+                     os.environ["WIN7_OUTPUT_NAME"])
           '@ | python -
-          if ($LASTEXITCODE -ne 0) { throw 'Build evidence extraction failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'Source protection verification failed' }
       - name: Upload executable to caller
         uses: actions/upload-artifact@main
         with:
