@@ -5,6 +5,7 @@
 # R5: require native first-party modules and source-free distribution; deliver only the EXE in XZ.
 # Runtime: temporary extraction, external WebDriver; no bundled Selenium Manager.
 # R5-F1 (Win7 compatibility): fix certifi import failure observed on Windows 7 SP1.
+# Win7 build compatibility: ASCII intermediate names for MSVC v142 linker response files.
 name: Build Win7 CLI
 
 on:
@@ -186,9 +187,24 @@ jobs:
                   stem = prefix + "__" + stem
           if not stem:
               raise ValueError("Empty executable name")
+          output_name = stem + ".exe"
+          build_entry = relative_entry
+          build_name = output_name
+          # Win7 build compatibility: avoid MSVC v142 response-file encoding failures.
+          # Preserve the source directory and the original entry for requirements and provenance.
+          if not relative_entry.as_posix().isascii() or not output_name.isascii():
+              if not relative_entry.parent.as_posix().isascii():
+                  raise ValueError("Non-ASCII entry directory requires separate compatibility review")
+              build_entry = relative_entry.with_name("win7_entry.py")
+              build_name = "win7_entry.exe"
+              if (stage / build_entry).exists():
+                  raise FileExistsError("ASCII build entry already exists")
+              shutil.copyfile(staged_entry, stage / build_entry)
           values = {
               "WIN7_ENTRY": relative_entry.as_posix(),
-              "WIN7_OUTPUT_NAME": stem + ".exe",
+              "WIN7_BUILD_ENTRY": build_entry.as_posix(),
+              "WIN7_BUILD_NAME": build_name,
+              "WIN7_OUTPUT_NAME": output_name,
               "WIN7_SOURCE_PATH": os.pathsep.join(
                   str(stage / d.relative_to(root)) for d in ancestors
               ),
@@ -200,6 +216,8 @@ jobs:
                       raise ValueError("Invalid newline in path")
                   stream.write(f"{key}={value}\n")
           print("Entry:", values["WIN7_ENTRY"])
+          print("Build entry:", values["WIN7_BUILD_ENTRY"])
+          print("Build executable:", values["WIN7_BUILD_NAME"])
           print("Output:", values["WIN7_OUTPUT_NAME"])
           print("Tracked Python sources staged:", len(staged))
           print("Requirements:", requirements.relative_to(root) if requirements else "none")
@@ -277,12 +295,12 @@ jobs:
             '--windows-console-mode=force'
             '--assume-yes-for-downloads'
             "--output-dir=$output"
-            "--output-filename=$($env:WIN7_OUTPUT_NAME)"
+            "--output-filename=$($env:WIN7_BUILD_NAME)"
             "--report=$output\compilation-report.xml"
           )
-          python -m nuitka @options $env:WIN7_ENTRY
+          python -m nuitka @options $env:WIN7_BUILD_ENTRY
           if ($LASTEXITCODE -ne 0) { throw 'Nuitka compilation failed' }
-          if (-not (Test-Path -LiteralPath (Join-Path $output $env:WIN7_OUTPUT_NAME) -PathType Leaf)) {
+          if (-not (Test-Path -LiteralPath (Join-Path $output $env:WIN7_BUILD_NAME) -PathType Leaf)) {
             throw 'Expected executable missing'
           }
       - name: Verify source protection and report runtime inventory
@@ -316,9 +334,16 @@ jobs:
               return True
 
 
-          def verify(stage, output, checkout, entry, output_name):
+          def verify(stage, output, checkout, original_entry, build_entry, output_name):
               stage, output, checkout = (p.resolve() for p in (stage, output, checkout))
-              entry = (stage / entry).resolve()
+              original = (stage / original_entry).resolve()
+              entry = (stage / build_entry).resolve()
+              if not below(original, stage) or not below(entry, stage):
+                  raise RuntimeError("Entry outside staged sources")
+              if original != entry:
+                  if original.parent != entry.parent or original.read_bytes() != entry.read_bytes():
+                      raise RuntimeError("ASCII build entry does not match staged original")
+                  print("ASCII build entry provenance: PASS")
               report_path = output / "compilation-report.xml"
               report = ET.parse(report_path).getroot()
               if (report.tag != "nuitka-compilation-report"
@@ -400,7 +425,7 @@ jobs:
               temp = Path(os.environ["RUNNER_TEMP"])
               verify(temp / "win7-cli-src", temp / "win7-cli-dist",
                      Path(os.environ["GITHUB_WORKSPACE"]), os.environ["WIN7_ENTRY"],
-                     os.environ["WIN7_OUTPUT_NAME"])
+                     os.environ["WIN7_BUILD_ENTRY"], os.environ["WIN7_BUILD_NAME"])
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'Source protection verification failed' }
       - name: Compress executable with XZ
@@ -414,8 +439,15 @@ jobs:
           from pathlib import Path
           import shutil
 
-          source = (Path(os.environ['RUNNER_TEMP']) / 'win7-cli-dist'
-                    / os.environ['WIN7_OUTPUT_NAME'])
+          output = Path(os.environ['RUNNER_TEMP']) / 'win7-cli-dist'
+          source = output / os.environ['WIN7_BUILD_NAME']
+          delivery = output / os.environ['WIN7_OUTPUT_NAME']
+          # Restore the requested Unicode name only after native source verification.
+          if source != delivery:
+              if delivery.exists():
+                  raise FileExistsError('Delivery executable already exists')
+              source.rename(delivery)
+              source = delivery
           target = source.with_suffix('.exe.xz')
           with source.open('rb') as src, lzma.open(
                   target, 'wb', format=lzma.FORMAT_XZ,
