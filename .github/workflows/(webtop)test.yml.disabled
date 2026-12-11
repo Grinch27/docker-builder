@@ -1,0 +1,95 @@
+name: "(webtop)test"
+
+# DISABLED: retained as a research draft, not an executable Actions workflow.
+# Keep the .yml.disabled suffix until compliance and execution scope are confirmed.
+
+# Requirements: R1 builds upstream Ubuntu XFCE Webtop and tests image contents.
+# Unknowns: upstream build compatibility and Runner disk usage; actual desktop
+# sessions and Cloudflare Tunnel are reserved for an independent test server.
+# Risk: upstream branch and base image are mutable; retain source revision in logs.
+# Validation: buildx result, image metadata and executable/package presence.
+'on':
+  workflow_dispatch:
+
+run-name: >-
+  Webtop -
+  ${{ github.event_name }} -
+  ${{ github.ref_name }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TZ: Etc/UTC
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+  GIT_TERMINAL_PROMPT: "0"
+  DOCKER_BUILDKIT: "1"
+  WEBTOP_BRANCH: ubuntu-xfce
+  WEBTOP_IMAGE: local/webtop:ubuntu-xfce
+
+jobs:
+  runner-image:
+    name: ubuntu-latest - runner-image
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    outputs:
+      RUNNER_IMAGE: ${{ steps.runner-image_resolve.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Resolve runner-image
+        id: runner-image_resolve
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+
+  test:
+    name: >-
+      ${{ needs.runner-image.outputs.RUNNER_IMAGE }} -
+      Webtop Build and Image Test
+    needs: runner-image
+    if: ${{ false }}
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Webtop source
+        id: webtop_checkout
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --single-branch --branch "$WEBTOP_BRANCH" \
+            https://github.com/linuxserver/docker-webtop.git "$RUNNER_TEMP/webtop"
+          git -C "$RUNNER_TEMP/webtop" log -1 --format='%H %s'
+
+      - name: Build Webtop image
+        id: webtop_build
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+          docker buildx build \
+            --platform linux/amd64 \
+            --pull \
+            --load \
+            --file "$RUNNER_TEMP/webtop/Dockerfile" \
+            --tag "$WEBTOP_IMAGE" \
+            "$RUNNER_TEMP/webtop"
+
+      - name: Test Webtop image contents
+        id: webtop_test
+        run: |
+          set -euo pipefail
+          docker image inspect --format 'ID={{.Id}} OS={{.Os}} Arch={{.Architecture}} Size={{.Size}} Entrypoint={{json .Config.Entrypoint}}' "$WEBTOP_IMAGE"
+          # Do not start /init, a desktop session, or a network service on Actions.
+          docker run --rm \
+            --platform linux/amd64 \
+            --network none \
+            --entrypoint /bin/sh \
+            "$WEBTOP_IMAGE" -ec '
+              cat /etc/os-release
+              dpkg-query -W xfce4 xfce4-terminal chromium labwc xwayland
+              command -v xfce4-session
+              command -v chromium-browser
+              command -v labwc
+              test -x /init
+              test -s /usr/share/selkies/www/index.html
+            '
