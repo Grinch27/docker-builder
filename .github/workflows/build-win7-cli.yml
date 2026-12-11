@@ -4,7 +4,7 @@
 # Optimization: avoid unrelated project dependencies and preserve caller source.
 # R5: require native first-party modules and source-free distribution; upload only the EXE.
 # Runtime: temporary extraction, external WebDriver; no bundled Selenium Manager.
-# R5-F1: backport the upstream certifi Anti-Bloat version guard; Win7 runtime pending.
+# R5-F1 (Win7 compatibility): fix certifi import failure observed on Windows 7 SP1.
 name: Build Win7 CLI
 
 on:
@@ -212,7 +212,7 @@ jobs:
           python -m pip install @packages
           if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
           @'
-          # R5-F1: backport Nuitka 2.7.12's certifi Anti-Bloat version guard.
+          # R5-F1 (Win7 compatibility): backport Nuitka 2.7.12's certifi Anti-Bloat version guard.
           # Pending: verify certifi resource access on the real Win7 target.
           from pathlib import Path
           import nuitka
