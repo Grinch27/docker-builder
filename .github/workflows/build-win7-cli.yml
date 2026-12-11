@@ -2,7 +2,7 @@
 # Contract: one repository-relative Python entry; private caller; no GUI.
 # Research/risks: v142 availability, runtime DLL compatibility, onefile extraction.
 # Optimization: avoid unrelated project dependencies and preserve caller source.
-# R5: require native first-party modules and source-free distribution; upload only the EXE.
+# R5: require native first-party modules and source-free distribution; deliver only the EXE in XZ.
 # Runtime: temporary extraction, external WebDriver; no bundled Selenium Manager.
 # R5-F1 (Win7 compatibility): fix certifi import failure observed on Windows 7 SP1.
 name: Build Win7 CLI
@@ -397,10 +397,33 @@ jobs:
                      os.environ["WIN7_OUTPUT_NAME"])
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'Source protection verification failed' }
-      - name: Upload executable to caller
+      - name: Compress executable with XZ
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          # Delivery only: keep Nuitka's internal Zstandard compression unchanged.
+          # Pending: actual XZ size and raw Artifact download verification.
+          import lzma
+          import os
+          from pathlib import Path
+          import shutil
+
+          source = (Path(os.environ['RUNNER_TEMP']) / 'win7-cli-dist'
+                    / os.environ['WIN7_OUTPUT_NAME'])
+          target = source.with_suffix('.exe.xz')
+          with source.open('rb') as src, lzma.open(
+                  target, 'wb', format=lzma.FORMAT_XZ,
+                  check=lzma.CHECK_CRC64,
+                  preset=9 | lzma.PRESET_EXTREME) as dst:
+              shutil.copyfileobj(src, dst)
+          print(f'Original EXE: {source.stat().st_size} bytes')
+          print(f'XZ archive (9e, CRC64): {target.stat().st_size} bytes')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'XZ compression failed' }
+      - name: Upload XZ executable to caller
         uses: actions/upload-artifact@main
         with:
-          name: ${{ env.WIN7_OUTPUT_NAME }}-win7-x64
-          path: ${{ runner.temp }}/win7-cli-dist/${{ env.WIN7_OUTPUT_NAME }}
+          path: ${{ runner.temp }}/win7-cli-dist/${{ env.WIN7_OUTPUT_NAME }}.xz
+          archive: false
           if-no-files-found: error
           retention-days: 7
