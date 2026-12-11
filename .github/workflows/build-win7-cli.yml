@@ -4,6 +4,7 @@
 # Optimization: avoid unrelated project dependencies and preserve caller source.
 # R5: require native first-party modules and source-free distribution; upload only the EXE.
 # Runtime: temporary extraction, external WebDriver; no bundled Selenium Manager.
+# R5-F1: backport the upstream certifi Anti-Bloat version guard; Win7 runtime pending.
 name: Build Win7 CLI
 
 on:
@@ -210,6 +211,22 @@ jobs:
           }
           python -m pip install @packages
           if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          @'
+          # R5-F1: backport Nuitka 2.7.12's certifi Anti-Bloat version guard.
+          # Pending: verify certifi resource access on the real Win7 target.
+          from pathlib import Path
+          import nuitka
+
+          config = Path(nuitka.__file__).resolve().parent / "plugins" / "standard" / "standard.nuitka-package.config.yml"
+          old = "- module-name: 'certifi.core' # checksum: 40d902d3\n  anti-bloat:\n    - description: 'avoid using importlib.resources without need'\n      replacements_plain:\n        # Make sure to use fallback to file using code, old ones use import attempts,\n        # now ones check versions first.\n        'from importlib.resources import path as get_path, read_text': 'raise ImportError'\n        'sys.version_info': '(0,)'\n"
+          condition = "      when: 'version(\"certifi\") < (2025,)'\n"
+          content = config.read_text(encoding="utf-8")
+          if content.count(old) != 1:
+              raise RuntimeError("Unexpected Nuitka 2.7.7 certifi Anti-Bloat rule")
+          config.write_text(content.replace(old, old + condition, 1), encoding="utf-8")
+          print("Nuitka certifi Anti-Bloat compatibility backport: applied")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Nuitka certifi compatibility backport failed' }
           python -m nuitka --version
           if ($LASTEXITCODE -ne 0) { throw 'Nuitka setup failed' }
       - name: Compile onefile executable
