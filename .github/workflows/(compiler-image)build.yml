@@ -2,10 +2,16 @@
 # Unknowns: Docker layer export duration, storage, package maintainer scripts.
 # Follow-up: integrate with existing gpt_dev.yml only after separate approval.
 # Optimization: one daemon and one job for build/test; no image archive transfer.
-# Risks/verification: manual trusted-main validation only, no registry credentials.
+# Risks/verification: trusted-main validation only, no registry credentials.
 name: "(compiler-image)build"
 'on':
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/(compiler-image)build.yml'
+      - 'compiler/**'
 run-name: Compiler Image - ${{ github.ref_name }}
 permissions:
   contents: read
