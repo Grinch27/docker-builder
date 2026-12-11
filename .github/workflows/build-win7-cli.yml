@@ -178,6 +178,12 @@ jobs:
           stem = entry.stem
           if stem.startswith("_dev-"):
               stem = stem[len("_dev-"):]
+              # Disambiguate same-name development entries across directories.
+              duplicates = [p for p in staged if p.stem.startswith("_dev-")
+                            and p.stem[len("_dev-"):].casefold() == stem.casefold()]
+              if len(duplicates) > 1:
+                  prefix = "__".join(relative_entry.parent.parts) or "root"
+                  stem = prefix + "__" + stem
           if not stem:
               raise ValueError("Empty executable name")
           values = {
