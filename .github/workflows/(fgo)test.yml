@@ -1,0 +1,83 @@
+# Requirements: build and run the experimental FGO runtime without real devices.
+# Unknowns: Linux dependency compatibility; physical USB is tested only locally.
+# Future: MaaFgo resource/Agent integration and offline replay.
+# Risks/verification: no secrets, no publication, no gameplay, manual dispatch only.
+name: "(fgo)test"
+
+'on':
+  workflow_dispatch:
+
+run-name: >-
+  FGO - ${{ github.event_name }} - ${{ github.ref_name }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TZ: Etc/UTC
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+  DOCKER_BUILDKIT: "1"
+
+jobs:
+  runner-image:
+    name: ubuntu-latest - runner-image
+    runs-on: ubuntu-latest
+    outputs:
+      RUNNER_IMAGE: ${{ steps.runner-image_resolve.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Resolve runner-image
+        id: runner-image_resolve
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+
+  test:
+    name: ${{ needs.runner-image.outputs.RUNNER_IMAGE }} - FGO Headless Test
+    needs: runner-image
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    timeout-minutes: 20
+    env:
+      image: local/fgo:main
+      container: fgo-runtime-test
+    steps:
+      - name: Checkout source
+        id: source_checkout
+        uses: actions/checkout@main
+        with:
+          persist-credentials: false
+
+      - name: Build FGO runtime
+        id: fgo_build
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --pull \
+            --load \
+            --file application/.experimental/fgo/main.Dockerfile \
+            --tag "$image" \
+            application/.experimental/fgo
+
+      - name: Start ADB runtime
+        id: adb_start
+        run: |
+          docker run --detach --init --name "$container" "$image"
+          timeout 15s bash -c 'until docker exec "$container" adb devices -l; do sleep 1; done'
+          docker exec "$container" adb version
+          docker exec "$container" adb devices -l
+
+      - name: Test MaaFramework headless
+        id: maafw_test
+        run: |
+          docker exec "$container" python /app/probe.py
+
+      - name: Display logs and remove test container
+        if: always() && steps.adb_start.outcome != 'skipped'
+        run: |
+          if docker container inspect "$container" >/dev/null 2>&1; then
+            docker logs "$container"
+            docker rm -f "$container"
+          fi

@@ -1,0 +1,24 @@
+# Requires native Linux Docker Engine; USB DAC/udev policy remains on the host.
+# Unknowns: hotplug and vendor-specific USB permissions require real device tests.
+# Do not publish ADB port 5037 or share ADB private keys.
+services:
+  fgo:
+    image: local/fgo:main
+    build:
+      context: .
+      dockerfile: main.Dockerfile
+    init: true
+    restart: unless-stopped
+    privileged: false
+    device_cgroup_rules:
+      - 'c 189:* rw'
+    volumes:
+      - type: bind
+        source: /dev/bus/usb
+        target: /dev/bus/usb
+        bind:
+          create_host_path: false
+      - adb-keys:/root/.android
+    command: [adb, server, nodaemon]
+volumes:
+  adb-keys:
