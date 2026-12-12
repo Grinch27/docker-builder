@@ -12,7 +12,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         adb ca-certificates usbutils python3 python3-venv \
-        libstdc++6 libgomp1 libgl1 libglib2.0-0t64 \
+        libstdc++6 libgomp1 libatomic1 libgl1 libglib2.0-0t64 \
     && python3 -m venv /opt/venv \
     && pip install --no-cache-dir "maafw==${MAAFW_VERSION}" \
     && rm -rf /var/lib/apt/lists/*

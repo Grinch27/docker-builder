@@ -422,6 +422,7 @@ def write_warp_test_fixtures(root):
         ".github/workflows/" + COMPILER_WORKFLOW_NAME,
         ".github/workflows/" + COMPILER_IMAGE_WORKFLOW_NAME,
         ".github/workflows/" + WIN7_CLI_WORKFLOW_NAME,
+        ".github/workflows/(fgo)test.yml",
         "application/openwrt/setup-container.sh",
         "application/openwrt/setup-modules.sh",
     )
