@@ -506,17 +506,18 @@ jobs:
           sudo nsenter -t "$warp_pid" -n -- ip -4 route show table main
           sudo nsenter -t "$warp_pid" -n -- ip -4 rule show
 
-      - name: Test isolated AdGuard exits (A1-B2)
+      - name: Test isolated AdGuard hot switching (C0-C3)
         id: warp_gateway_test
         if: ${{ !cancelled() && steps.warp_gateway_create.outcome == 'success' }}
         timeout-minutes: 12
         run: |
           set -euo pipefail
-          # Requirements: same QUIC, Dallas, auth and SOCKS contract; fresh AdGuard per case.
-          # Unknowns: whether bound-if selects all VPN sockets and whether MDM forwards them.
-          # Risk: IPv6 bypass via unbound sockets; R1 only claims IPv4 transit evidence.
-          # MTU 1280 is a conservative experimental input, not an optimized value.
-          # Observations are not network acceptance gates; command/setup failures remain failures.
+          # Requirements: one AdGuard container/process, QUIC, Dallas, fixed warp0; WARP OFF/ON/OFF/ON.
+          # Unknowns: QUIC session continuity, stale NAT mappings and actual transition recovery.
+          # Risk: unbound sockets may retain the native path; a successful SOCKS trace alone is not evidence of WARP.
+          # Preserve R1 IPv4 transit and MTU 1280; do not reset conntrack, counters, or the AdGuard process.
+          # Observe native output only; sample gaps and command exits are evidence, not semantic acceptance gates.
+          # Follow-up: inspect IPv6/MTU separately; distinguish QUIC migration from automatic reconnect.
           warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-gateway)"
           trace_host=www.cloudflare.com
           trace_ip="$(getent ahostsv4 "$trace_host" | awk 'NR == 1 {print $1}')" || trace_ip=""
@@ -562,8 +563,7 @@ jobs:
           set_warp() {
             stamp "=== WARP REQUEST $1 ==="
             timeout -k 1s 10s docker exec warp-gateway warp-cli --accept-tos "$1" || echo "WARP $1 exit=$?"
-            sleep 15
-            timeout -k 1s 5s docker exec warp-gateway warp-cli --accept-tos status || echo "WARP status exit=$?"
+            stamp "=== WARP REQUEST RETURNED $1 ==="
           }
 
           create_adguard() {
@@ -633,50 +633,16 @@ jobs:
             fi
           }
 
-          probe_egress() {
-            local iface="$1" rc=0
-            if [[ -z "$trace_ip" ]]; then
-              echo 'Direct egress probe skipped: Runner did not resolve trace host'
-              return 0
-            fi
-            stamp "=== DIRECT IPV4 TRACE interface=$iface ==="
-            # Use the Runner curl binary in the AdGuard netns. Resolve on the Runner once;
-            # this intentionally isolates L3 forwarding from container DNS and AdGuard.
-            adguard_ns curl --disable --ipv4 --silent --show-error --noproxy '*' \
-              --interface "if!$iface" \
-              --resolve "$trace_host:443:$trace_ip" \
-              --connect-timeout 3 --max-time 12 \
-              --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
-              "https://$trace_host/cdn-cgi/trace" || rc=$?
-            echo "DIRECT TRACE exit=$rc"
+          observe_identity() {
+            docker inspect --format 'container={{.Id}} init_pid={{.State.Pid}}' adguard-gateway || echo "Container observation exit=$?"
+            docker top adguard-gateway -eo pid,ppid,etimes,comm || echo "Process observation exit=$?"
           }
 
-          run_case() {
-            local case_id="$1" binding="$2" warp_command="$3" rc=0 iface=eth0
-            stamp "=== CASE $case_id binding=${binding:-Auto} requested_warp=$warp_command ==="
-            # Provision and connect WARP before launching the cold AdGuard process.
-            set_warp "$warp_command"
-            create_adguard
-            observe_routes
-            stamp "=== $case_id COUNTERS BEFORE DIRECT PROBE ==="
-            counters
-            if [[ -n "$binding" ]]; then iface=warp0; fi
-            probe_egress "$iface"
-            stamp "=== $case_id COUNTERS BEFORE ADGUARD ==="
-            counters
-            timeout -k 1s 10s docker exec adguard-gateway adguardvpn-cli config set-protocol quic
-            timeout -k 1s 10s docker exec adguard-gateway adguardvpn-cli config set-bound-if-override "$binding" || rc=$?
-            if (( rc != 0 )); then
-              stamp "=== $case_id BINDING_REJECTED exit=$rc ==="
-              stop_adguard
-              return 0
-            fi
-            timeout -k 1s 10s docker exec --detach adguard-gateway /bin/sh -euc '
-              exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
-            '
-            sleep 45
-            stamp "=== $case_id SOCKS5H TRACE ==="
-            rc=0
+          observe_sample() {
+            local phase="$1" target="$2" elapsed="$3" rc=0
+            stamp "=== $phase SAMPLE target_s=$target actual_start_s=$elapsed ==="
+            # No direct curl through warp0: gateway counter changes during the window
+            # must not be contaminated by a separate direct egress probe.
             timeout -k 1s 13s curl --disable --silent --show-error \
               --proxy socks5h://127.0.0.1:14664 --noproxy '' \
               --proxy-user "runner:$SOCKS_PASSWORD" \
@@ -684,20 +650,62 @@ jobs:
               --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
               https://connectivity.cloudflareclient.com/cdn-cgi/trace || rc=$?
             echo "SOCKS5H TRACE exit=$rc"
-            timeout -k 1s 5s docker exec warp-gateway warp-cli --accept-tos status || echo "WARP status exit=$?"
-            stamp "=== $case_id COUNTERS AFTER ADGUARD ==="
-            counters
-            adguard_ns ip -s link show dev warp0
+            timeout -k 1s 3s docker exec warp-gateway warp-cli --accept-tos status || echo "WARP status exit=$?"
+            counters || echo "Counter observation exit=$?"
             adguard_ns ss -ntup || echo "Socket observation exit=$?"
-            stop_adguard
-            stamp "=== END $case_id ==="
+            observe_identity
+            stamp "=== $phase SAMPLE END target_s=$target ==="
           }
 
-          run_case A1 "" disconnect
-          run_case A2 "" connect
-          run_case B1 warp0 disconnect
-          run_case B2 warp0 connect
-          stamp '=== ISOLATED GATEWAY MATRIX COMPLETE (OBSERVATIONS ONLY) ==='
+          observe_phase() {
+            local phase="$1" command="$2" duration="$3" phase_start target elapsed remaining
+            phase_start=$SECONDS
+            stamp "=== PHASE $phase requested_warp=$command duration_s=$duration ==="
+            stamp "=== $phase COUNTERS BEFORE SWITCH ==="
+            counters || echo "Counter observation exit=$?"
+            if [[ "$command" != hold-off ]]; then
+              set_warp "$command"
+            fi
+            # Fixed elapsed-time targets, not sleep-after-probe; never extend a
+            # phase merely to make up a missed sample. Print actual timing.
+            for ((target=5; target<duration; target+=20)); do
+              elapsed=$((SECONDS - phase_start))
+              if (( elapsed >= target + 20 || elapsed >= duration )); then
+                stamp "=== $phase SAMPLE MISSED target_s=$target actual_s=$elapsed ==="
+                continue
+              fi
+              remaining=$((target - elapsed))
+              if (( remaining > 0 )); then sleep "$remaining"; fi
+              observe_sample "$phase" "$target" "$((SECONDS - phase_start))"
+            done
+            remaining=$((duration - (SECONDS - phase_start)))
+            if (( remaining > 0 )); then sleep "$remaining"; fi
+            stamp "=== $phase COUNTERS AT END ==="
+            counters || echo "Counter observation exit=$?"
+            adguard_ns ip -s link show dev warp0 || echo "Link observation exit=$?"
+            observe_identity
+            observe_routes || echo "Route observation exit=$?"
+            stamp "=== END $phase actual_duration_s=$((SECONDS - phase_start)) ==="
+          }
+
+          # WARP is disconnected by the preceding gateway setup. One cold start;
+          # only WARP is switched afterwards, even if an observation fails.
+          create_adguard
+          observe_routes
+          stamp '=== COUNTERS BEFORE ADGUARD ==='
+          counters
+          timeout -k 1s 10s docker exec adguard-gateway adguardvpn-cli config set-protocol quic
+          timeout -k 1s 10s docker exec adguard-gateway adguardvpn-cli config set-bound-if-override warp0
+          stamp '=== START ADGUARD binding=warp0 protocol=quic location=Dallas ==='
+          timeout -k 1s 10s docker exec --detach adguard-gateway /bin/sh -euc '
+            exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
+          '
+          observe_phase C0 hold-off 60
+          observe_phase C1 connect 60
+          observe_phase C2 disconnect 60
+          observe_phase C3 connect 300
+          stop_adguard
+          stamp '=== ISOLATED GATEWAY HOT SWITCH COMPLETE (OBSERVATIONS ONLY) ==='
 
       - name: Remove isolated gateway test containers
         if: ${{ always() && steps.warp_gateway_create.outcome != 'skipped' && steps.warp_gateway_create.outcome != '' }}
