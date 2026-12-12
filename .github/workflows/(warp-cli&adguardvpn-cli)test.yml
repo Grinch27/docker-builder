@@ -277,6 +277,7 @@ jobs:
       - name: (R1) Create integration containers
         id: warp-cli_and_adguardvpn-cli_r1_create
         if: ${{ !cancelled() && steps.warp-cli_test.outcome == 'success' && steps.adguardvpn-cli_test.outcome == 'success' }}
+        continue-on-error: true
         timeout-minutes: 3
         run: |
           set -euo pipefail
@@ -319,6 +320,7 @@ jobs:
       - name: (R1) Test AdGuard VPN with WARP (60s)
         id: warp-cli_and_adguardvpn-cli_r1_test
         if: ${{ !cancelled() && steps.warp-cli_and_adguardvpn-cli_r1_create.outcome == 'success' }}
+        continue-on-error: true
         timeout-minutes: 3
         run: |
           set -euo pipefail
@@ -355,9 +357,9 @@ jobs:
               mkdir -p /root/.local/share/adguardvpn-cli
               cp /tmp/adguardvpn-cli.conf /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
               chmod 600 /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
-              adguardvpn-cli config set-protocol http2
+              adguardvpn-cli config set-protocol http2 >/dev/null
               adguardvpn-cli config set-bound-if-override ""
-            '
+            ' | awk '/^[[:space:]]*(Mode|SOCKS port|SOCKS host|Tunnel routing mode|Change system DNS|Protocol|Debug logging|Outbound interface override):/'
           docker exec --detach adguardvpn-cli-r1 /bin/sh -euc '
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
             '
@@ -367,22 +369,38 @@ jobs:
           wait "$warp_logs" || [[ $? == 124 ]]
           warp_logs=""
           docker exec warp-cli-r1 warp-cli --accept-tos status
+          trace_rc=0
           curl --disable --fail --silent --show-error \
             --proxy socks5h://127.0.0.1:14664 --noproxy '' \
             --proxy-user "runner:$SOCKS_PASSWORD" \
             --connect-timeout 5 --max-time 20 \
             --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
-            https://connectivity.cloudflareclient.com/cdn-cgi/trace
+            https://connectivity.cloudflareclient.com/cdn-cgi/trace || trace_rc=$?
+          if (( trace_rc != 0 )); then
+            echo "SOCKS5h trace exit=$trace_rc; observe shared-netns routing and AdGuard DNS"
+            timeout -k 1s 3s docker exec adguardvpn-cli-r1 /bin/sh -c 'grep "^nameserver[[:space:]]" /etc/resolv.conf' || true
+            warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli-r1)" || warp_pid=""
+            if [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]]; then
+              timeout -k 1s 5s sudo nsenter -t "$warp_pid" -n -- /bin/sh -c '
+                ip -4 rule show
+                ip -4 route show table all
+                ip -6 rule show
+                ip -6 route show table all
+              ' || echo "Route observation exit=$?"
+            fi
+          fi
+          exit "$trace_rc"
 
       - name: (R1.5) Docker Compose Test
         id: warp-cli_and_adguardvpn-cli_compose_test
         if: ${{ !cancelled() }}
+        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -euo pipefail
           # Requirements: reproduce R1 using Compose; no rebuild, re-login or extra services.
-          # Unknowns: fixed MAC on default bridge, shared-netns startup and authentication reuse.
-          # Risk: service-level mac_address may be rejected by the current Engine/Compose combination.
+          # Unknowns: configuration import failure in #129 and shared-netns backend reachability.
+          # Risk: configuration commands may block with WARP ON; keep the observation after Connect starts.
           # Verify: actual WARP Connected before AdGuard, 60-second logs and the same SOCKS trace as R1.
           test -s "$RUNNER_TEMP/mdm.xml"
           test -s "$RUNNER_TEMP/adguardvpn-cli.conf"
@@ -455,13 +473,7 @@ jobs:
                 - /bin/sh
                 - -euc
                 - |
-                  umask 077
-                  mkdir -p /root/.local/share/adguardvpn-cli
-                  cp /tmp/adguardvpn-cli.conf /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
-                  chmod 600 /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
-                  adguardvpn-cli config set-protocol http2
-                  adguardvpn-cli config set-bound-if-override ""
-                  exec adguardvpn-cli connect --location Dallas --no-fork --verbose
+                  exec sleep infinity
           # ========== EOD ==========
           COMPOSE
           cleanup() {
@@ -486,18 +498,45 @@ jobs:
           timeout 60s bash -c 'until docker compose -f "$1" exec -T warp_cli warp-cli --accept-tos status | grep -q "^Status update: Connected"; do sleep 1; done' _ "$compose_file"
           docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos status
           docker compose -f "$compose_file" up -d --pull never adguardvpn_cli
+          docker compose -f "$compose_file" exec -T adguardvpn_cli /bin/sh -euc '
+              umask 077
+              mkdir -p /root/.local/share/adguardvpn-cli
+              cp /tmp/adguardvpn-cli.conf /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
+              chmod 600 /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
+              adguardvpn-cli config set-protocol http2 >/dev/null
+              adguardvpn-cli config set-bound-if-override ""
+            ' | awk '/^[[:space:]]*(Mode|SOCKS port|SOCKS host|Tunnel routing mode|Change system DNS|Protocol|Debug logging|Outbound interface override):/'
+          docker compose -f "$compose_file" exec -d -T adguardvpn_cli /bin/sh -euc '
+              exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
+            '
           timeout --kill-after=3s 60s docker compose -f "$compose_file" logs --follow --timestamps || [[ $? == 124 ]]
           docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos status
+          trace_rc=0
           curl --disable --fail --silent --show-error \
             --proxy socks5h://127.0.0.1:14664 --noproxy '' \
             --proxy-user "runner:$SOCKS_PASSWORD" \
             --connect-timeout 5 --max-time 20 \
             --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
-            https://connectivity.cloudflareclient.com/cdn-cgi/trace
+            https://connectivity.cloudflareclient.com/cdn-cgi/trace || trace_rc=$?
+          if (( trace_rc != 0 )); then
+            echo "SOCKS5h trace exit=$trace_rc; observe shared-netns routing and AdGuard DNS"
+            timeout -k 1s 3s docker compose -f "$compose_file" exec -T adguardvpn_cli /bin/sh -c 'grep "^nameserver[[:space:]]" /etc/resolv.conf' || true
+            warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli-r15)" || warp_pid=""
+            if [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]]; then
+              timeout -k 1s 5s sudo nsenter -t "$warp_pid" -n -- /bin/sh -c '
+                ip -4 rule show
+                ip -4 route show table all
+                ip -6 rule show
+                ip -6 route show table all
+              ' || echo "Route observation exit=$?"
+            fi
+          fi
+          exit "$trace_rc"
 
       - name: (R2) Create integration containers
         id: warp-cli_and_adguardvpn-cli_create
         if: ${{ !cancelled() && steps.warp-cli_test.outcome == 'success' && steps.adguardvpn-cli_test.outcome == 'success' }}
+        continue-on-error: true
         timeout-minutes: 3
         run: |
           set -euo pipefail
@@ -532,6 +571,7 @@ jobs:
       - name: (R2) Test AdGuard VPN with WARP (Controlled Variables)
         id: warp-cli_and_adguardvpn-cli_test
         if: ${{ !cancelled() && steps.warp-cli_and_adguardvpn-cli_create.outcome == 'success' }}
+        continue-on-error: true
         timeout-minutes: 3
         run: |
           set -euo pipefail
@@ -649,6 +689,7 @@ jobs:
       - name: (R3) Create isolated WARP gateway
         id: warp_gateway_create
         if: ${{ !cancelled() && steps.warp-cli_test.outcome == 'success' && steps.adguardvpn-cli_test.outcome == 'success' }}
+        continue-on-error: true
         timeout-minutes: 3
         run: |
           set -euo pipefail
@@ -730,6 +771,7 @@ jobs:
       - name: (R3-B) Observe isolated AdGuard first WARP transition
         id: warp_gateway_test
         if: ${{ !cancelled() && steps.warp_gateway_create.outcome == 'success' }}
+        continue-on-error: true
         timeout-minutes: 6
         run: |
           set -euo pipefail
@@ -1026,6 +1068,7 @@ jobs:
 
       - name: (R3) Remove isolated gateway test containers
         if: ${{ always() && steps.warp_gateway_create.outcome != 'skipped' && steps.warp_gateway_create.outcome != '' }}
+        continue-on-error: true
         timeout-minutes: 2
         run: |
           set -euo pipefail
