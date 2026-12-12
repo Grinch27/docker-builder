@@ -796,7 +796,7 @@ jobs:
           sudo nsenter -t "$warp_pid" -n -- ip -4 route show table main
           sudo nsenter -t "$warp_pid" -n -- ip -4 rule show
 
-      - name: (R3-D) Observe isolated AdGuard first WARP transition
+      - name: (R3-E) Observe isolated AdGuard first WARP transition
         id: warp_gateway_test
         if: ${{ !cancelled() && steps.warp_gateway_create.outcome == 'success' }}
         continue-on-error: true
@@ -806,7 +806,7 @@ jobs:
           # Requirements: one AdGuard container/process, QUIC, Dallas, fixed warp0; WARP OFF/ON only; retain R2 C0/C1 trace schedule.
           # Unknowns: QUIC session continuity, stale NAT mappings and actual transition recovery.
           # Risk: unbound sockets may retain the native path; a successful SOCKS trace alone is not evidence of WARP.
-          # Preserve R1 IPv4 transit and MTU 1280; do not reset conntrack, counters, or the AdGuard process.
+          # Preserve R1 IPv4 transit; use veth MTU 1500; do not reset conntrack, counters, or the AdGuard process.
           # Observe native output only; sample gaps and command exits are evidence, not semantic acceptance gates.
           # Follow-up: conntrack intervention requires approval; IPv6/MTU are separate variables.
           # R3-A: conntrack CLI and procfs were unavailable; install the Runner CLI only if missing.
@@ -814,7 +814,9 @@ jobs:
           # Unknown: capture visibility/offload and target socket ambiguity; never infer delivery from counters alone.
           # Verify: tuple/reply mapping, bound socket, protocol configuration and recovery timeline.
           # R3-C: 1026-byte UDP returned; four 1350-byte UDP packets lacked matching peer0 output.
-          # Unknown: DF, fragmentation, PMTU errors and offload; confirm before changing MTU.
+          # R3-D: four 1378-byte DF packets triggered ICMP MTU 1280 and four FragFails.
+          # R3-E: change only the veth MTU to 1500; WARP manages its own MTU.
+          # Unknown: QUIC migration and outbound PMTU after removing the return-path bottleneck.
           # Print only IPv4/UDP/ICMP headers, not payloads or capture files; use existing namespace access.
           packages=()
           command -v conntrack >/dev/null 2>&1 || packages+=(conntrack)
@@ -851,12 +853,12 @@ jobs:
               filter+="${filter:+ or }(host $addr and (port $port or (ip[6:2] & 0x1fff != 0)))"
             done <<< "$packet_peers"
             if [[ -z "$filter" ]]; then
-              stamp '=== R3-D PACKET OBSERVATION SKIPPED: no bound IPv4 UDP peer ==='
+              stamp '=== R3-E PACKET OBSERVATION SKIPPED: no bound IPv4 UDP peer ==='
               return 0
             fi
             # Include non-initial UDP fragments for selected hosts and IPv4 PMTU errors in this gateway only.
             filter="ip and ((ip proto 17 and ($filter)) or (icmp and icmp[0] = 3 and icmp[1] = 4))"
-            stamp "=== R3-D PACKET FILTER: $filter ==="
+            stamp "=== R3-E PACKET FILTER: $filter ==="
             # any/SLL2 observes peer0, eth0 and a WARP interface created after capture starts.
             # -v prints IP ID/offset/flags/length; -q keeps UDP summaries; no pcap or payload dump.
             timeout --signal=INT --kill-after=2s 75s sudo nsenter -t "$warp_pid" -n -- \
@@ -866,13 +868,13 @@ jobs:
             # Allow capture startup before connect without adding traffic or extending C1.
             for ((attempt=0; attempt<40; attempt++)); do
               if grep -q 'listening on any' "$observation_dir/packets.log"; then
-                stamp '=== R3-D PACKET OBSERVER READY ==='
+                stamp '=== R3-E PACKET OBSERVER READY ==='
                 return 0
               fi
               kill -0 "$packet_observer" 2>/dev/null || break
               sleep 0.05
             done
-            stamp '=== R3-D PACKET OBSERVER NOT CONFIRMED READY ==='
+            stamp '=== R3-E PACKET OBSERVER NOT CONFIRMED READY ==='
           }
 
           stop_packet_observation() {
@@ -884,9 +886,9 @@ jobs:
               echo "Packet observer exit=$rc (TERM requested at collection end)"
             fi
             if [[ -n "$observation_dir" && -f "$observation_dir/packets.log" ]]; then
-              stamp '=== R3-D PACKET SUMMARIES (epoch timestamps) ==='
+              stamp '=== R3-E PACKET SUMMARIES (epoch timestamps) ==='
               cat "$observation_dir/packets.log"
-              stamp '=== R3-D PACKET SUMMARIES END ==='
+              stamp '=== R3-E PACKET SUMMARIES END ==='
               rm -f -- "$observation_dir/packets.log"
             fi
           }
@@ -916,7 +918,7 @@ jobs:
             stop_packet_observation
             if [[ -n "$observation_dir" ]]; then
               if [[ -f "$observation_dir/transition.log" ]]; then
-                stamp '=== R3-D PARTIAL BUFFERED SNAPSHOTS (original timestamps) ==='
+                stamp '=== R3-E PARTIAL BUFFERED SNAPSHOTS (original timestamps) ==='
                 cat "$observation_dir/transition.log"
                 rm -f -- "$observation_dir/transition.log"
               fi
@@ -957,8 +959,8 @@ jobs:
             adguard_pid="$(docker inspect --format '{{.State.Pid}}' adguard-gateway)"
             # Create both ends directly in the two container namespaces, not on the Runner.
             adguard_ns ip link add warp0 type veth peer name peer0 netns "$warp_pid"
-            adguard_ns ip link set dev warp0 mtu 1280
-            gateway_ns ip link set dev peer0 mtu 1280
+            adguard_ns ip link set dev warp0 mtu 1500
+            gateway_ns ip link set dev peer0 mtu 1500
             adguard_ns sysctl -qw net.ipv6.conf.warp0.disable_ipv6=1
             gateway_ns sysctl -qw net.ipv6.conf.peer0.disable_ipv6=1
             adguard_ns sysctl -qw net.ipv4.conf.warp0.rp_filter=2
@@ -1060,7 +1062,7 @@ jobs:
 
           observe_transition_snapshot() {
             local target="$1" elapsed="$2"
-            stamp "=== R3-D SNAPSHOT target_s=$target actual_start_s=$elapsed ==="
+            stamp "=== R3-E SNAPSHOT target_s=$target actual_start_s=$elapsed ==="
             observe_conntrack
             timeout -k 1s 3s sudo nsenter -t "$adguard_pid" -n -- ss -ntup || echo "Socket observation exit=$?"
             timeout -k 1s 3s sudo nsenter -t "$warp_pid" -n -- nft list table inet vpn_gateway_test || echo "Counter observation exit=$?"
@@ -1068,7 +1070,7 @@ jobs:
             case "$target" in
               pre-switch|6|post-switch) observe_path_mtu ;;
             esac
-            stamp "=== R3-D SNAPSHOT END target_s=$target ==="
+            stamp "=== R3-E SNAPSHOT END target_s=$target ==="
           }
 
           observe_transition() {
@@ -1078,14 +1080,14 @@ jobs:
             for ((target=0; target<60; target+=2)); do
               elapsed=$((SECONDS - phase_start))
               if (( elapsed >= target + 2 || elapsed >= 60 )); then
-                stamp "=== R3-D SNAPSHOT MISSED target_s=$target actual_s=$elapsed ==="
+                stamp "=== R3-E SNAPSHOT MISSED target_s=$target actual_s=$elapsed ==="
                 continue
               fi
               remaining=$((target - elapsed))
               if (( remaining > 0 )); then sleep "$remaining"; fi
               elapsed=$((SECONDS - phase_start))
               if (( elapsed >= target + 2 || elapsed >= 60 )); then
-                stamp "=== R3-D SNAPSHOT MISSED target_s=$target actual_s=$elapsed ==="
+                stamp "=== R3-E SNAPSHOT MISSED target_s=$target actual_s=$elapsed ==="
                 continue
               fi
               observe_transition_snapshot "$target" "$elapsed"
@@ -1114,10 +1116,10 @@ jobs:
           observe_phase() {
             local phase="$1" command="$2" duration="$3" phase_start target elapsed remaining
             if [[ "$phase" == C1 ]]; then
-              stamp '=== R3-D PRE-SWITCH BASELINE ==='
+              stamp '=== R3-E PRE-SWITCH BASELINE ==='
               observe_config
               observe_transition_snapshot pre-switch 0
-              observation_dir="$(mktemp -d "$RUNNER_TEMP/warp-r3d.XXXXXXXX")"
+              observation_dir="$(mktemp -d "$RUNNER_TEMP/warp-r3e.XXXXXXXX")"
               start_packet_observation
             fi
             phase_start=$SECONDS
@@ -1157,9 +1159,9 @@ jobs:
               wait "$transition_observer" || echo "Transition observer exit=$?"
               transition_observer=""
               stop_packet_observation
-              stamp '=== R3-D BUFFERED TRANSITION SNAPSHOTS (original timestamps) ==='
+              stamp '=== R3-E BUFFERED TRANSITION SNAPSHOTS (original timestamps) ==='
               cat "$observation_dir/transition.log"
-              stamp '=== R3-D BUFFERED TRANSITION SNAPSHOTS END ==='
+              stamp '=== R3-E BUFFERED TRANSITION SNAPSHOTS END ==='
               rm -f -- "$observation_dir/transition.log"
               rmdir -- "$observation_dir"
               observation_dir=""
@@ -1182,7 +1184,7 @@ jobs:
           observe_phase C0 hold-off 60
           observe_phase C1 connect 60
           stop_adguard
-          stamp '=== R3-D FIRST WARP TRANSITION COMPLETE (OBSERVATIONS ONLY) ==='
+          stamp '=== R3-E FIRST WARP TRANSITION COMPLETE (OBSERVATIONS ONLY) ==='
 
       - name: (R3) Remove isolated gateway test containers
         if: ${{ always() && steps.warp_gateway_create.outcome != 'skipped' && steps.warp_gateway_create.outcome != '' }}
