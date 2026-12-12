@@ -12,7 +12,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        adb ca-certificates curl unzip usbutils python3 python3-venv \
+        adb ca-certificates curl git unzip usbutils python3 python3-venv \
         libstdc++6 libgomp1 libatomic1 libgl1 libglib2.0-0t64 \
     && python3 -m venv /opt/venv \
     && pip install --no-cache-dir "maafw==${MAAFW_VERSION}" \
@@ -26,6 +26,14 @@ RUN mkdir -p /opt/maapicli \
     && chmod +x /opt/maapicli/bin/MaaPiCli \
     && curl -fsSL "https://raw.githubusercontent.com/MaaXYZ/MaaPiCli/v${MAAFW_VERSION}/test/cli/fixtures/eof/interface.json" -o /opt/maapicli/bin/interface.json
 
+# Retain the tagged upstream assets and Agent without launching game tasks.
+RUN git clone --depth 1 --branch "${MAAFGO_VERSION}" --filter=blob:none --sparse \
+        https://github.com/xlxyvergil/MaaFgo.git /opt/maafgo \
+    && git -C /opt/maafgo sparse-checkout set assets agent \
+    && git -C /opt/maafgo rev-parse HEAD \
+    && find /opt/maapicli/bin -mindepth 1 -maxdepth 1 ! -name interface.json \
+        -exec cp -a -t /opt/maafgo/assets {} +
+
 WORKDIR /app
-COPY probe.py /app/probe.py
+COPY probe.py r3_probe.py /app/
 CMD ["adb", "server", "nodaemon"]

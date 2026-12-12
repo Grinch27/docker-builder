@@ -42,6 +42,8 @@ The probe without arguments does not discover devices or execute tasks.
 R3-A/B uses the official MaaPiCli Linux x86_64 v5.14.3 package and MaaFgo
 v2.0.49 requirements with maafw constrained to 5.14.3. The CLI startup test uses
 the upstream EOF fixture and closed stdin, never direct task execution (-d).
-The bundled C++ runtime is separate from the Python wheel. MaaFgo production
-assets, PI V2 compatibility, Agent IPC and platform adaptation remain pending.
-No real game tasks or device input are included in this phase.
+The bundled C++ runtime is separate from the Python wheel. R3-C/D checks the actual tagged PI V2 and both regional resource bundles.
+A separate IPC probe uses the official CLI native libraries via the Python binding
+and a child process using the wheel libraries. Only an inert test Action is
+registered; no controller is connected and no task is posted. Upstream Agent
+platform adaptation and game execution remain outside these tests.

@@ -93,6 +93,25 @@ jobs:
           docker exec "$container" cat /opt/maapicli/maafw-version.txt
           docker exec -i "$container" timeout 30s /opt/maapicli/bin/MaaPiCli </dev/null
 
+      - name: Load MaaFgo PI V2
+        id: maafgo_interface
+        if: ${{ !cancelled() && steps.maapicli_test.outcome == 'success' }}
+        run: |
+          docker exec -i "$container" timeout 30s /opt/maafgo/assets/MaaPiCli </dev/null
+
+      - name: Load MaaFgo resource bundles
+        id: maafgo_resources
+        if: ${{ !cancelled() && steps.maafw_test.outcome == 'success' }}
+        run: |
+          docker exec "$container" timeout 120s python /app/r3_probe.py resources
+
+      - name: Test cross-runtime Agent IPC
+        id: maafgo_agent_ipc
+        if: ${{ !cancelled() && steps.maafw_test.outcome == 'success' }}
+        run: |
+          docker exec -e MAAFW_BINARY_PATH=/opt/maapicli/bin "$container" \
+            timeout 45s python /app/r3_probe.py ipc
+
       - name: Display logs and remove test container
         if: always() && steps.adb_start.outcome != 'skipped'
         run: |
