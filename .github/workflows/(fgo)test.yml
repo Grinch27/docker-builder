@@ -1,11 +1,17 @@
 # Requirements: build and run the experimental FGO runtime without real devices.
 # Unknowns: Linux dependency compatibility; physical USB is tested only locally.
 # Future: MaaFgo resource/Agent integration and offline replay.
-# Risks/verification: no secrets, no publication, no gameplay, manual dispatch only.
+# Risks/verification: no secrets, no publication, no gameplay, manual dispatch and scoped main push.
 name: "(fgo)test"
 
 'on':
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'application/.experimental/fgo/**'
+      - '.github/workflows/(fgo)test.yml'
 
 run-name: >-
   FGO - ${{ github.event_name }} - ${{ github.ref_name }}

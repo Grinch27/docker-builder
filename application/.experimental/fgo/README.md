@@ -35,7 +35,7 @@ of a harmless target on the device.
 
 ## GitHub Actions
 
-`(fgo)test.yml`: manual dispatch, amd64 build, ADB daemon and native MaaFramework
+`(fgo)test.yml`: manual dispatch or scoped main push, amd64 build, ADB daemon and native MaaFramework
 Resource/Tasker initialization. No USB mount or simulated phone on a hosted runner.
 The probe without arguments does not discover devices or execute tasks.
 

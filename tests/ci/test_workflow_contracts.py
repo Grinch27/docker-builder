@@ -44,7 +44,7 @@ def validate_workflow(root):
     files = {p.name for p in flow.glob("*.y*ml")}
     expected = {"gpt_dev.yml", "download_artifact.yml", WARP_WORKFLOW_NAME,
                 OPENWRT_WORKFLOW_NAME, COMPILER_WORKFLOW_NAME,
-                COMPILER_IMAGE_WORKFLOW_NAME, WIN7_CLI_WORKFLOW_NAME}
+                COMPILER_IMAGE_WORKFLOW_NAME, WIN7_CLI_WORKFLOW_NAME, "(fgo)test.yml"}
     assert files == expected, f"Unexpected workflow set: {sorted(files)}"
     for path in flow.glob("*.y*ml"):
         for ref in re.findall(r"uses:\s+\./\.github/workflows/([a-zA-Z0-9_.-]+\.yml)", path.read_text(encoding="utf-8")):
