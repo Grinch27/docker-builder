@@ -1,6 +1,6 @@
 # Requirements: load tagged MaaFgo bundles and exercise isolated native Agent IPC.
 # Unknowns: PI/Pipeline version compatibility and native IPC behavior on Linux.
-# Future: upstream Agent platform adaptation and actual device acceptance.
+# Future: physical device acceptance and remaining task compatibility.
 # Risks/verification: no controller, no game task, bounded child-process lifecycle.
 """R3 resource and cross-runtime IPC probes."""
 
@@ -13,12 +13,15 @@ import subprocess
 import sys
 
 
+ROOT = Path("/opt/maafgo")
+
+
 def load_resources():
     from maa.resource import Resource
     from maa.toolkit import Toolkit
 
-    Toolkit.init_option("/app")
-    root = Path("/opt/maafgo/assets")
+    Toolkit.init_option(ROOT)
+    root = ROOT
     interface = json.loads((root / "interface.json").read_text(encoding="utf-8"))
     print("PI version:", interface["interface_version"], "project:", interface["name"])
     for definition in interface["resource"]:
@@ -31,19 +34,21 @@ def load_resources():
                 raise RuntimeError(f"Bundle load failed: {relative}")
 
 
-def preview_interface():
-    # Reuse only platform-neutral helpers from upstream's preparation tool.
-    # This is a CLI parser experiment, not a runnable Linux task profile.
-    root = Path("/opt/maafgo")
-    assets = root / "assets"
-    sys.path.insert(0, str(root / "tools"))
-    from prepare_android import adapt_scan_select, load_interface, option_refs
+def prepare_linux(version):
+    # Reuse platform-neutral helpers from the tagged upstream preparation tool.
+    assets = ROOT / "assets"
+    sys.path.insert(0, str(ROOT / "tools"))
+    from prepare_android import (
+        NATIVE_NEXT, adapt_scan_select, load_interface, option_refs,
+        read_json, write_json,
+    )
 
     data = load_interface(assets)
     removed = {
         "启动bbc",
         "关闭bbc",
         "BBC 配置转 Chaldea 本地队伍",
+        "打开编队与战斗编辑器",
         "__MXU_KILLPROC__",
     }
     data["task"] = [task for task in data["task"] if task["name"] not in removed]
@@ -80,18 +85,75 @@ def preview_interface():
             if "default" in option:
                 option.setdefault("default_case", option.pop("default"))
 
-    print("PI preview tasks:", len(data["task"]),
-          "options:", len(data["option"]))
-    print("Excluded BBC/MXU tasks:", sorted(removed))
-    interface = assets / "interface.json"
-    original = interface.read_bytes()
-    try:
-        interface.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-                             encoding="utf-8")
-        subprocess.run([str(assets / "MaaPiCli")], stdin=subprocess.DEVNULL,
-                       timeout=30, check=True)
-    finally:
-        interface.write_bytes(original)
+        for field in option.get("inputs", []):
+            if field.get("input_type") == "file":
+                field.pop("input_type")
+                field.pop("file_dialog_dir", None)
+                field.pop("file_dialog_filters", None)
+                field.setdefault("pipeline_type", "string")
+
+    data["agent"] = {"child_exec": "python3",
+                     "child_args": ["-u", "./agent/main.py"]}
+    data["version"] = version.removeprefix("v")
+    write_json(assets / "interface.json", data)
+
+    # Use the upstream native default, including tasks without battle_mode.
+    daily = assets / "resource/base/pipeline/日常战斗.json"
+    pipeline = read_json(daily)
+    pipeline["通用战斗调度"]["next"] = NATIVE_NEXT
+    pipeline["执行bbc战斗"] = {"enabled": False}
+    pipeline["执行战斗结束"] = {"enabled": False}
+    write_json(daily, pipeline)
+
+    for region in ("cn", "jp"):
+        path = assets / "resource" / region / "pipeline/关闭游戏.json"
+        pipeline = read_json(path)
+        pipeline.pop("关闭bbc", None)
+        pipeline["关闭游戏"].pop("next", None)
+        write_json(path, pipeline)
+
+    print("Linux PI tasks:", len(data["task"]), "options:", len(data["option"]))
+    print("Excluded desktop tasks:", sorted(removed))
+    print("Native dispatch and CN/JP close-game pipelines adapted")
+
+
+def run_interface():
+    subprocess.run([str(ROOT / "MaaPiCli")], cwd=ROOT,
+                   stdin=subprocess.DEVNULL, timeout=30, check=True)
+
+
+def test_config(write=False):
+    # Synthetic device identifiers only; never connect or select Run tasks.
+    path = ROOT / "config/maa_pi_config.json"
+    marker = "r3-config-persisted"
+    if write:
+        data = json.loads((ROOT / "interface.json").read_text(encoding="utf-8"))
+        seed = {
+            "controller": {"name": data["controller"][0]["name"]},
+            "adb": {"name": "r3-config-before", "adb_path": "/usr/bin/adb",
+                    "address": "r3-config-before"},
+            "resource": data["resource"][0]["name"],
+            "resource_option": [{"name": "资源包类型-cn", "value": "cn"}],
+            "task": [],
+        }
+        path.write_text(json.dumps(seed, ensure_ascii=False), encoding="utf-8")
+        # Native menu: Switch controller -> Manual input -> path -> serial.
+        # EOF at the next menu, never select Run tasks.
+        inputs = "1\n2\n/usr/bin/adb\n" + marker + "\n"
+        subprocess.run([str(ROOT / "MaaPiCli")], cwd=ROOT, input=inputs,
+                       text=True, timeout=30, check=True)
+
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    if saved["adb"]["address"] != marker or saved["task"]:
+        raise RuntimeError("Persisted CLI configuration differs")
+    result = subprocess.run([str(ROOT / "MaaPiCli")], cwd=ROOT,
+                            stdin=subprocess.DEVNULL, text=True,
+                            stdout=subprocess.PIPE, timeout=30, check=True)
+    print(result.stdout)
+    if "### Current configuration ###" not in result.stdout or marker not in result.stdout:
+        raise RuntimeError("MaaPiCli did not load the saved configuration")
+    print("CLI configuration saved" if write else "CLI configuration restored")
+
 
 
 def run_server(identifier):
@@ -119,7 +181,7 @@ def probe_ipc(upstream=False):
     from maa.toolkit import Toolkit
     from maa.library import Library
 
-    Toolkit.init_option("/app")
+    Toolkit.init_option(ROOT)
     resource = Resource()
     client = AgentClient()
     print("Client library:", Library.agent_client_libpath)
@@ -130,16 +192,16 @@ def probe_ipc(upstream=False):
     environment.pop("MAAFW_BINARY_PATH", None)
     command = [sys.executable, __file__, "server", client.identifier]
     if upstream:
-        command = [
-            sys.executable, "-u", "/opt/maafgo/agent/main.py",
-            client.identifier,
-        ]
-        print("Agent entry:", command[2])
+        interface = json.loads((ROOT / "interface.json").read_text(encoding="utf-8"))
+        agent = interface["agent"]
+        command = [agent["child_exec"], *agent["child_args"], client.identifier]
+        print("Agent command:", command[:-1], "cwd:", ROOT)
 
     terminated = False
     with subprocess.Popen(
         command,
         stdin=subprocess.PIPE,
+        cwd=ROOT,
         env=environment,
     ) as child:
         try:
@@ -199,13 +261,20 @@ def probe_ipc(upstream=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("resources", "ipc", "server", "interface", "upstream-ipc"))
+    parser.add_argument("mode", choices=("resources", "ipc", "server", "interface", "upstream-ipc",
+                                         "prepare", "config-write", "config-read"))
     parser.add_argument("identifier", nargs="?")
     args = parser.parse_args()
     if args.mode == "resources":
         load_resources()
+    elif args.mode == "prepare":
+        if not args.identifier:
+            parser.error("prepare mode requires the upstream tag")
+        prepare_linux(args.identifier)
     elif args.mode == "interface":
-        preview_interface()
+        run_interface()
+    elif args.mode in ("config-write", "config-read"):
+        test_config(write=args.mode == "config-write")
     elif args.mode in ("ipc", "upstream-ipc"):
         probe_ipc(upstream=args.mode == "upstream-ipc")
     else:

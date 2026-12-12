@@ -19,6 +19,8 @@ services:
         bind:
           create_host_path: false
       - adb-keys:/root/.android
+      - fgo-config:/opt/maafgo/config
     command: [adb, server, nodaemon]
 volumes:
   adb-keys:
+  fgo-config:

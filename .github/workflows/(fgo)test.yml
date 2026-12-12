@@ -49,6 +49,7 @@ jobs:
     env:
       image: local/fgo:main
       container: fgo-runtime-test
+      config_volume: fgo-runtime-config-test
     steps:
       - name: Checkout source
         id: source_checkout
@@ -70,7 +71,8 @@ jobs:
       - name: Start ADB runtime
         id: adb_start
         run: |
-          docker run --detach --init --name "$container" "$image"
+          docker run --detach --init --name "$container" \
+            --mount "type=volume,source=$config_volume,target=/opt/maafgo/config" "$image"
           timeout 15s bash -c 'until docker exec "$container" adb devices -l; do sleep 1; done'
           docker exec "$container" adb version
           docker exec "$container" adb devices -l
@@ -87,16 +89,11 @@ jobs:
           docker exec "$container" python -m pip list
           docker exec "$container" python -c 'import cv2, numpy, psutil, highspy, onnxruntime, PIL; print("MaaFgo dependency imports completed")'
 
-      - name: Test MaaPiCli headless startup
-        id: maapicli_test
-        run: |
-          docker exec "$container" cat /opt/maapicli/maafw-version.txt
-          docker exec -i "$container" timeout 30s /opt/maapicli/bin/MaaPiCli </dev/null
-
-      - name: Load MaaFgo PI V2 Linux preview
+      - name: Load MaaFgo Linux PI V2
         id: maafgo_interface
-        if: ${{ !cancelled() && steps.maapicli_test.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.maafgo_dependencies.outcome == 'success' }}
         run: |
+          docker exec "$container" cat /opt/maafgo/maafw-version.txt
           docker exec "$container" timeout 60s python /app/r3_probe.py interface
 
       - name: Load MaaFgo resource bundles
@@ -105,19 +102,21 @@ jobs:
         run: |
           docker exec "$container" timeout 120s python /app/r3_probe.py resources
 
-      - name: Test cross-runtime Agent IPC
-        id: maafgo_agent_ipc
-        if: ${{ !cancelled() && steps.maafw_test.outcome == 'success' }}
-        run: |
-          docker exec -e MAAFW_BINARY_PATH=/opt/maapicli/bin "$container" \
-            timeout 45s python /app/r3_probe.py ipc
-
       - name: Test original MaaFgo Agent IPC
         id: maafgo_original_agent
-        if: ${{ !cancelled() && steps.maafgo_agent_ipc.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.maafgo_dependencies.outcome == 'success' }}
         run: |
-          docker exec -e MAAFW_BINARY_PATH=/opt/maapicli/bin "$container" \
+          docker exec -e MAAFW_BINARY_PATH=/opt/maafgo "$container" \
             timeout 90s python /app/r3_probe.py upstream-ipc
+
+      - name: Test persistent MaaPiCli configuration
+        id: maafgo_config
+        if: ${{ !cancelled() && steps.maafgo_interface.outcome == 'success' }}
+        run: |
+          docker exec "$container" timeout 90s python /app/r3_probe.py config-write
+          docker run --rm \
+            --mount "type=volume,source=$config_volume,target=/opt/maafgo/config" \
+            --entrypoint timeout "$image" 60s python /app/r3_probe.py config-read
 
       - name: Display logs and remove test container
         if: always() && steps.adb_start.outcome != 'skipped'
@@ -125,4 +124,7 @@ jobs:
           if docker container inspect "$container" >/dev/null 2>&1; then
             docker logs "$container"
             docker rm -f "$container"
+          fi
+          if docker volume inspect "$config_volume" >/dev/null 2>&1; then
+            docker volume rm "$config_volume"
           fi

@@ -1,6 +1,6 @@
 # Requirements: Linux headless ADB and MaaFramework, no game startup.
-# Unknowns: actual USB permissions and Linux native-library compatibility.
-# Future: MaaFgo Agent portability, offline replay, scrcpy and Web UI.
+# Unknowns: physical USB permissions and Linux task execution compatibility.
+# Future: physical device acceptance, offline replay, scrcpy and Web UI.
 # Risks/verification: persistent ADB keys; verify native imports and real USB separately.
 ARG base_image=ubuntu:devel
 FROM ${base_image}
@@ -18,22 +18,24 @@ RUN apt-get update \
     && pip install --no-cache-dir "maafw==${MAAFW_VERSION}" \
         -r "https://raw.githubusercontent.com/xlxyvergil/MaaFgo/${MAAFGO_VERSION}/requirements.txt" \
     && rm -rf /var/lib/apt/lists/*
-# Keep the CLI's bundled runtime separate from the Python wheel's libraries.
-RUN mkdir -p /opt/maapicli \
+# Install the original CLI and Agent into one root; keep wheel libraries separate.
+COPY probe.py r3_probe.py /app/
+RUN mkdir -p /tmp/maapicli \
     && curl -fsSL "https://github.com/MaaXYZ/MaaPiCli/releases/download/v${MAAFW_VERSION}/MAA-MaaPiCli-linux-x86_64-v${MAAFW_VERSION}.zip" -o /tmp/maapicli.zip \
-    && unzip -q /tmp/maapicli.zip -d /opt/maapicli \
-    && rm /tmp/maapicli.zip \
-    && chmod +x /opt/maapicli/bin/MaaPiCli \
-    && curl -fsSL "https://raw.githubusercontent.com/MaaXYZ/MaaPiCli/v${MAAFW_VERSION}/test/cli/fixtures/eof/interface.json" -o /opt/maapicli/bin/interface.json
-
-# Retain the tagged upstream assets and Agent without launching game tasks.
-RUN git clone --depth 1 --branch "${MAAFGO_VERSION}" --filter=blob:none --sparse \
+    && unzip -q /tmp/maapicli.zip -d /tmp/maapicli \
+    && git clone --depth 1 --branch "${MAAFGO_VERSION}" --filter=blob:none --sparse \
         https://github.com/xlxyvergil/MaaFgo.git /opt/maafgo \
     && git -C /opt/maafgo sparse-checkout set assets agent tools \
     && git -C /opt/maafgo rev-parse HEAD \
-    && find /opt/maapicli/bin -mindepth 1 -maxdepth 1 ! -name interface.json \
-        -exec cp -a -t /opt/maafgo/assets {} +
+    && python /app/r3_probe.py prepare "${MAAFGO_VERSION}" \
+    && find /opt/maafgo/assets -mindepth 1 -maxdepth 1 -exec mv -t /opt/maafgo {} + \
+    && rmdir /opt/maafgo/assets \
+    && find /tmp/maapicli/bin -mindepth 1 -maxdepth 1 ! -name interface.json \
+        -exec mv -t /opt/maafgo {} + \
+    && mv /tmp/maapicli/maafw-version.txt /opt/maafgo/ \
+    && chmod +x /opt/maafgo/MaaPiCli \
+    && mkdir -p /opt/maafgo/config \
+    && rm -rf /tmp/maapicli /tmp/maapicli.zip /opt/maafgo/.git /opt/maafgo/tools
 
-WORKDIR /app
-COPY probe.py r3_probe.py /app/
+WORKDIR /opt/maafgo
 CMD ["adb", "server", "nodaemon"]
