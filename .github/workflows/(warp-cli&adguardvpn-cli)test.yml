@@ -308,14 +308,14 @@ jobs:
           timeout 30s bash -c 'until docker exec warp-cli warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done'
           docker exec warp-cli warp-cli --accept-tos disconnect
 
-      - name: Test AdGuard VPN with WARP
+      - name: Test AdGuard VPN with WARP (60s)
         id: warp-cli_and_adguardvpn-cli_test
         if: ${{ !cancelled() && steps.warp-cli_and_adguardvpn-cli_create.outcome == 'success' }}
-        timeout-minutes: 25
+        timeout-minutes: 3
         run: |
           set -euo pipefail
-          # Research: OFF-first pre-bound QUIC; second ON followed by five minutes of sampling.
-          # Unknowns: sustained connectivity and actual egress interface after session recovery.
+          # Research: OFF-first pre-bound QUIC; one 60-second OFF-to-ON observation window.
+          # Unknowns: short-term connectivity and actual egress interface after session recovery.
           # Fixed waits are inputs, not readiness gates.
           # Keep one WARP netns and loopback-only published SOCKS port; fresh AdGuard per cold start.
           # Risk: WARP policy routing or firewall may affect the published ingress path.
@@ -349,7 +349,7 @@ jobs:
             exit "$rc"
           }
           trap cleanup EXIT
-          timeout --foreground -k 1s 1500s docker logs --follow --timestamps warp-cli &
+          timeout --foreground -k 1s 180s docker logs --follow --timestamps warp-cli &
           warp_logs=$!
 
           start_adguard() {
@@ -366,7 +366,7 @@ jobs:
               --entrypoint /bin/sh \
               local/adguardvpn-cli:release -euxc 'exec sleep infinity'
             adguard_active=1
-            timeout --foreground -k 1s 1500s docker logs --follow --timestamps adguardvpn-cli &
+            timeout --foreground -k 1s 180s docker logs --follow --timestamps adguardvpn-cli &
             adguard_logs=$!
             docker exec adguardvpn-cli /bin/sh -euxc '
               umask 077
@@ -413,18 +413,302 @@ jobs:
             echo "$(date --utc --iso-8601=ns) === WARP $1 ==="
             timeout -k 1s 10s docker exec warp-cli warp-cli --accept-tos "$1" || echo "WARP $1 exit=$?"
           }
-          # Keep one Connect process and the same binding; do not switch OFF after R3.
-          # Five fixed 60s waits, each followed by one trace; no network acceptance gate.
+          # One 60-second observation window; setup and cleanup are outside this window.
           start_adguard quic CloudflareWARP quic-R0
-          observe "quic-R0 protocol=quic warp=OFF binding=CloudflareWARP cold"
-          switch_warp connect
-          observe "quic-R1 protocol=quic warp=ON binding=CloudflareWARP dynamic"
-          switch_warp disconnect
-          observe "quic-R2 protocol=quic warp=OFF binding=CloudflareWARP dynamic"
-          switch_warp connect
-          observe "quic-R3 protocol=quic warp=ON binding=CloudflareWARP dynamic"
-          for minute in 1 2 3 4 5; do
-            observe "quic-R3-M$minute protocol=quic warp=ON binding=CloudflareWARP hold" 60 1
-          done
+          export -f observe switch_warp
+          timeout --kill-after=2s 60s bash -euo pipefail -c '
+            observe "quic-R0 protocol=quic warp=OFF binding=CloudflareWARP cold" 10 1
+            switch_warp connect
+            observe "quic-R1 protocol=quic warp=ON binding=CloudflareWARP dynamic" 5 1
+            sleep infinity
+          ' || [[ $? == 124 ]]
           stop_adguard
-          echo "$(date --utc --iso-8601=ns) === MATRIX COMPLETE ==="
+          echo "$(date --utc --iso-8601=ns) === SHARED NETNS WINDOW COMPLETE ==="
+
+      - name: Create isolated WARP gateway
+        id: warp_gateway_create
+        if: ${{ !cancelled() && steps.warp-cli_test.outcome == 'success' && steps.adguardvpn-cli_test.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          # Requirements: separate namespaces; IPv4-only transit in R1; no host routing changes.
+          # Unknowns: MDM forwarding, Split Tunnel policy, WARP-managed firewall and return routes.
+          # Risk: WARP may rewrite its own rules on connect; observe rather than override them.
+          # Optimization: use Runner tools in the target netns; do not change either image.
+          # Verify: independent default routes, native/tunnel forwarding counters, MTU and QUIC.
+          command -v nft
+          command -v ip
+          command -v nsenter
+          test -s "$RUNNER_TEMP/mdm.xml"
+          # Release the old test's loopback port even if shared-netns setup failed.
+          for container in adguardvpn-cli warp-cli; do
+            if docker container inspect "$container" >/dev/null 2>&1; then
+              timeout -k 1s 15s docker rm --force --volumes "$container"
+            fi
+          done
+          docker network create --driver bridge warp-gateway-test
+          docker run --detach \
+            --name warp-gateway \
+            --platform linux/amd64 \
+            --network warp-gateway-test \
+            --mac-address ${{ env.MAC_CONTAINER }} \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --device /dev/net/tun:/dev/net/tun \
+            --cap-add NET_ADMIN --cap-add NET_RAW \
+            --sysctl net.ipv4.ip_forward=1 \
+            --sysctl net.ipv4.conf.all.rp_filter=0 \
+            --sysctl net.ipv4.conf.default.rp_filter=0 \
+            --sysctl net.ipv4.conf.all.src_valid_mark=1 \
+            --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+            --sysctl net.ipv6.conf.default.disable_ipv6=0 \
+            --volume "$RUNNER_TEMP/mdm.xml:/tmp/mdm.xml:ro" \
+            --entrypoint /bin/sh \
+            local/cloudflare-warp:latest -euc '
+              umask 077
+              mkdir -p /var/lib/cloudflare-warp
+              chmod 700 /var/lib/cloudflare-warp
+              cp /tmp/mdm.xml /var/lib/cloudflare-warp/mdm.xml
+              chmod 600 /var/lib/cloudflare-warp/mdm.xml
+              exec /bin/warp-svc
+            '
+          timeout 30s bash -c 'until docker exec warp-gateway warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done'
+          timeout -k 1s 10s docker exec warp-gateway warp-cli --accept-tos disconnect
+          warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-gateway)"
+          # Private table: do not alter Cloudflare-managed nftables tables or Runner firewall.
+          sudo nsenter -t "$warp_pid" -n -- nft -f - <<'NFT'
+          table inet vpn_gateway_test {
+              counter via_native {}
+              counter via_warp {}
+              counter via_other {}
+              counter return_native {}
+              counter return_warp {}
+              chain forward_observe {
+                  type filter hook forward priority mangle; policy accept;
+                  iifname "eth0" oifname "peer0" ip daddr 10.253.0.2 counter name return_native
+                  iifname "CloudflareWARP" oifname "peer0" ip daddr 10.253.0.2 counter name return_warp
+                  iifname "peer0" ip saddr 10.253.0.2 tcp flags syn tcp option maxseg size set rt mtu
+                  oifname "peer0" ip daddr 10.253.0.2 tcp flags syn tcp option maxseg size set rt mtu
+              }
+              chain egress_observe {
+                  type filter hook postrouting priority mangle; policy accept;
+                  ip saddr 10.253.0.2 oifname "eth0" counter name via_native
+                  ip saddr 10.253.0.2 oifname "CloudflareWARP" counter name via_warp
+                  ip saddr 10.253.0.2 oifname != { "eth0", "CloudflareWARP" } counter name via_other
+              }
+              chain postrouting {
+                  type nat hook postrouting priority srcnat; policy accept;
+                  ip saddr 10.253.0.2 oifname { "eth0", "CloudflareWARP" } masquerade
+              }
+          }
+          NFT
+          sudo nsenter -t "$warp_pid" -n -- ip rule add priority 10 to 10.253.0.2/32 lookup main
+          sudo nsenter -t "$warp_pid" -n -- ip -4 route show table main
+          sudo nsenter -t "$warp_pid" -n -- ip -4 rule show
+
+      - name: Test isolated AdGuard exits (A1-B2)
+        id: warp_gateway_test
+        if: ${{ !cancelled() && steps.warp_gateway_create.outcome == 'success' }}
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          # Requirements: same QUIC, Dallas, auth and SOCKS contract; fresh AdGuard per case.
+          # Unknowns: whether bound-if selects all VPN sockets and whether MDM forwards them.
+          # Risk: IPv6 bypass via unbound sockets; R1 only claims IPv4 transit evidence.
+          # MTU 1280 is a conservative experimental input, not an optimized value.
+          # Observations are not network acceptance gates; command/setup failures remain failures.
+          warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-gateway)"
+          trace_host=www.cloudflare.com
+          trace_ip="$(getent ahostsv4 "$trace_host" | awk 'NR == 1 {print $1}')" || trace_ip=""
+          adguard_active=0
+          warp_logs=""
+          adguard_logs=""
+
+          gateway_ns() { sudo nsenter -t "$warp_pid" -n -- "$@"; }
+          adguard_ns() { sudo nsenter -t "$adguard_pid" -n -- "$@"; }
+          counters() { gateway_ns nft list table inet vpn_gateway_test; }
+          stamp() { echo "$(date --utc --iso-8601=ns) $*"; }
+
+          stop_adguard() {
+            local rc=0
+            if (( adguard_active )); then
+              timeout -k 1s 10s docker exec adguard-gateway adguardvpn-cli logout || echo "Logout exit=$?"
+              timeout -k 1s 15s docker rm --force --volumes adguard-gateway || rc=$?
+              if (( rc == 0 )); then adguard_active=0; fi
+            fi
+            if [[ -n "$adguard_logs" ]]; then
+              kill "$adguard_logs" 2>/dev/null || true
+              wait "$adguard_logs" 2>/dev/null || true
+              adguard_logs=""
+            fi
+            return "$rc"
+          }
+          cleanup() {
+            local rc=$? stop_rc=0
+            trap - EXIT
+            set +e
+            stop_adguard || stop_rc=$?
+            if [[ -n "$warp_logs" ]]; then
+              kill "$warp_logs" 2>/dev/null || true
+              wait "$warp_logs" 2>/dev/null || true
+            fi
+            if (( rc == 0 )); then rc=$stop_rc; fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          timeout --foreground -k 1s 720s docker logs --follow --timestamps warp-gateway &
+          warp_logs=$!
+
+          set_warp() {
+            stamp "=== WARP REQUEST $1 ==="
+            timeout -k 1s 10s docker exec warp-gateway warp-cli --accept-tos "$1" || echo "WARP $1 exit=$?"
+            sleep 15
+            timeout -k 1s 5s docker exec warp-gateway warp-cli --accept-tos status || echo "WARP status exit=$?"
+          }
+
+          create_adguard() {
+            docker run --detach \
+              --name adguard-gateway \
+              --platform linux/amd64 \
+              --network bridge \
+              --publish 127.0.0.1:14664:14664/tcp \
+              --mac-address ${{ env.MAC_CONTAINER }} \
+              --cap-drop ALL \
+              --security-opt no-new-privileges:true \
+              --device /dev/net/tun:/dev/net/tun \
+              --volume "$RUNNER_TEMP/adguardvpn-cli.conf:/tmp/adguardvpn-cli.conf:ro" \
+              --entrypoint /bin/sh \
+              local/adguardvpn-cli:release -euc 'exec sleep infinity'
+            adguard_active=1
+            adguard_pid="$(docker inspect --format '{{.State.Pid}}' adguard-gateway)"
+            # Create both ends directly in the two container namespaces, not on the Runner.
+            adguard_ns ip link add warp0 type veth peer name peer0 netns "$warp_pid"
+            adguard_ns ip link set dev warp0 mtu 1280
+            gateway_ns ip link set dev peer0 mtu 1280
+            adguard_ns sysctl -qw net.ipv6.conf.warp0.disable_ipv6=1
+            gateway_ns sysctl -qw net.ipv6.conf.peer0.disable_ipv6=1
+            adguard_ns sysctl -qw net.ipv4.conf.warp0.rp_filter=2
+            gateway_ns sysctl -qw net.ipv4.conf.peer0.rp_filter=0
+            adguard_ns ip addr add 10.253.0.2/30 dev warp0
+            gateway_ns ip addr add 10.253.0.1/30 dev peer0
+            adguard_ns ip link set dev warp0 up
+            gateway_ns ip link set dev peer0 up
+            adguard_ns ip -4 route add 10.253.0.0/30 dev warp0 src 10.253.0.2 table 100
+            adguard_ns ip -4 route add default via 10.253.0.1 dev warp0 table 100
+            adguard_ns ip -4 route add unreachable default metric 32767 table 100
+            adguard_ns ip -4 rule add priority 1000 oif warp0 lookup 100
+            adguard_ns ip -4 rule add priority 1001 from 10.253.0.2/32 lookup 100
+            # If IPv6 is available, a socket explicitly bound to warp0 must not fall back.
+            if adguard_ns ip -6 rule show >/dev/null 2>&1; then
+              adguard_ns ip -6 route add unreachable default table 100
+              adguard_ns ip -6 rule add priority 1000 oif warp0 lookup 100
+            fi
+            docker exec adguard-gateway /bin/sh -euc '
+              umask 077
+              mkdir -p /root/.local/share/adguardvpn-cli
+              cp /tmp/adguardvpn-cli.conf /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
+              chmod 600 /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
+            '
+            timeout --foreground -k 1s 720s docker logs --follow --timestamps adguard-gateway &
+            adguard_logs=$!
+          }
+
+          observe_routes() {
+            stamp "=== ADGUARD ROUTES ==="
+            adguard_ns ip -br addr
+            adguard_ns ip -4 route show table main
+            adguard_ns ip -4 route show table 100
+            adguard_ns ip -4 rule show
+            adguard_ns ip -6 route show table main
+            stamp "=== WARP ROUTES ==="
+            gateway_ns ip -br addr
+            gateway_ns ip -4 route show table all
+            gateway_ns ip -4 rule show
+            gateway_ns sysctl net.ipv4.ip_forward
+            if [[ -n "$trace_ip" ]]; then
+              adguard_ns ip -4 route get "$trace_ip" || echo "Auto route exit=$?"
+              adguard_ns ip -4 route get "$trace_ip" oif warp0 || echo "Bound route exit=$?"
+              gateway_ns ip -4 route get "$trace_ip" from 10.253.0.2 iif peer0 || echo "Gateway route exit=$?"
+              gateway_ns ip -4 route get 10.253.0.2 || echo "Return route exit=$?"
+            fi
+          }
+
+          probe_egress() {
+            local iface="$1" rc=0
+            if [[ -z "$trace_ip" ]]; then
+              echo 'Direct egress probe skipped: Runner did not resolve trace host'
+              return 0
+            fi
+            stamp "=== DIRECT IPV4 TRACE interface=$iface ==="
+            # Use the Runner curl binary in the AdGuard netns. Resolve on the Runner once;
+            # this intentionally isolates L3 forwarding from container DNS and AdGuard.
+            adguard_ns curl --disable --ipv4 --silent --show-error --noproxy '*' \
+              --interface "if!$iface" \
+              --resolve "$trace_host:443:$trace_ip" \
+              --connect-timeout 3 --max-time 12 \
+              --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
+              "https://$trace_host/cdn-cgi/trace" || rc=$?
+            echo "DIRECT TRACE exit=$rc"
+          }
+
+          run_case() {
+            local case_id="$1" binding="$2" warp_command="$3" rc=0 iface=eth0
+            stamp "=== CASE $case_id binding=${binding:-Auto} requested_warp=$warp_command ==="
+            # Provision and connect WARP before launching the cold AdGuard process.
+            set_warp "$warp_command"
+            create_adguard
+            observe_routes
+            stamp "=== $case_id COUNTERS BEFORE DIRECT PROBE ==="
+            counters
+            if [[ -n "$binding" ]]; then iface=warp0; fi
+            probe_egress "$iface"
+            stamp "=== $case_id COUNTERS BEFORE ADGUARD ==="
+            counters
+            timeout -k 1s 10s docker exec adguard-gateway adguardvpn-cli config set-protocol quic
+            timeout -k 1s 10s docker exec adguard-gateway adguardvpn-cli config set-bound-if-override "$binding" || rc=$?
+            if (( rc != 0 )); then
+              stamp "=== $case_id BINDING_REJECTED exit=$rc ==="
+              stop_adguard
+              return 0
+            fi
+            timeout -k 1s 10s docker exec --detach adguard-gateway /bin/sh -euc '
+              exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
+            '
+            sleep 45
+            stamp "=== $case_id SOCKS5H TRACE ==="
+            rc=0
+            timeout -k 1s 13s curl --disable --silent --show-error \
+              --proxy socks5h://127.0.0.1:14664 --noproxy '' \
+              --proxy-user "runner:$SOCKS_PASSWORD" \
+              --connect-timeout 3 --max-time 12 \
+              --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
+              https://connectivity.cloudflareclient.com/cdn-cgi/trace || rc=$?
+            echo "SOCKS5H TRACE exit=$rc"
+            timeout -k 1s 5s docker exec warp-gateway warp-cli --accept-tos status || echo "WARP status exit=$?"
+            stamp "=== $case_id COUNTERS AFTER ADGUARD ==="
+            counters
+            adguard_ns ip -s link show dev warp0
+            adguard_ns ss -ntup || echo "Socket observation exit=$?"
+            stop_adguard
+            stamp "=== END $case_id ==="
+          }
+
+          run_case A1 "" disconnect
+          run_case A2 "" connect
+          run_case B1 warp0 disconnect
+          run_case B2 warp0 connect
+          stamp '=== ISOLATED GATEWAY MATRIX COMPLETE (OBSERVATIONS ONLY) ==='
+
+      - name: Remove isolated gateway test containers
+        if: ${{ always() && steps.warp_gateway_create.outcome != 'skipped' && steps.warp_gateway_create.outcome != '' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          for container in adguard-gateway warp-gateway; do
+            if docker container inspect "$container" >/dev/null 2>&1; then
+              timeout -k 1s 15s docker rm --force --volumes "$container"
+            fi
+          done
+          if docker network inspect warp-gateway-test >/dev/null 2>&1; then
+            timeout -k 1s 15s docker network rm warp-gateway-test
+          fi
