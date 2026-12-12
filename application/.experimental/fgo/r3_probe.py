@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 
@@ -112,7 +113,7 @@ def run_server(identifier):
         print("AgentServer shut down", flush=True)
 
 
-def probe_ipc():
+def probe_ipc(upstream=False):
     from maa.agent_client import AgentClient
     from maa.resource import Resource
     from maa.toolkit import Toolkit
@@ -124,11 +125,20 @@ def probe_ipc():
     print("Client library:", Library.agent_client_libpath)
     if not client.identifier or not client.bind(resource):
         raise RuntimeError("Agent client initialization failed")
-    client.set_timeout(10000)
+    client.set_timeout(30000 if upstream else 10000)
     environment = os.environ.copy()
     environment.pop("MAAFW_BINARY_PATH", None)
+    command = [sys.executable, __file__, "server", client.identifier]
+    if upstream:
+        command = [
+            sys.executable, "-u", "/opt/maafgo/agent/main.py",
+            client.identifier,
+        ]
+        print("Agent entry:", command[2])
+
+    terminated = False
     with subprocess.Popen(
-        [sys.executable, __file__, "server", client.identifier],
+        command,
         stdin=subprocess.PIPE,
         env=environment,
     ) as child:
@@ -138,34 +148,66 @@ def probe_ipc():
             print("Agent connected:", client.connected)
             actions = client.custom_action_list
             print("Agent custom actions:", actions)
-            if not client.connected or "DockerIpcProbe" not in actions:
+            if upstream:
+                recognitions = client.custom_recognition_list
+                print("Agent custom recognitions:", recognitions)
+                print("Agent registration counts:", len(actions), len(recognitions))
+                required = {"auto_battle", "auto_battle_repeat"}
+                if not required.issubset(actions):
+                    raise RuntimeError("Native battle actions are missing")
+                if "formation_restriction_enabled" not in recognitions:
+                    raise RuntimeError("Native recognition is missing")
+            elif "DockerIpcProbe" not in actions:
                 raise RuntimeError("Agent registration was not received")
+            if not client.connected:
+                raise RuntimeError("Agent connection was lost")
         finally:
-            if client.connected:
-                print("Agent disconnected:", client.disconnect())
-            child.stdin.close()
+            disconnected = None
             try:
-                child.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
-                raise
-        if child.returncode != 0:
+                if client.connected:
+                    disconnected = client.disconnect()
+                    print("Agent disconnected:", disconnected)
+            finally:
+                child.stdin.close()
+                try:
+                    child.wait(timeout=5 if upstream else 10)
+                except subprocess.TimeoutExpired:
+                    if not upstream:
+                        child.kill()
+                        child.wait()
+                        raise
+                    # The original CLI also terminates its Agent child on cleanup.
+                    print("Agent still waiting; sending SIGTERM")
+                    child.terminate()
+                    terminated = True
+                    try:
+                        child.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait()
+                        raise
+            print("Agent process exit:", child.returncode)
+            if disconnected is False:
+                raise RuntimeError("Agent disconnect failed")
+        if child.returncode != 0 and not (
+            terminated and child.returncode == -signal.SIGTERM
+        ):
             raise RuntimeError(f"Agent process exit: {child.returncode}")
-    print("Cross-runtime IPC probe completed")
+    print("Original MaaFgo Agent IPC completed" if upstream
+          else "Cross-runtime IPC probe completed")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("resources", "ipc", "server", "interface"))
+    parser.add_argument("mode", choices=("resources", "ipc", "server", "interface", "upstream-ipc"))
     parser.add_argument("identifier", nargs="?")
     args = parser.parse_args()
     if args.mode == "resources":
         load_resources()
     elif args.mode == "interface":
         preview_interface()
-    elif args.mode == "ipc":
-        probe_ipc()
+    elif args.mode in ("ipc", "upstream-ipc"):
+        probe_ipc(upstream=args.mode == "upstream-ipc")
     else:
         if not args.identifier:
             parser.error("server mode requires an identifier")

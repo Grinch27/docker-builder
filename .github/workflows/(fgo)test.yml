@@ -112,6 +112,13 @@ jobs:
           docker exec -e MAAFW_BINARY_PATH=/opt/maapicli/bin "$container" \
             timeout 45s python /app/r3_probe.py ipc
 
+      - name: Test original MaaFgo Agent IPC
+        id: maafgo_original_agent
+        if: ${{ !cancelled() && steps.maafgo_agent_ipc.outcome == 'success' }}
+        run: |
+          docker exec -e MAAFW_BINARY_PATH=/opt/maapicli/bin "$container" \
+            timeout 90s python /app/r3_probe.py upstream-ipc
+
       - name: Display logs and remove test container
         if: always() && steps.adb_start.outcome != 'skipped'
         run: |
