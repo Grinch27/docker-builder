@@ -417,8 +417,9 @@ jobs:
               platform: linux/amd64
               pull_policy: never
               restart: "no"
-              network_mode: bridge
-              mac_address: "${MAC_CONTAINER}"
+              networks:
+                default:
+                  mac_address: "${MAC_CONTAINER}"
               ports:
                 - "127.0.0.1:14664:14664/tcp"
               privileged: false
