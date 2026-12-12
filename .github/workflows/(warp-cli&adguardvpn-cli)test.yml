@@ -768,7 +768,7 @@ jobs:
           sudo nsenter -t "$warp_pid" -n -- ip -4 route show table main
           sudo nsenter -t "$warp_pid" -n -- ip -4 rule show
 
-      - name: (R3-C) Observe isolated AdGuard first WARP transition
+      - name: (R3-D) Observe isolated AdGuard first WARP transition
         id: warp_gateway_test
         if: ${{ !cancelled() && steps.warp_gateway_create.outcome == 'success' }}
         continue-on-error: true
@@ -785,7 +785,9 @@ jobs:
           # R3-B: SNAT naturally changed but QUIC failed; locate the packet path without changing traffic.
           # Unknown: capture visibility/offload and target socket ambiguity; never infer delivery from counters alone.
           # Verify: tuple/reply mapping, bound socket, protocol configuration and recovery timeline.
-          # Print only UDP summaries, not payloads or capture files; use the existing Runner namespace access.
+          # R3-C: 1026-byte UDP returned; four 1350-byte UDP packets lacked matching peer0 output.
+          # Unknown: DF, fragmentation, PMTU errors and offload; confirm before changing MTU.
+          # Print only IPv4/UDP/ICMP headers, not payloads or capture files; use existing namespace access.
           packages=()
           command -v conntrack >/dev/null 2>&1 || packages+=(conntrack)
           command -v tcpdump >/dev/null 2>&1 || packages+=(tcpdump)
@@ -801,6 +803,7 @@ jobs:
           adguard_logs=""
           transition_observer=""
           packet_observer=""
+          packet_peers=""
           observation_dir=""
 
           gateway_ns() { sudo nsenter -t "$warp_pid" -n -- "$@"; }
@@ -809,37 +812,39 @@ jobs:
           stamp() { echo "$(date --utc --iso-8601=ns) $*"; }
 
           start_packet_observation() {
-            local peers peer addr port filter="" attempt
-            peers="$(timeout -k 1s 3s sudo nsenter -t "$adguard_pid" -n -- ss -H -ntup | awk '
+            local peer addr port filter="" attempt
+            packet_peers="$(timeout -k 1s 3s sudo nsenter -t "$adguard_pid" -n -- ss -H -ntup | awk '
               $1 == "udp" && $2 == "ESTAB" && $5 ~ /^10[.]253[.]0[.]2%warp0:[0-9]+$/ && /"adguardvpn-cli"/ && $6 ~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+:[0-9]+$/ {print $6}
             ' | sort -u)" || { echo 'Packet target observation failed'; return 0; }
             while IFS= read -r peer; do
               [[ -n "$peer" ]] || continue
               addr="${peer%:*}"
               port="${peer##*:}"
-              filter+="${filter:+ or }(host $addr and port $port)"
-            done <<< "$peers"
+              filter+="${filter:+ or }(host $addr and (port $port or (ip[6:2] & 0x1fff != 0)))"
+            done <<< "$packet_peers"
             if [[ -z "$filter" ]]; then
-              stamp '=== R3-C PACKET OBSERVATION SKIPPED: no bound IPv4 UDP peer ==='
+              stamp '=== R3-D PACKET OBSERVATION SKIPPED: no bound IPv4 UDP peer ==='
               return 0
             fi
-            stamp "=== R3-C PACKET FILTER: ip and udp and ($filter) ==="
+            # Include non-initial UDP fragments for selected hosts and IPv4 PMTU errors in this gateway only.
+            filter="ip and ((ip proto 17 and ($filter)) or (icmp and icmp[0] = 3 and icmp[1] = 4))"
+            stamp "=== R3-D PACKET FILTER: $filter ==="
             # any/SLL2 observes peer0, eth0 and a WARP interface created after capture starts.
-            # -p avoids promiscuous mode; -q prints UDP summaries; no pcap or payload dump.
+            # -v prints IP ID/offset/flags/length; -q keeps UDP summaries; no pcap or payload dump.
             timeout --signal=INT --kill-after=2s 75s sudo nsenter -t "$warp_pid" -n -- \
-              tcpdump -i any -y LINUX_SLL2 -p -nn -tt -l -q -s 96 -c 2000 \
-              "ip and udp and ($filter)" > "$observation_dir/packets.log" 2>&1 &
+              tcpdump -i any -y LINUX_SLL2 -p -nn -tt -l -v -q -s 96 -c 2000 \
+              "$filter" > "$observation_dir/packets.log" 2>&1 &
             packet_observer=$!
             # Allow capture startup before connect without adding traffic or extending C1.
             for ((attempt=0; attempt<40; attempt++)); do
               if grep -q 'listening on any' "$observation_dir/packets.log"; then
-                stamp '=== R3-C PACKET OBSERVER READY ==='
+                stamp '=== R3-D PACKET OBSERVER READY ==='
                 return 0
               fi
               kill -0 "$packet_observer" 2>/dev/null || break
               sleep 0.05
             done
-            stamp '=== R3-C PACKET OBSERVER NOT CONFIRMED READY ==='
+            stamp '=== R3-D PACKET OBSERVER NOT CONFIRMED READY ==='
           }
 
           stop_packet_observation() {
@@ -851,9 +856,9 @@ jobs:
               echo "Packet observer exit=$rc (TERM requested at collection end)"
             fi
             if [[ -n "$observation_dir" && -f "$observation_dir/packets.log" ]]; then
-              stamp '=== R3-C PACKET SUMMARIES (epoch timestamps) ==='
+              stamp '=== R3-D PACKET SUMMARIES (epoch timestamps) ==='
               cat "$observation_dir/packets.log"
-              stamp '=== R3-C PACKET SUMMARIES END ==='
+              stamp '=== R3-D PACKET SUMMARIES END ==='
               rm -f -- "$observation_dir/packets.log"
             fi
           }
@@ -883,7 +888,7 @@ jobs:
             stop_packet_observation
             if [[ -n "$observation_dir" ]]; then
               if [[ -f "$observation_dir/transition.log" ]]; then
-                stamp '=== R3-C PARTIAL BUFFERED SNAPSHOTS (original timestamps) ==='
+                stamp '=== R3-D PARTIAL BUFFERED SNAPSHOTS (original timestamps) ==='
                 cat "$observation_dir/transition.log"
                 rm -f -- "$observation_dir/transition.log"
               fi
@@ -1005,13 +1010,37 @@ jobs:
             fi
           }
 
+          observe_pmtu_counters() {
+            stamp '=== GATEWAY PMTU COUNTERS (absolute, no history update) ==='
+            timeout -k 1s 3s sudo nsenter -t "$warp_pid" -n -- \
+              nstat -asz IpFragFails IpFragOKs IpFragCreates IcmpOutDestUnreachs || echo "PMTU counter observation exit=$?"
+          }
+
+          observe_path_mtu() {
+            local peer addr
+            stamp '=== PATH MTU (read only) ==='
+            adguard_ns ip -o link show dev warp0 || echo "warp0 MTU observation exit=$?"
+            gateway_ns ip -o link show dev peer0 || echo "peer0 MTU observation exit=$?"
+            gateway_ns ip -o link show dev CloudflareWARP || echo "CloudflareWARP MTU unavailable exit=$?"
+            gateway_ns ip -4 route get 10.253.0.2 || echo "Return route observation exit=$?"
+            while IFS= read -r peer; do
+              [[ -n "$peer" ]] || continue
+              addr="${peer%:*}"
+              gateway_ns ip -4 route get 10.253.0.2 from "$addr" iif CloudflareWARP || echo "Forwarded return route observation exit=$?"
+            done <<< "$packet_peers"
+          }
+
           observe_transition_snapshot() {
             local target="$1" elapsed="$2"
-            stamp "=== R3-C SNAPSHOT target_s=$target actual_start_s=$elapsed ==="
+            stamp "=== R3-D SNAPSHOT target_s=$target actual_start_s=$elapsed ==="
             observe_conntrack
             timeout -k 1s 3s sudo nsenter -t "$adguard_pid" -n -- ss -ntup || echo "Socket observation exit=$?"
             timeout -k 1s 3s sudo nsenter -t "$warp_pid" -n -- nft list table inet vpn_gateway_test || echo "Counter observation exit=$?"
-            stamp "=== R3-C SNAPSHOT END target_s=$target ==="
+            observe_pmtu_counters
+            case "$target" in
+              pre-switch|6|post-switch) observe_path_mtu ;;
+            esac
+            stamp "=== R3-D SNAPSHOT END target_s=$target ==="
           }
 
           observe_transition() {
@@ -1021,14 +1050,14 @@ jobs:
             for ((target=0; target<60; target+=2)); do
               elapsed=$((SECONDS - phase_start))
               if (( elapsed >= target + 2 || elapsed >= 60 )); then
-                stamp "=== R3-C SNAPSHOT MISSED target_s=$target actual_s=$elapsed ==="
+                stamp "=== R3-D SNAPSHOT MISSED target_s=$target actual_s=$elapsed ==="
                 continue
               fi
               remaining=$((target - elapsed))
               if (( remaining > 0 )); then sleep "$remaining"; fi
               elapsed=$((SECONDS - phase_start))
               if (( elapsed >= target + 2 || elapsed >= 60 )); then
-                stamp "=== R3-C SNAPSHOT MISSED target_s=$target actual_s=$elapsed ==="
+                stamp "=== R3-D SNAPSHOT MISSED target_s=$target actual_s=$elapsed ==="
                 continue
               fi
               observe_transition_snapshot "$target" "$elapsed"
@@ -1057,10 +1086,10 @@ jobs:
           observe_phase() {
             local phase="$1" command="$2" duration="$3" phase_start target elapsed remaining
             if [[ "$phase" == C1 ]]; then
-              stamp '=== R3-C PRE-SWITCH BASELINE ==='
+              stamp '=== R3-D PRE-SWITCH BASELINE ==='
               observe_config
               observe_transition_snapshot pre-switch 0
-              observation_dir="$(mktemp -d "$RUNNER_TEMP/warp-r3c.XXXXXXXX")"
+              observation_dir="$(mktemp -d "$RUNNER_TEMP/warp-r3d.XXXXXXXX")"
               start_packet_observation
             fi
             phase_start=$SECONDS
@@ -1100,9 +1129,9 @@ jobs:
               wait "$transition_observer" || echo "Transition observer exit=$?"
               transition_observer=""
               stop_packet_observation
-              stamp '=== R3-C BUFFERED TRANSITION SNAPSHOTS (original timestamps) ==='
+              stamp '=== R3-D BUFFERED TRANSITION SNAPSHOTS (original timestamps) ==='
               cat "$observation_dir/transition.log"
-              stamp '=== R3-C BUFFERED TRANSITION SNAPSHOTS END ==='
+              stamp '=== R3-D BUFFERED TRANSITION SNAPSHOTS END ==='
               rm -f -- "$observation_dir/transition.log"
               rmdir -- "$observation_dir"
               observation_dir=""
@@ -1115,6 +1144,7 @@ jobs:
           observe_routes
           stamp '=== COUNTERS BEFORE ADGUARD ==='
           counters
+          observe_pmtu_counters
           timeout -k 1s 10s docker exec adguard-gateway adguardvpn-cli config set-protocol quic
           timeout -k 1s 10s docker exec adguard-gateway adguardvpn-cli config set-bound-if-override warp0
           stamp '=== START ADGUARD binding=warp0 protocol=quic location=Dallas ==='
@@ -1124,7 +1154,7 @@ jobs:
           observe_phase C0 hold-off 60
           observe_phase C1 connect 60
           stop_adguard
-          stamp '=== R3-C FIRST WARP TRANSITION COMPLETE (OBSERVATIONS ONLY) ==='
+          stamp '=== R3-D FIRST WARP TRANSITION COMPLETE (OBSERVATIONS ONLY) ==='
 
       - name: (R3) Remove isolated gateway test containers
         if: ${{ always() && steps.warp_gateway_create.outcome != 'skipped' && steps.warp_gateway_create.outcome != '' }}
