@@ -2,7 +2,7 @@
 # Unknowns: actual USB permissions and Linux native-library compatibility.
 # Future: MaaFgo Agent portability, offline replay, scrcpy and Web UI.
 # Risks/verification: persistent ADB keys; verify native imports and real USB separately.
-ARG base_image=ubuntu:24.04
+ARG base_image=ubuntu:devel
 FROM ${base_image}
 ARG MAAFW_VERSION=5.14.3
 ENV DEBIAN_FRONTEND=noninteractive \
