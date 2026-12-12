@@ -39,5 +39,9 @@ of a harmless target on the device.
 Resource/Tasker initialization. No USB mount or simulated phone on a hosted runner.
 The probe without arguments does not discover devices or execute tasks.
 
-MaaFw 5.14.3 is an initial compatibility candidate, not the latest version.
-MaaFgo assets, PI V2, Agent and its Windows-specific imports are separate R3 work.
+R3-A/B uses the official MaaPiCli Linux x86_64 v5.14.3 package and MaaFgo
+v2.0.49 requirements with maafw constrained to 5.14.3. The CLI startup test uses
+the upstream EOF fixture and closed stdin, never direct task execution (-d).
+The bundled C++ runtime is separate from the Python wheel. MaaFgo production
+assets, PI V2 compatibility, Agent IPC and platform adaptation remain pending.
+No real game tasks or device input are included in this phase.

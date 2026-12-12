@@ -80,6 +80,19 @@ jobs:
         run: |
           docker exec "$container" python /app/probe.py
 
+      - name: Test MaaFgo Python dependencies
+        id: maafgo_dependencies
+        run: |
+          docker exec "$container" python --version
+          docker exec "$container" python -m pip list
+          docker exec "$container" python -c 'import cv2, numpy, psutil, highspy, onnxruntime, PIL; print("MaaFgo dependency imports completed")'
+
+      - name: Test MaaPiCli headless startup
+        id: maapicli_test
+        run: |
+          docker exec "$container" cat /opt/maapicli/maafw-version.txt
+          docker exec -i "$container" timeout 30s /opt/maapicli/bin/MaaPiCli </dev/null
+
       - name: Display logs and remove test container
         if: always() && steps.adb_start.outcome != 'skipped'
         run: |
