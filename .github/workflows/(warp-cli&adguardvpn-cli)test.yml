@@ -398,10 +398,10 @@ jobs:
         timeout-minutes: 5
         run: |
           set -euo pipefail
-          # Requirements: reproduce R1 using Compose; no rebuild, re-login or extra services.
-          # Unknowns: #131 restored only 2/8 fields; actual MAC, HOME and CLI config rewriting remain unverified.
-          # Risk: configuration commands may block with WARP ON; do not expose credentials or extend timeouts.
-          # Verify: actual identity, config equality and per-command elapsed time/exit; retain the Connect window.
+          # Requirements: test R2 OFF-first ordering in Compose; retain F4 HTTP/2 and Auto binding.
+          # Unknowns: #136 restored 8/8 fields; SOCKS reachability with WARP OFF is not yet verified in Compose.
+          # Risk: OFF mode uses the native network path; do not treat success as WARP enhancement.
+          # Verify: WARP Disconnected, F4 recovery and 60-second SOCKS observation; do not switch WARP ON.
           test -s "$RUNNER_TEMP/mdm.xml"
           test -s "$RUNNER_TEMP/adguardvpn-cli.conf"
           docker compose version
@@ -495,8 +495,7 @@ jobs:
           docker compose -f "$compose_file" up -d --pull never warp_cli
           timeout 30s bash -c 'until docker compose -f "$1" exec -T warp_cli warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done' _ "$compose_file"
           timeout -k 1s 10s docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos disconnect
-          timeout -k 1s 10s docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos connect
-          timeout 60s bash -c 'until docker compose -f "$1" exec -T warp_cli warp-cli --accept-tos status | grep -q "^Status update: Connected"; do sleep 1; done' _ "$compose_file"
+          timeout 60s bash -c 'until docker compose -f "$1" exec -T warp_cli warp-cli --accept-tos status | grep -q "^Status update: Disconnected"; do sleep 1; done' _ "$compose_file"
           docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos status
           docker compose -f "$compose_file" up -d --pull never adguardvpn_cli
           docker inspect --format '{{.Name}} network_mode={{.HostConfig.NetworkMode}}' warp-cli-r15 adguardvpn-cli-r15 || true
