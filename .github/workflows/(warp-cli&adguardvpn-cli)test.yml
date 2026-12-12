@@ -399,9 +399,9 @@ jobs:
         run: |
           set -euo pipefail
           # Requirements: reproduce R1 using Compose; no rebuild, re-login or extra services.
-          # Unknowns: configuration import failure in #129 and shared-netns backend reachability.
-          # Risk: configuration commands may block with WARP ON; keep the observation after Connect starts.
-          # Verify: actual WARP Connected before AdGuard, 60-second logs and the same SOCKS trace as R1.
+          # Unknowns: #131 restored only 2/8 fields; actual MAC, HOME and CLI config rewriting remain unverified.
+          # Risk: configuration commands may block with WARP ON; do not expose credentials or extend timeouts.
+          # Verify: actual identity, config equality and per-command elapsed time/exit; retain the Connect window.
           test -s "$RUNNER_TEMP/mdm.xml"
           test -s "$RUNNER_TEMP/adguardvpn-cli.conf"
           docker compose version
@@ -498,16 +498,44 @@ jobs:
           timeout 60s bash -c 'until docker compose -f "$1" exec -T warp_cli warp-cli --accept-tos status | grep -q "^Status update: Connected"; do sleep 1; done' _ "$compose_file"
           docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos status
           docker compose -f "$compose_file" up -d --pull never adguardvpn_cli
-          docker compose -f "$compose_file" exec -T adguardvpn_cli /bin/sh -euc '
+          docker inspect --format '{{.Name}} network_mode={{.HostConfig.NetworkMode}}' warp-cli-r15 adguardvpn-cli-r15 || true
+          docker compose -f "$compose_file" exec -T warp_cli /bin/sh -c 'printf "WARP eth0 MAC="; cat /sys/class/net/eth0/address' || true
+          docker compose -f "$compose_file" exec -T \
+            -e EXPECTED_MAC="$MAC_CONTAINER" \
+            -e ADGUARD_PROTOCOL=http2 \
+            -e ADGUARD_BOUND_IF= \
+            adguardvpn_cli /bin/sh -euc '
               umask 077
+              source_config=/tmp/adguardvpn-cli.conf
+              active_config=/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
+              observe_config() {
+                cmp_rc=0
+                cmp -s "$source_config" "$active_config" || cmp_rc=$?
+                printf "R1.5 config comparison stage=%s cmp_exit=%s (0=equal, 1=different, other=error)\n" "$1" "$cmp_rc" >&2
+              }
+              run_config() {
+                phase=$1
+                shift
+                start=$(date +%s)
+                printf "R1.5 config command=%s start_epoch=%s\n" "$phase" "$start" >&2
+                rc=0
+                adguardvpn-cli config "$@" || rc=$?
+                end=$(date +%s)
+                printf "R1.5 config command=%s end_epoch=%s elapsed_s=%s exit=%s\n" "$phase" "$end" "$((end - start))" "$rc" >&2
+                observe_config "$phase"
+                return "$rc"
+              }
+              mac=$(cat /sys/class/net/eth0/address 2>/dev/null) || mac=unavailable
+              printf "R1.5 AdGuard eth0 MAC=%s expected=%s HOME=%s\n" "$mac" "$EXPECTED_MAC" "${HOME-unset}" >&2
               mkdir -p /root/.local/share/adguardvpn-cli
-              cp /tmp/adguardvpn-cli.conf /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
-              chmod 600 /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
-              adguardvpn-cli config set-protocol http2 >/dev/null
-              adguardvpn-cli config set-bound-if-override ""
+              cp "$source_config" "$active_config"
+              chmod 600 "$active_config"
+              observe_config copied
+              run_config set-protocol set-protocol "$ADGUARD_PROTOCOL" >/dev/null
+              run_config set-bound-if-override set-bound-if-override "$ADGUARD_BOUND_IF"
             ' | awk '/^[[:space:]]*(Mode|SOCKS port|SOCKS host|Tunnel routing mode|Change system DNS|Protocol|Debug logging|Outbound interface override):/'
-          docker compose -f "$compose_file" exec -d -T adguardvpn_cli /bin/sh -euc '
-              exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
+          docker compose -f "$compose_file" exec -d -T -e ADGUARD_LOCATION=Dallas adguardvpn_cli /bin/sh -euc '
+              exec adguardvpn-cli connect --location "$ADGUARD_LOCATION" --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
             '
           timeout --kill-after=3s 60s docker compose -f "$compose_file" logs --follow --timestamps || [[ $? == 124 ]]
           docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos status
