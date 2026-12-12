@@ -506,24 +506,28 @@ jobs:
           sudo nsenter -t "$warp_pid" -n -- ip -4 route show table main
           sudo nsenter -t "$warp_pid" -n -- ip -4 rule show
 
-      - name: Test isolated AdGuard hot switching (C0-C3)
+      - name: Observe isolated AdGuard first WARP transition (R3-A)
         id: warp_gateway_test
         if: ${{ !cancelled() && steps.warp_gateway_create.outcome == 'success' }}
-        timeout-minutes: 12
+        timeout-minutes: 6
         run: |
           set -euo pipefail
-          # Requirements: one AdGuard container/process, QUIC, Dallas, fixed warp0; WARP OFF/ON/OFF/ON.
+          # Requirements: one AdGuard container/process, QUIC, Dallas, fixed warp0; WARP OFF/ON only; retain R2 C0/C1 trace schedule.
           # Unknowns: QUIC session continuity, stale NAT mappings and actual transition recovery.
           # Risk: unbound sockets may retain the native path; a successful SOCKS trace alone is not evidence of WARP.
           # Preserve R1 IPv4 transit and MTU 1280; do not reset conntrack, counters, or the AdGuard process.
           # Observe native output only; sample gaps and command exits are evidence, not semantic acceptance gates.
-          # Follow-up: inspect IPv6/MTU separately; distinguish QUIC migration from automatic reconnect.
+          # Follow-up: conntrack intervention requires approval; IPv6/MTU are separate variables.
+          # Unknown: Runner conntrack availability; report missing tools without changing packages.
+          # Verify: tuple/reply mapping, bound socket, protocol configuration and recovery timeline.
           warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-gateway)"
           trace_host=www.cloudflare.com
           trace_ip="$(getent ahostsv4 "$trace_host" | awk 'NR == 1 {print $1}')" || trace_ip=""
           adguard_active=0
           warp_logs=""
           adguard_logs=""
+          transition_observer=""
+          observation_dir=""
 
           gateway_ns() { sudo nsenter -t "$warp_pid" -n -- "$@"; }
           adguard_ns() { sudo nsenter -t "$adguard_pid" -n -- "$@"; }
@@ -548,6 +552,18 @@ jobs:
             local rc=$? stop_rc=0
             trap - EXIT
             set +e
+            if [[ -n "$transition_observer" ]]; then
+              kill "$transition_observer" 2>/dev/null || true
+              wait "$transition_observer" 2>/dev/null || true
+            fi
+            if [[ -n "$observation_dir" ]]; then
+              if [[ -f "$observation_dir/transition.log" ]]; then
+                stamp '=== R3-A PARTIAL BUFFERED SNAPSHOTS (original timestamps) ==='
+                cat "$observation_dir/transition.log"
+                rm -f -- "$observation_dir/transition.log"
+              fi
+              rmdir -- "$observation_dir" || true
+            fi
             stop_adguard || stop_rc=$?
             if [[ -n "$warp_logs" ]]; then
               kill "$warp_logs" 2>/dev/null || true
@@ -557,7 +573,7 @@ jobs:
             exit "$rc"
           }
           trap cleanup EXIT
-          timeout --foreground -k 1s 720s docker logs --follow --timestamps warp-gateway &
+          timeout --foreground -k 1s 360s docker logs --follow --timestamps warp-gateway &
           warp_logs=$!
 
           set_warp() {
@@ -609,7 +625,7 @@ jobs:
               cp /tmp/adguardvpn-cli.conf /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
               chmod 600 /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
             '
-            timeout --foreground -k 1s 720s docker logs --follow --timestamps adguard-gateway &
+            timeout --foreground -k 1s 360s docker logs --follow --timestamps adguard-gateway &
             adguard_logs=$!
           }
 
@@ -638,6 +654,62 @@ jobs:
             docker top adguard-gateway -eo pid,ppid,etimes,comm || echo "Process observation exit=$?"
           }
 
+          observe_config() {
+            stamp '=== ADGUARD CONFIG (protocol and bound only) ==='
+            local output rc=0
+            output="$(timeout -k 1s 3s docker exec adguard-gateway adguardvpn-cli config show 2>&1)" || rc=$?
+            echo "Config show exit=$rc"
+            # Do not print unrelated configuration fields or authentication data.
+            printf '%s\n' "$output" | grep -Ei '^[[:space:]]*([^:]*protocol[^:]*|outbound interface override):' || true
+          }
+
+          observe_conntrack() {
+            stamp '=== GATEWAY CONNTRACK source=10.253.0.2 family=ipv4 ==='
+            if command -v conntrack >/dev/null 2>&1; then
+              timeout -k 1s 3s sudo nsenter -t "$warp_pid" -n -- \
+                conntrack -L -f ipv4 -s 10.253.0.2 -o extended || echo "Conntrack observation exit=$?"
+            else
+              echo 'Conntrack CLI unavailable; attempting read-only procfs fallback'
+              timeout -k 1s 3s sudo nsenter -t "$warp_pid" -n -- sh -c '
+                if [ -r /proc/net/nf_conntrack ]; then
+                  awk '\''$0 ~ /(^|[[:space:]])src=10[.]253[.]0[.]2([[:space:]]|$)/ {print}'\'' /proc/net/nf_conntrack
+                else
+                  echo "Conntrack procfs unavailable"
+                fi
+              ' || echo "Conntrack procfs observation exit=$?"
+            fi
+          }
+
+          observe_transition_snapshot() {
+            local target="$1" elapsed="$2"
+            stamp "=== R3-A SNAPSHOT target_s=$target actual_start_s=$elapsed ==="
+            observe_conntrack
+            timeout -k 1s 3s sudo nsenter -t "$adguard_pid" -n -- ss -ntup || echo "Socket observation exit=$?"
+            timeout -k 1s 3s sudo nsenter -t "$warp_pid" -n -- nft list table inet vpn_gateway_test || echo "Counter observation exit=$?"
+            stamp "=== R3-A SNAPSHOT END target_s=$target ==="
+          }
+
+          observe_transition() {
+            local phase_start="$1" target elapsed remaining
+            # Separate, read-only worker: preserve the R2 SOCKS probe cadence and timeout.
+            # Output is buffered locally with UTC timestamps to avoid interleaving snapshots.
+            for ((target=0; target<60; target+=2)); do
+              elapsed=$((SECONDS - phase_start))
+              if (( elapsed >= target + 2 || elapsed >= 60 )); then
+                stamp "=== R3-A SNAPSHOT MISSED target_s=$target actual_s=$elapsed ==="
+                continue
+              fi
+              remaining=$((target - elapsed))
+              if (( remaining > 0 )); then sleep "$remaining"; fi
+              elapsed=$((SECONDS - phase_start))
+              if (( elapsed >= target + 2 || elapsed >= 60 )); then
+                stamp "=== R3-A SNAPSHOT MISSED target_s=$target actual_s=$elapsed ==="
+                continue
+              fi
+              observe_transition_snapshot "$target" "$elapsed"
+            done
+          }
+
           observe_sample() {
             local phase="$1" target="$2" elapsed="$3" rc=0
             stamp "=== $phase SAMPLE target_s=$target actual_start_s=$elapsed ==="
@@ -659,10 +731,20 @@ jobs:
 
           observe_phase() {
             local phase="$1" command="$2" duration="$3" phase_start target elapsed remaining
+            if [[ "$phase" == C1 ]]; then
+              stamp '=== R3-A PRE-SWITCH BASELINE ==='
+              observe_config
+              observe_transition_snapshot pre-switch 0
+              observation_dir="$(mktemp -d "$RUNNER_TEMP/warp-r3a.XXXXXXXX")"
+            fi
             phase_start=$SECONDS
             stamp "=== PHASE $phase requested_warp=$command duration_s=$duration ==="
             stamp "=== $phase COUNTERS BEFORE SWITCH ==="
             counters || echo "Counter observation exit=$?"
+            if [[ "$phase" == C1 ]]; then
+              (trap - EXIT; umask 077; observe_transition "$phase_start") > "$observation_dir/transition.log" 2>&1 &
+              transition_observer=$!
+            fi
             if [[ "$command" != hold-off ]]; then
               set_warp "$command"
             fi
@@ -686,6 +768,18 @@ jobs:
             observe_identity
             observe_routes || echo "Route observation exit=$?"
             stamp "=== END $phase actual_duration_s=$((SECONDS - phase_start)) ==="
+            if [[ "$phase" == C1 ]]; then
+              observe_config
+              observe_transition_snapshot post-switch "$((SECONDS - phase_start))"
+              wait "$transition_observer" || echo "Transition observer exit=$?"
+              transition_observer=""
+              stamp '=== R3-A BUFFERED TRANSITION SNAPSHOTS (original timestamps) ==='
+              cat "$observation_dir/transition.log"
+              stamp '=== R3-A BUFFERED TRANSITION SNAPSHOTS END ==='
+              rm -f -- "$observation_dir/transition.log"
+              rmdir -- "$observation_dir"
+              observation_dir=""
+            fi
           }
 
           # WARP is disconnected by the preceding gateway setup. One cold start;
@@ -702,10 +796,8 @@ jobs:
           '
           observe_phase C0 hold-off 60
           observe_phase C1 connect 60
-          observe_phase C2 disconnect 60
-          observe_phase C3 connect 300
           stop_adguard
-          stamp '=== ISOLATED GATEWAY HOT SWITCH COMPLETE (OBSERVATIONS ONLY) ==='
+          stamp '=== R3-A FIRST WARP TRANSITION COMPLETE (OBSERVATIONS ONLY) ==='
 
       - name: Remove isolated gateway test containers
         if: ${{ always() && steps.warp_gateway_create.outcome != 'skipped' && steps.warp_gateway_create.outcome != '' }}
