@@ -29,7 +29,7 @@ RUN mkdir -p /opt/maapicli \
 # Retain the tagged upstream assets and Agent without launching game tasks.
 RUN git clone --depth 1 --branch "${MAAFGO_VERSION}" --filter=blob:none --sparse \
         https://github.com/xlxyvergil/MaaFgo.git /opt/maafgo \
-    && git -C /opt/maafgo sparse-checkout set assets agent \
+    && git -C /opt/maafgo sparse-checkout set assets agent tools \
     && git -C /opt/maafgo rev-parse HEAD \
     && find /opt/maapicli/bin -mindepth 1 -maxdepth 1 ! -name interface.json \
         -exec cp -a -t /opt/maafgo/assets {} +

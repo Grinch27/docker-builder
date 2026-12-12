@@ -30,6 +30,69 @@ def load_resources():
                 raise RuntimeError(f"Bundle load failed: {relative}")
 
 
+def preview_interface():
+    # Reuse only platform-neutral helpers from upstream's preparation tool.
+    # This is a CLI parser experiment, not a runnable Linux task profile.
+    root = Path("/opt/maafgo")
+    assets = root / "assets"
+    sys.path.insert(0, str(root / "tools"))
+    from prepare_android import adapt_scan_select, load_interface, option_refs
+
+    data = load_interface(assets)
+    removed = {
+        "启动bbc",
+        "关闭bbc",
+        "BBC 配置转 Chaldea 本地队伍",
+        "__MXU_KILLPROC__",
+    }
+    data["task"] = [task for task in data["task"] if task["name"] not in removed]
+    for preset in data.get("preset", []):
+        preset["task"] = [
+            task for task in preset["task"] if task["name"] not in removed
+        ]
+
+    options = data["option"]
+    for option in options.values():
+        cases = option.get("cases", [])
+        if {"bbc", "native"} <= {case["name"] for case in cases}:
+            option["cases"] = [case for case in cases if case["name"] == "native"]
+            option.pop("default", None)
+            option["default_case"] = "native"
+
+    pending = list(option_refs({key: value for key, value in data.items()
+                                if key != "option"}))
+    pending.extend(data.get("global_option", []))
+    used = set()
+    while pending:
+        name = pending.pop()
+        if name not in used:
+            used.add(name)
+            pending.extend(option_refs(options[name]))
+
+    data["option"] = {name: option for name, option in options.items()
+                      if name in used}
+    for name, option in data["option"].items():
+        if option.get("type") == "scan_select":
+            adapt_scan_select(name, option, assets)
+            print("Converted scan_select:", name)
+        if option.get("type", "select") in ("select", "switch", "checkbox"):
+            if "default" in option:
+                option.setdefault("default_case", option.pop("default"))
+
+    print("PI preview tasks:", len(data["task"]),
+          "options:", len(data["option"]))
+    print("Excluded BBC/MXU tasks:", sorted(removed))
+    interface = assets / "interface.json"
+    original = interface.read_bytes()
+    try:
+        interface.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                             encoding="utf-8")
+        subprocess.run([str(assets / "MaaPiCli")], stdin=subprocess.DEVNULL,
+                       timeout=30, check=True)
+    finally:
+        interface.write_bytes(original)
+
+
 def run_server(identifier):
     from maa.agent.agent_server import AgentServer
     from maa.custom_action import CustomAction
@@ -94,11 +157,13 @@ def probe_ipc():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("resources", "ipc", "server"))
+    parser.add_argument("mode", choices=("resources", "ipc", "server", "interface"))
     parser.add_argument("identifier", nargs="?")
     args = parser.parse_args()
     if args.mode == "resources":
         load_resources()
+    elif args.mode == "interface":
+        preview_interface()
     elif args.mode == "ipc":
         probe_ipc()
     else:

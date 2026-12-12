@@ -93,11 +93,11 @@ jobs:
           docker exec "$container" cat /opt/maapicli/maafw-version.txt
           docker exec -i "$container" timeout 30s /opt/maapicli/bin/MaaPiCli </dev/null
 
-      - name: Load MaaFgo PI V2
+      - name: Load MaaFgo PI V2 Linux preview
         id: maafgo_interface
         if: ${{ !cancelled() && steps.maapicli_test.outcome == 'success' }}
         run: |
-          docker exec -i "$container" timeout 30s /opt/maafgo/assets/MaaPiCli </dev/null
+          docker exec "$container" timeout 60s python /app/r3_probe.py interface
 
       - name: Load MaaFgo resource bundles
         id: maafgo_resources
