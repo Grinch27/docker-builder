@@ -1379,6 +1379,7 @@ jobs:
             echo "::group::Native $mode"
             docker run --detach --name "$name" --platform linux/amd64 --network host \
               --cap-drop ALL --security-opt no-new-privileges:true \
+              --env DEBUG=1 \
               --mount "type=bind,src=$r7/$mode.toml,dst=/etc/dnscrypt-proxy/dnscrypt-proxy.toml,readonly" \
               "$image" --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
             ready=0
