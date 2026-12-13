@@ -1501,7 +1501,7 @@ jobs:
           test "$ready" = 1
           # Readiness uses example.com; neither target name has been warmed locally.
           positive=example.net.
-          negative="r8-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.example.com."
+          negative="r8-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.invalid."
           observe() {
             local phase="$1" kind="$2" domain="$3"
             echo "::group::Cache $phase $kind"
