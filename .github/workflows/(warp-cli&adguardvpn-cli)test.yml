@@ -594,7 +594,7 @@ jobs:
           # Verify: actual image help and PTY behavior, and Python TOTP via Compose secret.
           umask 077
           compose_file="$RUNNER_TEMP/adguard-config-generator-r16-probe.yml"
-          export R16_TOTP_VECTOR=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ
+          printf '%s' GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ > "$RUNNER_TEMP/r16-rfc6238-seed"
           cat > "$compose_file" <<'COMPOSE'
           name: adguard-config-r16-probe
           services:
@@ -664,7 +664,7 @@ jobs:
                   fi
           secrets:
             rfc6238_seed:
-              environment: R16_TOTP_VECTOR
+              file: "${RUNNER_TEMP}/r16-rfc6238-seed"
           # ========== EOD ==========
           COMPOSE
           cleanup() {
