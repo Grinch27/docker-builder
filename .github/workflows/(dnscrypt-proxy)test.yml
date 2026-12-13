@@ -1652,3 +1652,115 @@ jobs:
           assert sum(e[3] == 'AAAA' for e in business) >= 2, 'Missing successful Google AAAA queries'
           print('Quad9-only bootstrap: PASS (cold start, native IP cache, DNS UDP/TCP A/AAAA 4/4; no system fallback observed)')
           PY
+
+      - name: (R9-B) Google DoH bootstrap failover to Quad9
+        id: dnscrypt-proxy_bootstrap_failover
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_bootstrap_quad9_cold.outcome == 'success' }}
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          # Requirement: cold-start failover from an unused loopback port to Quad9.
+          # Unknown: Runner failure latency and errno; do not assume a 5s timeout.
+          # Risk: occupied ports or system DNS fallback invalidate the experiment.
+          # Verification: three UDP failures, exhaustion, alternate success, cache and DNS.
+          # Scope: no service disruption, firewall changes or extra privileges.
+          source "$config_dir/test-functions.sh"
+          r9="$config_dir/r9-b"
+          mkdir -p "$r9"
+          port=15492
+          unavailable=15499
+          name=dnscrypt-r9-b-quad9
+          for candidate_port in "$port" "$unavailable"; do
+            sockets="$(ss -H -a -n -t -u "sport = :$candidate_port")"
+            if [[ -n "$sockets" ]]; then
+              printf '%s\n' "$sockets"
+              echo "::error::R9-B port $candidate_port already in use"
+              exit 1
+            fi
+          done
+          echo "R9-B precondition: no sockets on ports $port and $unavailable"
+          upstream=dnscrypt-r3-bootstrap_quad9
+          python3 - "$config_dir/ecs.toml" "$r9/quad9.toml" "$port" "$unavailable" <<'PY'
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          base = Path(sys.argv[1]).read_text()
+          original = tomllib.loads(base)
+          port = int(sys.argv[3])
+          bootstrap_servers = [f'127.0.0.1:{int(sys.argv[4])}', '127.0.0.1:15331']
+          assert not original['force_tcp']
+          assert original['server_names'] == ['google-doh']
+          assert original['bootstrap_resolvers'] == ['127.0.0.1:15332', '127.0.0.1:15331']
+          assert original['ignore_system_dns'] and not original['cache']
+          assert not original['http3'] and 'edns_client_subnet' not in original
+          updates = {
+              'listen_addresses': repr([f'127.0.0.1:{port}']),
+              'bootstrap_resolvers': repr(bootstrap_servers),
+              'log_level': '0',
+          }
+          lines = base.splitlines(keepends=True)
+          for key, value in updates.items():
+              indexes = [i for i, line in enumerate(lines) if line.startswith(key + ' = ')]
+              assert len(indexes) == 1, key
+              lines[indexes[0]] = f'{key} = {value}\n'
+          candidate = ''.join(lines)
+          expected = dict(original, listen_addresses=[f'127.0.0.1:{port}'],
+                          bootstrap_resolvers=bootstrap_servers, log_level=0)
+          assert tomllib.loads(candidate) == expected
+          Path(sys.argv[2]).write_text(candidate)
+          PY
+          docker exec "$upstream" cat /tmp/query.log > "$r9/quad9.before"
+          docker run --detach --name "$name" --platform linux/amd64 --network host \
+            --cap-drop ALL --security-opt no-new-privileges:true --env DEBUG=1 \
+            --mount "type=bind,src=$r9/quad9.toml,dst=/etc/dnscrypt-proxy/dnscrypt-proxy.toml,readonly" \
+            "$image" --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+          result=0
+          verify_instance r9-b-quad9 "$port" "$name" || result=$?
+          docker logs --timestamps "$name" > "$r9/native.log" 2>&1
+          docker exec "$upstream" cat /tmp/query.log > "$r9/quad9.after"
+          docker exec "$name" cat /tmp/query.log > "$r9/business.log"
+          cat "$r9/native.log" "$r9/business.log"
+          test "$result" = 0
+          python3 - "$r9" "$unavailable" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          before = (root / 'quad9.before').read_bytes()
+          after = (root / 'quad9.after').read_bytes()
+          assert after.startswith(before), 'Quad9 query log was truncated or replaced'
+          delta = after[len(before):].decode()
+          print(delta, end='')
+
+          def entries(log):
+              for line in log.splitlines():
+                  fields = line.split('\t')
+                  if len(fields) == 8:
+                      yield [field.strip('"') for field in fields]
+
+          observed = [e for e in entries(delta)
+                      if e[2].rstrip('.').lower() == 'dns.google' and e[3] == 'A'
+                      and e[4] == 'PASS' and e[6].startswith('quad9-')]
+          assert observed, 'No new successful Quad9 A query for dns.google'
+          native = (root / 'native.log').read_text()
+          primary = re.escape(f'127.0.0.1:{int(sys.argv[2])}')
+          bootstrap = re.search(r'Resolving server host \[dns\.google\] using bootstrap resolvers over udp', native)
+          attempts = list(re.finditer(r'Resolver attempt (\d+) failed for \[dns\.google\] using \[' + primary + r'\] \(udp\):', native))
+          exhausted = re.search(r'Unable to resolve \[dns\.google\] using resolver \[' + primary + r'\] \(udp\):', native)
+          alternate = re.search(r'Resolution succeeded with resolver udp\[127\.0\.0\.1:15331\]', native)
+          assert [m.group(1) for m in attempts] == ['1', '2', '3'], 'Missing ordered primary retries'
+          assert bootstrap and exhausted and alternate, 'Missing native failover evidence'
+          cached = re.search(r'\[dns\.google\] cached (?:IP \[|\d+ IP addresses \(first: )', native)
+          assert cached and bootstrap.start() < attempts[0].start() < attempts[1].start() < attempts[2].start() < exhausted.start() < alternate.start() < cached.start(), 'Unexpected failover order'
+          assert 'IP address not found in the cache' in native[:bootstrap.start()], 'Missing cold-start cache miss'
+          assert not re.search(r'Resolving server host \[dns\.google\] using bootstrap resolvers over tcp', native), 'Unexpected TCP fallback'
+          assert 'Trying with the system resolver as a last resort' not in native, 'System DNS fallback observed'
+          business = [e for e in entries((root / 'business.log').read_text())
+                      if e[2].rstrip('.').lower() == 'example.com'
+                      and e[4] == 'PASS' and e[6] == 'google-doh']
+          assert sum(e[3] == 'A' for e in business) >= 2, 'Missing successful Google A queries'
+          assert sum(e[3] == 'AAAA' for e in business) >= 2, 'Missing successful Google AAAA queries'
+          print('Bootstrap failover: PASS (three primary UDP failures, Quad9 selected, native IP cache, DNS UDP/TCP A/AAAA 4/4; no system fallback observed)')
+          PY
