@@ -1764,3 +1764,154 @@ jobs:
           assert sum(e[3] == 'AAAA' for e in business) >= 2, 'Missing successful Google AAAA queries'
           print('Bootstrap failover: PASS (three primary UDP failures, Quad9 selected, native IP cache, DNS UDP/TCP A/AAAA 4/4; no system fallback observed)')
           PY
+
+      - name: (R9-C) Native bootstrap resolver reordering
+        id: dnscrypt-proxy_bootstrap_reorder
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_bootstrap_failover.outcome == 'success' }}
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          # Requirement: prove reordered bootstrap use across two cold hostnames.
+          # Unknown: public Source availability and timing on the hosted Runner.
+          # Risk: unrelated Quad9 queries or alternate resolution paths obscure attribution.
+          # Verification: signed Source load, ordered retries, second cold lookup and DNS.
+          # Scope: one isolated container; no upstream changes or additional privileges.
+          source "$config_dir/test-functions.sh"
+          r9="$config_dir/r9-c"
+          mkdir -p "$r9"
+          port=15493
+          unavailable=15499
+          name=dnscrypt-r9-c-quad9
+          for candidate_port in "$port" "$unavailable"; do
+            sockets="$(ss -H -a -n -t -u "sport = :$candidate_port")"
+            if [[ -n "$sockets" ]]; then
+              printf '%s\n' "$sockets"
+              echo "::error::R9-C port $candidate_port already in use"
+              exit 1
+            fi
+          done
+          echo "R9-C precondition: no sockets on ports $port and $unavailable"
+          upstream=dnscrypt-r3-bootstrap_quad9
+          python3 - "$config_dir/ecs.toml" "$r9/quad9.toml" "$port" "$unavailable" <<'PY'
+          import base64
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          base = Path(sys.argv[1]).read_text()
+          original = tomllib.loads(base)
+          port = int(sys.argv[3])
+          bootstrap_servers = [f'127.0.0.1:{int(sys.argv[4])}', '127.0.0.1:15331']
+          assert original['server_names'] == ['google-doh']
+          assert original['bootstrap_resolvers'] == ['127.0.0.1:15332', '127.0.0.1:15331']
+          assert original['ignore_system_dns'] and not original['cache']
+          assert not original['force_tcp'] and not original['http3']
+          assert 'edns_client_subnet' not in original and 'sources' not in original
+          stamp = original['static']['google-doh']['stamp']
+          raw = base64.urlsafe_b64decode(stamp[7:] + '=' * (-len(stamp[7:]) % 4))
+          assert stamp.startswith('sdns://') and raw == (
+              b'\x02' + bytes(8) + b'\x00\x00\x0adns.google\x0a/dns-query'
+          ), 'Expected domain-only Google DoH stamp'
+          updates = {
+              'listen_addresses': repr([f'127.0.0.1:{port}']),
+              'bootstrap_resolvers': repr(bootstrap_servers),
+              'log_level': '0',
+          }
+          lines = base.splitlines(keepends=True)
+          for key, value in updates.items():
+              indexes = [i for i, line in enumerate(lines) if line.startswith(key + ' = ')]
+              assert len(indexes) == 1, key
+              lines[indexes[0]] = f'{key} = {value}\n'
+          source = {
+              'urls': ['https://raw.githubusercontent.com/DNSCrypt/dnscrypt-resolvers/master/v3/public-resolvers.md'],
+              'cache_file': '/tmp/r9c-public-resolvers.md',
+              'minisign_key': 'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3',
+              'refresh_delay': 72,
+              'prefix': 'r9c-',
+          }
+          candidate = ''.join(lines).rstrip('\n') + '\n\n[sources.r9c]\n'
+          candidate += ''.join(f'{key} = {value!r}\n' for key, value in source.items())
+          expected = dict(original, listen_addresses=[f'127.0.0.1:{port}'],
+                          bootstrap_resolvers=bootstrap_servers, log_level=0,
+                          sources={'r9c': source})
+          assert tomllib.loads(candidate) == expected
+          Path(sys.argv[2]).write_text(candidate)
+          PY
+          docker exec "$upstream" cat /tmp/query.log > "$r9/quad9.before"
+          docker run --detach --name "$name" --platform linux/amd64 --network host \
+            --cap-drop ALL --security-opt no-new-privileges:true --env DEBUG=1 \
+            --mount "type=bind,src=$r9/quad9.toml,dst=/etc/dnscrypt-proxy/dnscrypt-proxy.toml,readonly" \
+            "$image" --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+          result=0
+          verify_instance r9-c-quad9 "$port" "$name" || result=$?
+          docker logs --timestamps "$name" > "$r9/native.log" 2>&1
+          docker exec "$upstream" cat /tmp/query.log > "$r9/quad9.after"
+          docker exec "$name" cat /tmp/query.log > "$r9/business.log"
+          cat "$r9/native.log" "$r9/business.log"
+          test "$result" = 0
+          python3 - "$r9" "$unavailable" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          before = (root / 'quad9.before').read_bytes()
+          after = (root / 'quad9.after').read_bytes()
+          assert after.startswith(before), 'Quad9 query log was truncated or replaced'
+          delta = after[len(before):].decode()
+          print(delta, end='')
+
+          def entries(log):
+              for line in log.splitlines():
+                  fields = line.split('\t')
+                  if len(fields) == 8:
+                      yield [field.strip('"') for field in fields]
+
+          hosts = ('raw.githubusercontent.com', 'dns.google')
+          observed = [e[2].rstrip('.').lower() for e in entries(delta)
+                      if e[3] == 'A' and e[4] == 'PASS' and e[6].startswith('quad9-')
+                      and e[2].rstrip('.').lower() in hosts]
+          assert observed == list(hosts), f'Ambiguous Quad9 A query sequence: {observed}'
+          native = (root / 'native.log').read_text()
+          primary = re.escape(f'127.0.0.1:{int(sys.argv[2])}')
+
+          def unique(pattern):
+              matches = list(re.finditer(pattern, native))
+              assert len(matches) == 1, f'Expected one native event: {pattern}'
+              return matches[0].start()
+
+          def cold(host):
+              return unique(r'\[' + re.escape(host) + r'\] IP address not found in the cache')
+
+          def cached(host):
+              return unique(r'\[' + re.escape(host) + r'\] cached (?:IP \[|\d+ IP addresses \(first: )')
+
+          boot = list(re.finditer(r'Resolving server host \[([^\]]+)\] using bootstrap resolvers over (udp|tcp)', native))
+          assert [m.groups() for m in boot] == [(host, 'udp') for host in hosts], 'Unexpected bootstrap path'
+          attempts = list(re.finditer(r'Resolver attempt (\d+) failed for \[([^\]]+)\] using \[([^\]]+)\] \((udp|tcp)\):', native))
+          assert [m.groups() for m in attempts] == [
+              (str(i), hosts[0], f'127.0.0.1:{int(sys.argv[2])}', 'udp') for i in range(1, 4)
+          ], 'Unexpected resolver attempts'
+          exhausted = unique(r'Unable to resolve \[raw\.githubusercontent\.com\] using resolver \[' + primary + r'\] \(udp\):')
+          assert len(re.findall(r'Unable to resolve \[', native)) == 1, 'Unexpected resolver exhaustion'
+          alternate = unique(r'Resolution succeeded with resolver udp\[127\.0\.0\.1:15331\]')
+          assert len(re.findall(r'Resolution succeeded with resolver ', native)) == 1, 'Unexpected second alternate selection'
+          missing = unique(r'Source \[r9c\] cache file \[/tmp/r9c-public-resolvers\.md\] not present')
+          loading = unique(r'Source \[r9c\] loading from URL \[https://raw\.githubusercontent\.com/DNSCrypt/dnscrypt-resolvers/master/v3/public-resolvers\.md\]')
+          loaded = unique(r'Source \[r9c\] loaded')
+          tls = unique(r'\[google-doh\] TLS version: [0-9a-fA-F]+ - Protocol: h2 - Cipher suite:')
+          ok = unique(r'\[google-doh\] OK \(DoH\)')
+          order = [missing, loading, cold(hosts[0]), boot[0].start(),
+                   *(m.start() for m in attempts), exhausted, alternate, cached(hosts[0]),
+                   loaded, cold(hosts[1]), boot[1].start(), cached(hosts[1]), tls, ok]
+          assert all(a < b for a, b in zip(order, order[1:])), 'Unexpected Source-to-DoH event order'
+          for host, event in zip(hosts, boot):
+              assert 'dnscrypt-proxy service is not usable yet' in native[cold(host):event.start()], 'Internal resolver readiness not established'
+          assert 'Trying with the system resolver as a last resort' not in native, 'System DNS fallback observed'
+          business = [e for e in entries((root / 'business.log').read_text())
+                      if e[2].rstrip('.').lower() == 'example.com'
+                      and e[4] == 'PASS' and e[6] == 'google-doh']
+          assert sum(e[3] == 'A' for e in business) >= 2, 'Missing successful Google A queries'
+          assert sum(e[3] == 'AAAA' for e in business) >= 2, 'Missing successful Google AAAA queries'
+          print('Bootstrap reordering: PASS (signed Source, first cold lookup failover, second cold lookup via Quad9, DNS UDP/TCP A/AAAA 4/4; no system fallback observed)')
+          PY
