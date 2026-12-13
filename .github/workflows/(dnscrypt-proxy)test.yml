@@ -1044,3 +1044,234 @@ jobs:
               raise SystemExit('ECS result inconclusive or mismatched; inspect native/direct evidence')
           print('ECS echo comparison passed; no claim of CDN optimization or Dallas routing.')
           PY
+
+      - name: (R6.0) Prepare IPv6 experiment
+        id: dnscrypt-proxy_ipv6_prepare
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_ecs_compare.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          # Requirements: separate local IPv6, public IPv6 transport and IPv6 ECS.
+          # Unknowns: hosted IPv6 routing, provider reachability, ECS echo behavior.
+          # Risk: disclose only a derived runner prefix, never a full source IPv6 in logs.
+          # Verification: pinned public endpoints, TLS validation and independent availability flags.
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          r6="$config_dir/r6"
+          mkdir -p "$r6"
+          echo "r6=$r6" >> "$GITHUB_ENV"
+          if ip -6 route get 2001:4860:4860::8888 >/dev/null 2>&1; then
+            echo 'IPv6 route to Google: available'
+          else
+            echo 'IPv6 route to Google: unavailable'
+          fi
+          # Check actual HTTPS, not just interface addresses or an AAAA response.
+          google6=0
+          if curl --disable -6 --noproxy '*' --proto '=https' --fail --silent --show-error \
+            --resolve 'dns.google:443:[2001:4860:4860::8888]' --connect-timeout 5 --max-time 12 \
+            --get --data-urlencode 'name=example.com.' --data-urlencode 'type=A' \
+            https://dns.google/resolve > "$r6/google6.json"; then
+            python3 - "$r6/google6.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          response = json.loads(Path(sys.argv[1]).read_text())
+          assert response['Status'] == 0 and any(a['type'] == 1 for a in response.get('Answer', []))
+          PY
+            google6=1
+          fi
+          echo "Google IPv6 HTTPS: $google6"
+          # Independent IPv6-only echo; unavailable service does not prove IPv6 is disabled.
+          public6=''
+          if public6=$(curl --disable -6 --noproxy '*' --proto '=https' --fail --silent --show-error \
+            --connect-timeout 5 --max-time 12 https://api6.ipify.org); then
+            :
+          else
+            public6=''
+          fi
+          python3 - "$config_dir" "$public6" "$google6" <<'PY'
+          import base64
+          import ipaddress
+          import json
+          import socket
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          out = root / 'r6'
+          subnet = ''
+          if sys.argv[2]:
+              addr = ipaddress.IPv6Address(sys.argv[2].strip())
+              if (not addr.is_global or addr.is_multicast or addr.is_reserved
+                      or addr.ipv4_mapped is not None or addr.scope_id is not None
+                      or addr not in ipaddress.IPv6Network('2000::/3')):
+                  raise ValueError('Echo did not return a public IPv6 unicast address')
+              subnet = str(ipaddress.ip_network(f'{addr}/56', strict=False))
+          try:
+              with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as tcp:
+                  tcp.bind(('::1', 0))
+              with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as udp:
+                  udp.bind(('::1', 0))
+              loopback = True
+          except OSError:
+              loopback = False
+
+          def stamp(address):
+              def lp(value):
+                  raw = value.encode('ascii')
+                  return bytes([len(raw)]) + raw
+              data = b'\x02' + bytes(8) + lp(address) + b'\x00' + lp('dns.google') + lp('/dns-query')
+              return 'sdns://' + base64.urlsafe_b64encode(data).decode().rstrip('=')
+
+          base = (root / 'ecs.toml').read_text()
+          baseline = tomllib.loads(base)
+          assert baseline['server_names'] == ['google-doh'] and baseline['cache'] is False
+          assert 'edns_client_subnet' not in baseline
+          configs = [('local', 15461, False, ''), ('transport', 15462, True, '')]
+          if subnet:
+              configs.append(('ecs56', 15463, False, subnet))
+          for mode, port, v6, ecs in configs:
+              listeners = [f'127.0.0.1:{port}']
+              if mode == 'local' and loopback:
+                  listeners.append(f'[::1]:{port}')
+              address = '[2001:4860:4860::8888]' if v6 else '8.8.8.8'
+              updates = {'listen_addresses': repr(listeners), 'ipv4_servers': str(not v6).lower(),
+                         'ipv6_servers': str(v6).lower(), 'stamp': repr(stamp(address))}
+              lines = base.splitlines(keepends=True)
+              for key, value in updates.items():
+                  matches = [i for i, line in enumerate(lines) if line.startswith(key + ' = ')]
+                  assert len(matches) == 1, key
+                  lines[matches[0]] = f'{key} = {value}\n'
+              config = ''.join(lines)
+              if ecs:
+                  config = f'edns_client_subnet = {[ecs]!r}\n' + config
+              parsed = tomllib.loads(config)
+              assert parsed['listen_addresses'] == listeners and parsed['ipv6_servers'] == v6
+              assert parsed['static']['google-doh']['stamp'] == stamp(address)
+              assert parsed.get('edns_client_subnet', []) == ([ecs] if ecs else [])
+              (out / f'{mode}.toml').write_text(config)
+          flags = {'loopback': loopback, 'google6': sys.argv[3] == '1', 'ecs56': subnet}
+          (out / 'availability.json').write_text(json.dumps(flags))
+          print(f'IPv6 loopback: {loopback}; Google IPv6 HTTPS: {flags["google6"]}; public /56 available: {bool(subnet)}')
+          PY
+          unset public6
+          cat > "$r6/functions.sh" <<'BASH'
+          available() {
+            python3 - "$r6/availability.json" "$1" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1]) as f:
+              sys.exit(0 if json.load(f)[sys.argv[2]] else 1)
+          PY
+          }
+          start_r6() {
+            local mode="$1" port="$2" name="dnscrypt-r6-$1" deadline
+            docker run --detach --name "$name" --platform linux/amd64 --network host \
+              --cap-drop ALL --security-opt no-new-privileges:true \
+              --mount "type=bind,src=$r6/$mode.toml,dst=/etc/dnscrypt-proxy/dnscrypt-proxy.toml,readonly" \
+              "$image" --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+            deadline=$((SECONDS + 65))
+            while (( SECONDS < deadline )); do
+              if query "$port" A +notcp >/dev/null 2>&1; then
+                docker logs --timestamps "$name"
+                return 0
+              fi
+              [[ "$(docker inspect -f '{{.State.Running}}' "$name")" == true ]] || break
+              sleep 2
+            done
+            docker logs --timestamps "$name"
+            return 1
+          }
+          BASH
+
+      - name: (R6.1) IPv6 client and Google DoH transport
+        id: dnscrypt-proxy_ipv6_transport
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_ipv6_prepare.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          source "$config_dir/test-functions.sh"
+          source "$r6/functions.sh"
+          if available loopback; then
+            start_r6 local 15461
+            for transport in +notcp +tcp; do
+              for type in A AAAA; do
+                reply="$(dig -6 @::1 -p 15461 example.com "$type" "$transport" +time=3 +tries=1 +noall +comments +answer)"
+                printf '%s\n' "$reply"
+                grep -q 'status: NOERROR' <<< "$reply"
+                awk -v type="$type" '$4 == type {found=1} END {exit !found}' <<< "$reply"
+              done
+            done
+            echo 'IPv6 local client: PASS (IPv4 upstream fixed)'
+          else
+            echo 'IPv6 local client: SKIP (loopback unavailable)'
+          fi
+          if available google6; then
+            start_r6 transport 15462
+            for transport in +notcp +tcp; do
+              for type in A AAAA; do
+                query 15462 "$type" "$transport"
+              done
+            done
+            # Fixed IPv6 stamp rules out normal IPv4 fallback; observe matching process socket too.
+            pid="$(docker inspect --format '{{.State.Pid}}' dnscrypt-r6-transport)"
+            if sudo ss -Htnp6 state established | awk -v pid="$pid" '
+              index($0, "pid=" pid ",") && index($0, "[2001:4860:4860::8888]:443") {found=1}
+              END {exit !found}'; then
+              echo 'Google IPv6 transport: PASS (matching IPv6 TCP socket observed)'
+            else
+              echo 'Google IPv6 transport: DNS success with fixed IPv6 stamp; live socket not observed'
+            fi
+          else
+            echo 'Google IPv6 transport: SKIP (direct IPv6 HTTPS unavailable)'
+          fi
+
+      - name: (R6.2) Google IPv6 ECS over IPv4 DoH
+        id: dnscrypt-proxy_ipv6_ecs
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_ipv6_prepare.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          source "$config_dir/test-functions.sh"
+          source "$r6/functions.sh"
+          if ! available ecs56; then
+            echo 'IPv6 ECS: SKIP (no confirmed public IPv6 prefix)'
+            exit 0
+          fi
+          start_r6 ecs56 15463
+          docker logs dnscrypt-r6-ecs56 2>&1 | grep -F 'ECS plugin enabled'
+          subnet="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ecs56"])' "$r6/availability.json")"
+          domain=o-o.myaddr.l.google.com.
+          dig -4 @127.0.0.1 -p 15463 "$domain" TXT +noedns \
+            +time=5 +tries=1 +noall +comments +answer | tee "$r6/native.txt"
+          docker exec dnscrypt-r6-ecs56 cat /tmp/query.log | awk -F '\t' '
+            {sub(/\.$/, "", $3)}
+            $3 == "o-o.myaddr.l.google.com" && $4 == "TXT" && $5 == "PASS" && $7 == "google-doh" {print; found=1}
+            END {exit !found}'
+          curl --disable -4 --noproxy '*' --proto '=https' --fail --silent --show-error \
+            --resolve 'dns.google:443:8.8.8.8' --connect-timeout 5 --max-time 15 --get \
+            --data-urlencode "name=$domain" --data-urlencode 'type=TXT' \
+            --data-urlencode "edns_client_subnet=$subnet" https://dns.google/resolve > "$r6/direct.json"
+          python3 - "$r6" "$subnet" <<'PY'
+          import ipaddress
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          expected = ipaddress.IPv6Network(sys.argv[2])
+          native = (root / 'native.txt').read_text()
+          direct = json.loads((root / 'direct.json').read_text())
+          answers = [a['data'] for a in direct.get('Answer', []) if a['type'] == 16]
+          if 'status: NOERROR' not in native or not re.search(r'\sIN\s+TXT\s', native) or direct['Status'] != 0 or not answers:
+              raise ValueError('Missing successful TXT response')
+          def echo(text):
+              return {ipaddress.ip_network(v, strict=False) for v in re.findall(r'edns0-client-subnet\s+([0-9a-fA-F:.]+/\d+)', text, re.I)}
+          proxy, control = echo(native), echo('\n'.join(answers))
+          print(f'Expected: {expected}; native: {sorted(map(str, proxy))}; direct: {sorted(map(str, control))}')
+          if proxy == control == {expected}:
+              print('IPv6 ECS: MATCH (/56 echoed over IPv4 DoH)')
+          else:
+              print('IPv6 ECS: INCONCLUSIVE (no exact /56 agreement; inspect upstream behavior)')
+          PY
