@@ -70,6 +70,25 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Runner hardware
+        id: runner_hardware
+        if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
+        env:
+          RESOLVED_RUNNER: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+        run: |
+          set -euo pipefail
+          printf 'Runner label: %s\nImageOS: %s\nImageVersion: %s\n' \
+            "$RESOLVED_RUNNER" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          cat /etc/os-release
+          uname -a
+          lscpu
+          nproc
+          free -h
+          df -h
+          docker version
+          docker buildx version
+          docker compose version
+
       - name: (R0) Build DNSCrypt Proxy image
         id: dnscrypt-proxy_build
         if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
@@ -617,7 +636,7 @@ jobs:
           try:
               print(socket.getaddrinfo(sys.argv[1], None, socket.AF_UNSPEC))
           except socket.gaierror as exc:
-              if exc.errno != socket.EAI_NONAME:
+              if exc.errno not in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", -5)):
                   raise
               print('NXDOMAIN/no address:', sys.argv[1])
           PY
