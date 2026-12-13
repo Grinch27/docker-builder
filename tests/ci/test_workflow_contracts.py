@@ -227,6 +227,8 @@ def validate_openwrt_contract(root):
     assert "github.repository == 'Grinch27/docker-builder'" in workflow
     assert "github.ref == 'refs/heads/main'" in workflow
     assert "actions/checkout@main" in workflow
+    step_ids = re.findall(r"^        id: [^\n]+$", workflow, re.MULTILINE)
+    assert len(re.findall(r"^        timeout-minutes: 1$", workflow, re.MULTILINE)) == len(step_ids)
     assert not re.search(r"\b(?:docker\s+(?:login|push)|gh\s+release|git\s+push)\b", workflow)
     for retired in ("--privileged", "--network host", "--cap-add SYS_ADMIN", "--cap-add SYS_TIME",
                     "--publish", "/var/run/docker.sock", "test-runtime.sh", "setup-container-ci.sh",
@@ -283,16 +285,18 @@ def validate_openwrt_contract(root):
     assert "cat /proc/1/comm" in standalone
     assert "nslookup localhost 127.0.0.1" in localdns
     assert "X-LuCI-Login-Required:" in luci
-    assert create.count("--internal --subnet 192.168.1.0/24") == 1
+    assert create.count('--internal --subnet "$LAN_SUBNET"') == 1
+    assert create.count('--env-file "$RUNNER_TEMP/openwrt-network.env"') == 3
+    assert 'cat "$RUNNER_TEMP/openwrt-network.env" >> "$GITHUB_ENV"' in create
     assert create.count('docker run --detach --platform linux/amd64 --name "$container"') == 1
     assert "fw4 reload" in create and "nft list table inet fw4" in create
-    assert "udhcpc -n" in dhcp and "nslookup -type=A wan-test.example.test" in dns
-    assert 'urlopen("http://192.168.200.3:8080/"' in nat and "firewall.ci_block.target=REJECT" in firewall
-    assert "network.wan.gateway=192.168.200.1" in wan_prepare and "LAN HTTPS status" in wan
+    assert "udhcpc -n" in dhcp and 'nslookup -type=A "$WAN_TEST_HOST"' in dns
+    assert 'urlopen(os.environ["WAN_TEST_URL"]' in nat and "firewall.ci_block.target=REJECT" in firewall
+    assert "network.wan.gateway=$WAN_GATEWAY_IP" in wan_prepare and "LAN HTTPS status" in wan
     assert "docker run --rm --interactive" in dhcp and '--name "${client}-dhcp"' in dhcp
-    assert "ip route replace default via 192.168.1.1 dev eth0" in create
-    assert "for attempt in 1 2 3" in apk and "timeout 45s apk update" in apk
-    assert "timeout 60s apk add tree" in apk
+    assert 'ip route replace default via "$LAN_ROUTER_IP" dev eth0' in create
+    assert "for attempt in 1 2 3" in apk and "if apk update; then" in apk
+    assert "apk add tree" in apk
     assert "continue-on-error:" not in workflow
     assert 'docker rm --force --volumes "$container"' not in luci
     assert create.index('docker rm --force --volumes "$container"') < create.index(
@@ -303,7 +307,7 @@ def validate_openwrt_contract(root):
     assert "--container --check" in preflight
     for source, phase in ((doh, "bootstrap"), (ali, "ali"), (cisco, "cisco")):
         assert "--container --prepare-" + phase in source
-    assert "timeout 15 nslookup -type=A example.org" in setup
+    assert "nslookup -type=A example.org" in setup
     validate_inline_steps(workflow, (*names, "Print OpenWrt module source"))
     display = inline_run(workflow, "Print OpenWrt module source")
     assert "cat -- '.github/workflows/(openwrt)test.yml'" in display
@@ -450,8 +454,8 @@ class WorkflowContractTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows" / OPENWRT_WORKFLOW_NAME).read_text(encoding="utf-8")
         source = inline_run(workflow, "(R1) Test OpenWrt APK")
         body = source.split("for attempt in 1 2 3;", 1)[1].split(
-            "timeout 60s apk add tree", 1)[0]
-        body = "for attempt in 1 2 3;" + body + "timeout 60s apk add tree\n"
+            "apk add tree", 1)[0]
+        body = "for attempt in 1 2 3;" + body + "apk add tree\n"
         harness = """
 updates=0
 apk() {
@@ -467,7 +471,6 @@ apk() {
         *) return 2 ;;
     esac
 }
-timeout() { shift; "$@"; }
 sleep() { :; }
 """
         for failures, attempts, success in ((0, 1, True), (1, 2, True), (2, 3, True), (3, 3, False)):

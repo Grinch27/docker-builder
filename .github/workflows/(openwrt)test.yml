@@ -35,6 +35,16 @@ env:
   LC_ALL: C.UTF-8
   GIT_TERMINAL_PROMPT: "0"
   DOCKER_BUILDKIT: "1"
+  # Synthetic /24 topology; change prefixes here, not in business modules.
+  LAN_PREFIX: '192.168.1'
+  WAN_PREFIX: '192.168.200'
+  DHCP_START: '100'
+  DHCP_LIMIT: '50'
+  WAN_TEST_HOST: wan-test.example.test
+  WAN_TEST_PORT: '8080'
+  WAN_DNS_PRIMARY: '1.1.1.1'
+  WAN_DNS_SECONDARY: '8.8.8.8'
+  PUBLIC_HTTPS_HOST: downloads.openwrt.org
 
 jobs:
   runner-image:
@@ -45,6 +55,7 @@ jobs:
     steps:
       - name: Resolve runner-image
         id: runner-image_resolve
+        timeout-minutes: 1
         uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
 
   test:
@@ -67,6 +78,7 @@ jobs:
     steps:
       - name: Checkout source
         id: source_checkout
+        timeout-minutes: 1
         uses: actions/checkout@main
         with:
           persist-credentials: false
@@ -74,7 +86,7 @@ jobs:
       - name: (R0) Build OpenWrt image
         id: build_openwrt_image
         if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
-        timeout-minutes: 10
+        timeout-minutes: 1
         run: |
           docker pull --platform linux/amd64 ubuntu:devel
           base_image="$(docker image inspect --format '{{index .RepoDigests 0}}' ubuntu:devel)"
@@ -91,13 +103,13 @@ jobs:
       - name: (R0) Create standalone container
         id: create_standalone_container
         if: ${{ !cancelled() && steps.build_openwrt_image.outcome == 'success' }}
-        timeout-minutes: 3
+        timeout-minutes: 1
         run: |
           wait_openwrt() {
             docker logs --follow --timestamps "$container" &
             local logs_pid=$!
             trap "kill $logs_pid 2>/dev/null || true; wait $logs_pid 2>/dev/null || true" EXIT
-            timeout 60s bash -c '
+            bash -c '
               until docker exec "$container" /bin/sh -ec "
                 test \"\$(cat /proc/1/comm)\" = procd
                 ubus call system board >/dev/null
@@ -113,12 +125,12 @@ jobs:
           docker network create --driver bridge "$network" >/dev/null
           docker run --detach --platform linux/amd64 --name "$container" --network "$network" --cap-add NET_ADMIN "$image"
           wait_openwrt
-          timeout 45s bash -c 'until docker exec "$container" /bin/sh -ec "test \"\$(ubus call network.interface.lan status | jsonfilter -e @.up)\" = true"; do sleep 2; done'
+          bash -c 'until docker exec "$container" /bin/sh -ec "test \"\$(ubus call network.interface.lan status | jsonfilter -e @.up)\" = true"; do sleep 2; done'
 
       - name: (R0) Test OpenWrt standalone
         id: openwrt_standalone
         if: ${{ !cancelled() }}
-        timeout-minutes: 3
+        timeout-minutes: 1
         run: |
           docker inspect --format 'AppArmor={{.AppArmorProfile}} SecurityOpt={{json .HostConfig.SecurityOpt}} CapAdd={{json .HostConfig.CapAdd}}' "$container"
           docker exec "$container" /bin/sh -ec '
@@ -143,18 +155,18 @@ jobs:
       - name: (R0) Test dnsmasq standalone
         id: dnsmasq_standalone
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
-          timeout 45s bash -c '
+          bash -c '
             until docker exec "$container" /bin/sh -ec "pidof dnsmasq >/dev/null; nslookup localhost 127.0.0.1" ; do sleep 2; done
           '
 
       - name: (R0) Test LuCI
         id: luci
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
-          timeout 45s bash -c 'until docker exec "$container" /bin/sh -ec "pidof rpcd >/dev/null; pidof nginx >/dev/null"; do sleep 2; done'
+          bash -c 'until docker exec "$container" /bin/sh -ec "pidof rpcd >/dev/null; pidof nginx >/dev/null"; do sleep 2; done'
           # LuCI deliberately returns HTTP 403 with a login-required header before authentication.
           docker exec "$container" /bin/sh -ec 'pidof rpcd; pidof nginx
             lan_ip=$(ubus call network.interface.lan status | jsonfilter -e "@[\"ipv4-address\"][0].address")
@@ -168,13 +180,13 @@ jobs:
       - name: (R1) Create integration containers
         id: create_integration_containers
         if: ${{ !cancelled() && steps.build_openwrt_image.outcome == 'success' }}
-        timeout-minutes: 3
+        timeout-minutes: 1
         run: |
           wait_openwrt() {
             docker logs --follow --timestamps "$container" &
             local logs_pid=$!
             trap "kill $logs_pid 2>/dev/null || true; wait $logs_pid 2>/dev/null || true" EXIT
-            timeout 60s bash -c '
+            bash -c '
               until docker exec "$container" /bin/sh -ec "
                 test \"\$(cat /proc/1/comm)\" = procd
                 ubus call system board >/dev/null
@@ -186,6 +198,31 @@ jobs:
               done
             '
           }
+          # One synthetic /24 profile for Runner, OpenWrt, and both LAN clients.
+          LAN_SUBNET="$LAN_PREFIX.0/24"
+          LAN_DOCKER_RANGE="$LAN_PREFIX.0/26"
+          LAN_DOCKER_GATEWAY="$LAN_PREFIX.254"
+          LAN_ROUTER_IP="$LAN_PREFIX.1"
+          LAN_CLIENT_IP="$LAN_PREFIX.10"
+          LAN_DHCP_CLIENT_IP="$LAN_PREFIX.11"
+          LAN_ALIAS_IP="$LAN_PREFIX.2"
+          LAN_LEASE_IP="$LAN_PREFIX.20"
+          WAN_SUBNET="$WAN_PREFIX.0/24"
+          WAN_GATEWAY_IP="$WAN_PREFIX.1"
+          WAN_ROUTER_IP="$WAN_PREFIX.2"
+          WAN_SERVER_IP="$WAN_PREFIX.3"
+          WAN_TEST_URL="http://$WAN_SERVER_IP:$WAN_TEST_PORT/"
+          PUBLIC_HTTPS_URL="https://$PUBLIC_HTTPS_HOST/"
+          [[ "$LAN_PREFIX" != "$WAN_PREFIX" ]]
+          # Keep DHCP outside Docker's .0/26 allocation and below its .254 gateway.
+          (( DHCP_START >= 64 && DHCP_LIMIT > 0 && DHCP_START + DHCP_LIMIT <= 254 ))
+          for setting in LAN_PREFIX WAN_PREFIX DHCP_START DHCP_LIMIT WAN_TEST_HOST WAN_TEST_PORT \
+            WAN_DNS_PRIMARY WAN_DNS_SECONDARY PUBLIC_HTTPS_HOST LAN_SUBNET LAN_DOCKER_RANGE \
+            LAN_DOCKER_GATEWAY LAN_ROUTER_IP LAN_CLIENT_IP LAN_DHCP_CLIENT_IP LAN_ALIAS_IP LAN_LEASE_IP \
+            WAN_SUBNET WAN_GATEWAY_IP WAN_ROUTER_IP WAN_SERVER_IP WAN_TEST_URL PUBLIC_HTTPS_URL; do
+            printf '%s=%s\n' "$setting" "${!setting}"
+          done > "$RUNNER_TEMP/openwrt-network.env"
+          cat "$RUNNER_TEMP/openwrt-network.env" >> "$GITHUB_ENV"
           # Release the standalone fixture regardless of its test outcomes.
           if docker container inspect "$container" >/dev/null 2>&1; then
             docker logs --timestamps "$container" || true
@@ -194,15 +231,16 @@ jobs:
           if docker network inspect "$network" >/dev/null 2>&1; then
             docker network rm "$network"
           fi
-          docker network create --driver bridge --internal --subnet 192.168.1.0/24 \
-            --gateway 192.168.1.254 --ip-range 192.168.1.0/26 "$lan" >/dev/null
-          docker network create --driver bridge --subnet 192.168.200.0/24 \
-            --gateway 192.168.200.1 "$wan" >/dev/null
+          docker network create --driver bridge --internal --subnet "$LAN_SUBNET" \
+            --gateway "$LAN_DOCKER_GATEWAY" --ip-range "$LAN_DOCKER_RANGE" "$lan" >/dev/null
+          docker network create --driver bridge --subnet "$WAN_SUBNET" \
+            --gateway "$WAN_GATEWAY_IP" "$wan" >/dev/null
           docker pull --platform linux/amd64 "$peer"
           echo "START: LAN/WAN integration"
           docker run --detach --platform linux/amd64 --name "$container" --cap-add NET_ADMIN --sysctl net.ipv4.ip_forward=1 \
-            --network "name=$lan,ip=192.168.1.1,driver-opt=com.docker.network.endpoint.ifname=eth0" \
-            --network "name=$wan,ip=192.168.200.2,driver-opt=com.docker.network.endpoint.ifname=eth1" "$image"
+            --env-file "$RUNNER_TEMP/openwrt-network.env" \
+            --network "name=$lan,ip=$LAN_ROUTER_IP,driver-opt=com.docker.network.endpoint.ifname=eth0" \
+            --network "name=$wan,ip=$WAN_ROUTER_IP,driver-opt=com.docker.network.endpoint.ifname=eth1" "$image"
           wait_openwrt
           docker exec "$container" /bin/sh -ec '
             ip link show eth0
@@ -210,13 +248,18 @@ jobs:
             uci set network.wan=interface
             uci set network.wan.device=eth1
             uci set network.wan.proto=static
-            uci set network.wan.ipaddr=192.168.200.2
+            uci set "network.wan.ipaddr=$WAN_ROUTER_IP"
+            # The image defaults to the original LAN; only change it for an alternate CI prefix.
+            case $(uci get network.lan.ipaddr) in
+              "$LAN_ROUTER_IP/24"|"$LAN_ROUTER_IP") ;;
+              *) uci delete network.lan.ipaddr; uci add_list "network.lan.ipaddr=$LAN_ROUTER_IP/24" ;;
+            esac
             uci set network.wan.netmask=255.255.255.0
             uci -q delete network.wan.gateway || true
             uci set dhcp.lan.ignore=0
-            uci set dhcp.lan.start=100
-            uci set dhcp.lan.limit=50
-            uci add_list dhcp.@dnsmasq[0].address=/wan-test.example.test/192.168.200.3
+            uci set "dhcp.lan.start=$DHCP_START"
+            uci set "dhcp.lan.limit=$DHCP_LIMIT"
+            uci add_list "dhcp.@dnsmasq[0].address=/$WAN_TEST_HOST/$WAN_SERVER_IP"
             uci commit network
             uci commit dhcp
             /etc/init.d/network reload
@@ -226,10 +269,10 @@ jobs:
           for ((attempt = 0; attempt < 30; attempt++)); do
             if docker exec "$container" /bin/sh -ec '
               test "$(ubus call network.interface.wan status | jsonfilter -e "@.up")" = true
-              ip -4 addr show dev eth1 | grep -F "192.168.200.2/24"
-              ip -4 addr show dev br-lan | grep -F "192.168.1.1/24"
+              ip -4 addr show dev eth1 | grep -F "$WAN_ROUTER_IP/24"
+              ip -4 addr show dev br-lan | grep -F "$LAN_ROUTER_IP/24"
               test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1
-              nslookup wan-test.example.test 127.0.0.1 | grep -F "192.168.200.3"
+              nslookup "$WAN_TEST_HOST" 127.0.0.1 | grep -F "$WAN_SERVER_IP"
             '; then
               ready=1
               break
@@ -242,8 +285,10 @@ jobs:
             exit 1
           fi
           docker exec "$container" /bin/sh -ec 'fw4 reload; nft list table inet fw4'
-          docker run --detach --platform linux/amd64 --name "$server" --network "$wan" --ip 192.168.200.3 \
+          docker run --detach --platform linux/amd64 --name "$server" --network "$wan" --ip "$WAN_SERVER_IP" \
+            --env-file "$RUNNER_TEMP/openwrt-network.env" \
             "$peer" python -u -c '
+          import os
           from http.server import BaseHTTPRequestHandler, HTTPServer
 
           class Handler(BaseHTTPRequestHandler):
@@ -254,24 +299,25 @@ jobs:
                   self.end_headers()
                   self.wfile.write(body)
 
-          HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+          HTTPServer(("0.0.0.0", int(os.environ["WAN_TEST_PORT"])), Handler).serve_forever()
           '
-          docker run --detach --platform linux/amd64 --name "$client" --network "$lan" --ip 192.168.1.10 \
+          docker run --detach --platform linux/amd64 --name "$client" --network "$lan" --ip "$LAN_CLIENT_IP" \
+            --env-file "$RUNNER_TEMP/openwrt-network.env" \
             --cap-add NET_ADMIN "$peer" sleep infinity
           # Independent LAN baseline for all non-DHCP client tests.
           docker exec "$client" /bin/sh -ec '
-            ip route replace default via 192.168.1.1 dev eth0
-            printf "nameserver 192.168.1.1\n" > /etc/resolv.conf
+            ip route replace default via "$LAN_ROUTER_IP" dev eth0
+            printf "nameserver %s\n" "$LAN_ROUTER_IP" > /etc/resolv.conf
           '
 
       - name: (R1) Test DHCP
         id: dhcp_lease
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           # Test real DHCP on a disposable client, independent of other LAN tests.
           if ! docker run --rm --interactive --platform linux/amd64 --name "${client}-dhcp" \
-            --network "$lan" --ip 192.168.1.11 --cap-add NET_ADMIN "$peer" /bin/sh -es <<'DHCP_CLIENT'
+            --network "$lan" --ip "$LAN_DHCP_CLIENT_IP" --env-file "$RUNNER_TEMP/openwrt-network.env" --cap-add NET_ADMIN "$peer" /bin/sh -es <<'DHCP_CLIENT'
           cat > /tmp/ci-dhcp.sh <<'DHCP_SCRIPT'
           #!/bin/sh
           set -eu
@@ -279,11 +325,14 @@ jobs:
             bound|renew)
               printf "DHCP offer: ip=%s subnet=%s router=%s dns=%s\n" "${ip-}" "${subnet-}" "${router-}" "${dns-}"
               case "$ip" in
-                192.168.1.1[0-4][0-9]) ;;
+                "$LAN_PREFIX".*) host=${ip##*.} ;;
                 *) exit 1 ;;
               esac
+              case "$host" in ""|*[!0-9]*) exit 1 ;; esac
+              test "$host" -ge "$DHCP_START"
+              test "$host" -lt "$((DHCP_START + DHCP_LIMIT))"
               test "$subnet" = 255.255.255.0
-              test "${router%% *}" = 192.168.1.1
+              test "${router%% *}" = "$LAN_ROUTER_IP"
               ip -4 addr flush dev "$interface"
               ip addr add "$ip/24" dev "$interface"
               ip route replace default via "${router%% *}" dev "$interface"
@@ -296,7 +345,7 @@ jobs:
           udhcpc -n -q -t 5 -T 2 -i eth0 -s /tmp/ci-dhcp.sh
           cat /tmp/ci-lease
           ip -4 addr show dev eth0
-          ip route get 192.168.200.3
+          ip route get "$WAN_SERVER_IP"
           DHCP_CLIENT
           then
             echo "FAIL: DHCP lease or gateway"
@@ -307,18 +356,19 @@ jobs:
       - name: (R1) Test LAN DNS
         id: lan_dns
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
-          docker exec "$client" nslookup -type=A wan-test.example.test 192.168.1.1
+          docker exec "$client" nslookup -type=A "$WAN_TEST_HOST" "$LAN_ROUTER_IP"
 
       - name: (R1) Test NAT
         id: nat
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           docker exec "$client" python -c '
+          import os
           import urllib.request
-          with urllib.request.urlopen("http://192.168.200.3:8080/", timeout=5) as response:
+          with urllib.request.urlopen(os.environ["WAN_TEST_URL"], timeout=5) as response:
               print("HTTP status:", response.status)
               print("WAN source:", response.read().decode())
           '
@@ -326,7 +376,7 @@ jobs:
       - name: (R1) Test firewall4
         id: firewall4
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           # Restore only the temporary rule if this Step exits early; retain the original failure.
           restore_firewall_rule() {
@@ -343,9 +393,9 @@ jobs:
             uci set firewall.ci_block.name=CI-block-WAN-test
             uci set firewall.ci_block.src=lan
             uci set firewall.ci_block.dest=wan
-            uci set firewall.ci_block.dest_ip=192.168.200.3
+            uci set "firewall.ci_block.dest_ip=$WAN_SERVER_IP"
             uci set firewall.ci_block.proto=tcp
-            uci set firewall.ci_block.dest_port=8080
+            uci set "firewall.ci_block.dest_port=$WAN_TEST_PORT"
             uci set firewall.ci_block.target=REJECT
             uci commit firewall
             fw4 reload
@@ -353,9 +403,10 @@ jobs:
           '
           # The connection outcome is evidence; unrelated Python errors still fail the Step.
           docker exec "$client" python -c '
+          import os
           import socket
           try:
-              with socket.create_connection(("192.168.200.3", 8080), timeout=3):
+              with socket.create_connection((os.environ["WAN_SERVER_IP"], int(os.environ["WAN_TEST_PORT"])), timeout=3):
                   print("Firewall reject phase: connected")
           except OSError as exc:
               print(f"Firewall reject phase: {type(exc).__name__}: {exc}")
@@ -364,8 +415,9 @@ jobs:
           trap - EXIT
           echo "Connection after rule removal:"
           docker exec "$client" python -c '
+          import os
           import urllib.request
-          with urllib.request.urlopen("http://192.168.200.3:8080/", timeout=5) as response:
+          with urllib.request.urlopen(os.environ["WAN_TEST_URL"], timeout=5) as response:
               print("HTTP status:", response.status)
               print("WAN source:", response.read().decode())
           '
@@ -373,16 +425,16 @@ jobs:
       - name: (R1) Prepare WAN internet
         id: prepare_wan_internet
         if: ${{ !cancelled() }}
-        timeout-minutes: 3
+        timeout-minutes: 1
         run: |
           # Extend only the disposable WAN configuration; LAN has no Docker egress.
           echo "START: WAN internet and APK integration"
           docker exec "$container" /bin/sh -ec '
-            uci set network.wan.gateway=192.168.200.1
+            uci set "network.wan.gateway=$WAN_GATEWAY_IP"
             uci set network.wan.peerdns=0
             uci -q delete network.wan.dns || true
-            uci add_list network.wan.dns=1.1.1.1
-            uci add_list network.wan.dns=8.8.8.8
+            uci add_list "network.wan.dns=$WAN_DNS_PRIMARY"
+            uci add_list "network.wan.dns=$WAN_DNS_SECONDARY"
             uci commit network
             /etc/init.d/network reload
           '
@@ -390,7 +442,7 @@ jobs:
           for ((attempt = 0; attempt < 20; attempt++)); do
             if docker exec "$container" /bin/sh -ec '
               test "$(ubus call network.interface.wan status | jsonfilter -e "@.up")" = true
-              ip -4 route show default | grep -F "via 192.168.200.1 dev eth1"
+              ip -4 route show default | grep -F "via $WAN_GATEWAY_IP dev eth1"
             '; then
               ready=1
               break
@@ -406,12 +458,12 @@ jobs:
       - name: (R1) Test WAN internet
         id: wan_internet
         if: ${{ !cancelled() }}
-        timeout-minutes: 3
+        timeout-minutes: 1
         run: |
           # Preserve the image's resolver policy, including any existing DNS proxy.
           ready=0
           for ((attempt = 0; attempt < 5; attempt++)); do
-            if docker exec "$container" /bin/sh -ec 'nslookup downloads.openwrt.org 127.0.0.1'; then
+            if docker exec "$container" /bin/sh -ec 'nslookup "$PUBLIC_HTTPS_HOST" 127.0.0.1'; then
               ready=1
               break
             fi
@@ -424,23 +476,24 @@ jobs:
           fi
           docker exec "$container" /bin/sh -ec '
             curl -4 --noproxy "*" --connect-timeout 10 --max-time 30 -fsSL \
-              -o /dev/null -w "HTTPS status: %{http_code}\\n" https://downloads.openwrt.org/
+              -o /dev/null -w "HTTPS status: %{http_code}\\n" "$PUBLIC_HTTPS_URL"
           '
           docker exec "$client" /bin/sh -ec '
-            nslookup downloads.openwrt.org 192.168.1.1
+            nslookup "$PUBLIC_HTTPS_HOST" "$LAN_ROUTER_IP"
           '
           docker exec "$client" python -c '
+          import os
           import urllib.request
 
           opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-          with opener.open("https://downloads.openwrt.org/", timeout=20) as response:
+          with opener.open(os.environ["PUBLIC_HTTPS_URL"], timeout=20) as response:
               print("LAN HTTPS status:", response.status)
           '
 
       - name: (R1) Test OpenWrt APK
         id: apk_packages
         if: ${{ !cancelled() }}
-        timeout-minutes: 4
+        timeout-minutes: 1
         run: |
           # Exercise the configured signed repositories and install one small new package.
           docker exec "$container" /bin/sh -ec '
@@ -450,14 +503,14 @@ jobs:
             fi
             # Retry transient repository I/O failures; never accept an incomplete index.
             for attempt in 1 2 3; do
-              if timeout 45s apk update; then
+              if apk update; then
                 break
               fi
               echo "APK update failed (attempt $attempt/3)" >&2
               test "$attempt" -lt 3 || exit 1
               sleep 3
             done
-            timeout 60s apk add tree
+            apk add tree
             apk info tree
             tree --version
           '
@@ -465,7 +518,7 @@ jobs:
       - name: (R2) Prepare DNS Core
         id: prepare_dns_core
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         shell: bash --noprofile --norc -euo pipefail {0}
         run: |
           cat > "$RUNNER_TEMP/setup-container.sh" <<'OPENWRT_DNS_CORE'
@@ -485,7 +538,7 @@ jobs:
           Q9_INIT=/etc/init.d/dnscrypt-proxy_quad9
 
           ready() {
-              timeout 6 nslookup -type=A example.org "$1" 2>/dev/null |
+              nslookup -type=A example.org "$1" 2>/dev/null |
                 awk '/^Name:/ {seen=1} seen && /^Address/ {ok=1} END {exit !ok}'
           }
           wait_ready() {
@@ -498,7 +551,7 @@ jobs:
           }
           check() {
               local config=$1 output prog=/usr/sbin/dnscrypt-proxy
-              output=$(timeout 60 "$prog" -check -config "$config" 2>&1) || { echo "$output"; return 1; }
+              output=$("$prog" -check -config "$config" 2>&1) || { echo "$output"; return 1; }
               if [[ "$output" == *'Configuration successfully checked'* ]]; then
                   echo "$output"
                   return 0
@@ -512,7 +565,7 @@ jobs:
                   rm -f "$diagnostic"
                   return 1
               fi
-              if ! output=$(timeout 60 "$prog" -check -config "$diagnostic" 2>&1); then
+              if ! output=$("$prog" -check -config "$diagnostic" 2>&1); then
                   rm -f "$diagnostic"
                   echo "$output"
                   return 1
@@ -532,7 +585,7 @@ jobs:
               for dep in uci timeout nslookup ip awk mktemp grep; do command -v "$dep" >/dev/null; done
               for f in "$ROOT" /usr/libexec /etc/hotplug.d/iface; do [[ -d "$f" && ! -L "$f" ]]; done
               [[ $(uci get network.lan.device) == br-lan && $(uci get network.lan.proto) == static ]]
-              case $(uci get network.lan.ipaddr) in 192.168.1.1/24|192.168.1.1) ;; *) echo 'UNKNOWN_LAN' >&2; return 1;; esac
+              case $(uci get network.lan.ipaddr) in "$LAN_ROUTER_IP/24"|"$LAN_ROUTER_IP") ;; *) echo 'UNKNOWN_LAN' >&2; return 1;; esac
               [[ -z $(uci changes) ]]
               [[ -z $(uci -q get dhcp.dns_local || true) ]]
               grep -Fq '/etc/dnscrypt-proxy2/dnscrypt-proxy.toml' /etc/init.d/dnscrypt-proxy
@@ -575,7 +628,7 @@ jobs:
           check_runner_clock() {
               # Verify certificate validity with the inherited clock; no clock adjustment or false Chrony status.
               curl -4 --noproxy '*' --connect-timeout 10 --max-time 30 -fsSL \
-                  -o /dev/null https://downloads.openwrt.org/
+                  -o /dev/null "$PUBLIC_HTTPS_URL"
               echo RUNNER_CLOCK_TLS_OK
           }
           _dnscrypt_render_ali() {
@@ -884,65 +937,66 @@ jobs:
       - name: (R2) Check public DNS setup
         id: dns_core_preflight
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           docker exec "$container" bash /tmp/setup-container.sh --container --check
 
       - name: (R2) Test Ali DoH helper
         id: ali_doh_helper
         if: ${{ !cancelled() }}
-        timeout-minutes: 5
+        timeout-minutes: 1
         run: |
-          timeout 240s docker exec "$container" bash /tmp/setup-container.sh --container --prepare-bootstrap
+          docker exec "$container" bash /tmp/setup-container.sh --container --prepare-bootstrap
 
       - name: (R2) Test AliDNS proxy
         id: alidns_proxy
         if: ${{ !cancelled() }}
-        timeout-minutes: 5
+        timeout-minutes: 1
         run: |
-          timeout 240s docker exec "$container" bash /tmp/setup-container.sh --container --prepare-ali
+          docker exec "$container" bash /tmp/setup-container.sh --container --prepare-ali
 
       - name: (R2) Test Cisco DNSCrypt
         id: cisco_dnscrypt
         if: ${{ !cancelled() }}
-        timeout-minutes: 5
+        timeout-minutes: 1
         run: |
-          timeout 240s docker exec "$container" bash /tmp/setup-container.sh --container --prepare-cisco
+          docker exec "$container" bash /tmp/setup-container.sh --container --prepare-cisco
 
       - name: (R2) Test DNS Core integration
         id: dns_core_integration
         if: ${{ !cancelled() }}
-        timeout-minutes: 3
+        timeout-minutes: 1
         run: |
           if ! docker exec "$container" bash -ec '
             set -o pipefail
             for dns in 127.0.0.1:15311 127.53.1.1 127.53.2.1 127.0.0.1; do
               printf "DNS server: %s\n" "$dns"
-              timeout 15 nslookup -type=A example.org "$dns"
+              nslookup -type=A example.org "$dns"
             done
             test ! -e /etc/init.d/dnscrypt-proxy_quad9
             lan_after=$(uci get network.lan.ipaddr)
             printf "LAN after DNS setup: %s\n" "$lan_after"
             test "$lan_after" = "$1"
-            ip -4 route show default | grep -F "via 192.168.200.1 dev eth1"
+            ip -4 route show default | grep -F "via $WAN_GATEWAY_IP dev eth1"
           ' setup-test "${setup_lan_before:-}"; then
             echo "FAIL: core listeners or unchanged LAN/WAN"
             exit 1
           fi
           docker exec "$client" python -c '
+          import os
           import socket
           import urllib.request
 
           print(socket.getaddrinfo("example.org", 443, socket.AF_INET))
           opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-          with opener.open("https://downloads.openwrt.org/", timeout=20) as response:
+          with opener.open(os.environ["PUBLIC_HTTPS_URL"], timeout=20) as response:
               print("LAN HTTPS status:", response.status)
           '
 
       - name: (R3) Prepare shared configuration helpers 1/2
         id: prepare_config_helpers_1
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         shell: bash --noprofile --norc -euo pipefail {0}
         run: |
           cat > "$RUNNER_TEMP/openwrt-config-common.sh" <<'OPENWRT_COMMON_1'
@@ -1212,12 +1266,12 @@ jobs:
               local -A PARAMS=(
                   [if_name]="lan"
                   [if_device]="br-lan"
-                  [dp_ipaddr]="192.168.1.1"
+                  [dp_ipaddr]="$LAN_ROUTER_IP"
                   [dp_ipmask]="24"
                   [dp_force]="1"
                   [dp_ignore]=""
-                  [dp_start]="100"
-                  [dp_limit]="50"
+                  [dp_start]="$DHCP_START"
+                  [dp_limit]="$DHCP_LIMIT"
                   [dp_leasetime]="24h"
                   [dp_option]=""
                   [dpv6_master]=""
@@ -1335,7 +1389,7 @@ jobs:
       - name: (R3) Prepare shared configuration helpers 2/2
         id: prepare_config_helpers_2
         if: ${{ !cancelled() && steps.prepare_config_helpers_1.outcome == 'success' }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         shell: bash --noprofile --norc -euo pipefail {0}
         run: |
           cat >> "$RUNNER_TEMP/openwrt-config-common.sh" <<'OPENWRT_COMMON_2'
@@ -1428,7 +1482,7 @@ jobs:
               fu set network.lan=interface
               fu set network.lan.proto=static
               fu set network.lan.device=br-lan
-              fu add_list network.lan.ipaddr=192.168.1.1/24
+              fu add_list "network.lan.ipaddr=$LAN_ROUTER_IP/24"
               fu set firewall.lan=zone
               fu set firewall.lan.name=lan
               fu add_list firewall.lan.network=lan
@@ -1437,8 +1491,8 @@ jobs:
           }
 
           configure_lan_dhcp() {
-              source_network_interface_dhcp --dp_ipaddr 192.168.1.1 --dp_ipmask 24 \
-                  --dp_start 100 --dp_limit 50 --dp_ignore 0 --dp_option '6,192.168.1.1' \
+              source_network_interface_dhcp --dp_ipaddr "$LAN_ROUTER_IP" --dp_ipmask 24 \
+                  --dp_start "$DHCP_START" --dp_limit "$DHCP_LIMIT" --dp_ignore 0 --dp_option "6,$LAN_ROUTER_IP" \
                   --ntp ntp.ntsc.ac.cn
           }
 
@@ -1654,7 +1708,7 @@ jobs:
       - name: (R3) Module network_wireless_delete (CONFIG_ONLY)
         id: network_wireless_delete
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -1686,7 +1740,7 @@ jobs:
       - name: (R3) Module etc_wireless_enable (CONFIG_ONLY)
         id: etc_wireless_enable
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -1720,7 +1774,7 @@ jobs:
       - name: (R3) Module etc_wireless_disable (CONFIG_ONLY)
         id: etc_wireless_disable
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -1752,7 +1806,7 @@ jobs:
       - name: (R3) Module system_general_timesync (CONFIG_ONLY)
         id: system_general_timesync
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -1799,7 +1853,7 @@ jobs:
       - name: (R3) Module network_firewall_zones (CONFIG_ONLY)
         id: network_firewall_zones
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -1844,7 +1898,7 @@ jobs:
       - name: (R3) Module network_firewall_rule_allowlocal (CONFIG_ONLY)
         id: network_firewall_rule_allowlocal
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -1906,7 +1960,7 @@ jobs:
       - name: (R3) Module network_globals_ula (CONFIG_ONLY)
         id: network_globals_ula
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -1948,7 +2002,7 @@ jobs:
       - name: (R3) Module network_interface_wan (CONFIG_ONLY)
         id: network_interface_wan
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -1993,7 +2047,7 @@ jobs:
       - name: (R3) Module network_interface_wan6 (CONFIG_ONLY)
         id: network_interface_wan6
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2056,7 +2110,7 @@ jobs:
       - name: (R3) Module network_interface_pppoe (CONFIG_ONLY)
         id: network_interface_pppoe
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2116,7 +2170,7 @@ jobs:
       - name: (R3) Module network_interface_dhcp (CONFIG_ONLY)
         id: network_interface_dhcp
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2128,11 +2182,11 @@ jobs:
               printf '\n===== Standard DHCP configuration (before DHCP-only) =====\n'
               show_products
               # Compose an independently configured static interface with DHCP-only options.
-              source_network_interface_static lan br-lan 192.168.1.1/24 192.0.2.53 64 ::1
-              fu add_list network.lan.ipaddr=192.168.1.2/24
+              source_network_interface_static lan br-lan "$LAN_ROUTER_IP/24" 192.0.2.53 64 ::1
+              fu add_list "network.lan.ipaddr=$LAN_ALIAS_IP/24"
               fu commit network
-              source_network_interface_dhcp --configure_network 0 --dp_ipaddr 192.168.1.1 \
-                  --dp_ignore 0 --dp_option '6,192.168.1.1' --ra_slaac 1
+              source_network_interface_dhcp --configure_network 0 --dp_ipaddr "$LAN_ROUTER_IP" \
+                  --dp_ignore 0 --dp_option "6,$LAN_ROUTER_IP" --ra_slaac 1
               # Existing runtime DHCP Step covers lease acquisition; this is configuration only.
           }
 
@@ -2145,7 +2199,7 @@ jobs:
       - name: (R3) Module network_wireless_ap (CONFIG_ONLY)
         id: network_wireless_ap
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2242,7 +2296,7 @@ jobs:
       - name: (R3) Module system_admin_dropbear (CONFIG_ONLY)
         id: system_admin_dropbear
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2275,7 +2329,7 @@ jobs:
       - name: (R3) Module etc_crontab (CONFIG_ONLY)
         id: etc_crontab
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2296,7 +2350,7 @@ jobs:
       - name: (R3) Module etc_led (CONFIG_ONLY)
         id: etc_led
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2346,7 +2400,7 @@ jobs:
       - name: (R3) Module etc_system_led (CONFIG_ONLY)
         id: etc_system_led
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2401,7 +2455,7 @@ jobs:
       - name: (R3) Module etc_config_nginx (CONFIG_ONLY)
         id: etc_config_nginx
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2441,7 +2495,7 @@ jobs:
       - name: (R3) Module etc_config_nginx_template (CONFIG_ONLY)
         id: etc_config_nginx_template
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2471,7 +2525,7 @@ jobs:
       - name: (R3) Module etc_squid_hosts (CONFIG_ONLY)
         id: etc_squid_hosts
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2502,7 +2556,7 @@ jobs:
       - name: (R3) Module etc_chrony (CONFIG_ONLY)
         id: etc_chrony
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2581,7 +2635,7 @@ jobs:
       - name: (R3) Module owrt_chrony_status (DEFERRED)
         id: owrt_chrony_status
         if: ${{ false }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           echo 'NOT_RUN: module requires a separately authorized environment'
           exit 1
@@ -2589,7 +2643,7 @@ jobs:
       - name: (R3) Module etc_wifi_sh (CONFIG_ONLY)
         id: etc_wifi_sh
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2663,7 +2717,7 @@ jobs:
       - name: (R3) Module etc_reboot_sh (CONFIG_ONLY)
         id: etc_reboot_sh
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2715,7 +2769,7 @@ jobs:
       - name: (R3) Module etc_config_docker (CONFIG_ONLY)
         id: etc_config_docker
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2742,7 +2796,7 @@ jobs:
       - name: (R3) Module create_ipv6_gw_monitor (CONFIG_ONLY)
         id: create_ipv6_gw_monitor
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2797,7 +2851,7 @@ jobs:
       - name: (R3) Module network_lan_dns_address (CONFIG_ONLY)
         id: network_lan_dns_address
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2817,7 +2871,7 @@ jobs:
       - name: (R3) Module install_recovery (CONFIG_ONLY)
         id: install_recovery
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2906,7 +2960,7 @@ jobs:
       - name: (R3) Module install_compat_binary (DEFERRED)
         id: install_compat_binary
         if: ${{ false }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           echo 'NOT_RUN: module requires a separately authorized environment'
           exit 1
@@ -2914,7 +2968,7 @@ jobs:
       - name: (R3) Module install_quad9_init (DEFERRED)
         id: install_quad9_init
         if: ${{ false }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           echo 'NOT_RUN: module requires a separately authorized environment'
           exit 1
@@ -2922,7 +2976,7 @@ jobs:
       - name: (R3) Module activate_quad9_compat (DEFERRED)
         id: activate_quad9_compat
         if: ${{ false }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           echo 'NOT_RUN: module requires a separately authorized environment'
           exit 1
@@ -2930,7 +2984,7 @@ jobs:
       - name: (R3) Module apply (CONFIG_ONLY)
         id: apply
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2962,7 +3016,7 @@ jobs:
       - name: (R3) Module activate_ali (CONFIG_ONLY)
         id: activate_ali
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -2992,7 +3046,7 @@ jobs:
       - name: (R3) Module network_device_bridge (CONFIG_ONLY)
         id: network_device_bridge
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -3015,7 +3069,7 @@ jobs:
       - name: (R3) Module network_device_vlan (CONFIG_ONLY)
         id: network_device_vlan
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -3055,7 +3109,7 @@ jobs:
       - name: (R3) Module network_bridge_vlan_add (CONFIG_ONLY)
         id: network_bridge_vlan_add
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -3081,7 +3135,7 @@ jobs:
       - name: (R3) Module network_interface_static (CONFIG_ONLY)
         id: network_interface_static
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -3104,7 +3158,7 @@ jobs:
       - name: (R3) Module network_dhcp_leases (CONFIG_ONLY)
         id: network_dhcp_leases
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -3149,8 +3203,8 @@ jobs:
               fixture_lan
               configure_lan_dhcp
               # Synthetic locally administered MAC, not taken from any physical device.
-              source_network_dhcp_leases ci_host ci-client 02:00:00:00:00:10 192.168.1.20
-              source_network_dhcp_leases ci_duplicate ci-client 02:00:00:00:00:10 192.168.1.20 24h
+              source_network_dhcp_leases ci_host ci-client 02:00:00:00:00:10 "$LAN_LEASE_IP"
+              source_network_dhcp_leases ci_duplicate ci-client 02:00:00:00:00:10 "$LAN_LEASE_IP" 24h
           }
 
           if [[ ${BASH_SOURCE[0]:-} == "$0" || -z ${BASH_SOURCE[0]:-} ]]; then
@@ -3162,7 +3216,7 @@ jobs:
       - name: (R3) Module network_wireless_radio (CONFIG_ONLY)
         id: network_wireless_radio
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -3183,7 +3237,7 @@ jobs:
       - name: (R3) Module network_wireless_sta (CONFIG_ONLY)
         id: network_wireless_sta
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -3242,7 +3296,7 @@ jobs:
       - name: (R3) Module network_wireless_bind (CONFIG_ONLY)
         id: network_wireless_bind
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -3282,7 +3336,7 @@ jobs:
       - name: (R3) Module network_dhcpv6_relay (CONFIG_ONLY)
         id: network_dhcpv6_relay
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -3354,7 +3408,7 @@ jobs:
       - name: (R3) Module network_firewall_rule_custom (CONFIG_ONLY)
         id: network_firewall_rule_custom
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -3425,7 +3479,7 @@ jobs:
       - name: (R3) Module network_interface_unmanaged (CONFIG_ONLY)
         id: network_interface_unmanaged
         if: ${{ !cancelled() }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" &&
@@ -3475,7 +3529,7 @@ jobs:
       - name: Print OpenWrt module source
         id: print_module_source
         if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
-        timeout-minutes: 2
+        timeout-minutes: 1
         shell: bash --noprofile --norc -euo pipefail {0}
         run: |
           cat -- '.github/workflows/(openwrt)test.yml'
