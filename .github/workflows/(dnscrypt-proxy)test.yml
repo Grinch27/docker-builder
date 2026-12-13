@@ -861,3 +861,186 @@ jobs:
             observe compose docker compose -f "$config_dir/client-compose.yml" run --rm --no-deps client python /tmp/dns-observe.py
           fi
           echo 'Observation only: no assertion of exclusive DNS use or browser DNS behavior.'
+
+      - name: (R5.0) Prepare Google ECS experiment
+        id: dnscrypt-proxy_ecs_prepare
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_dns_exit.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          # Requirements: derive only the hosted runner's public IPv4 prefix; no user data.
+          # Unknowns: HTTPS egress may differ by destination; IPv6 transport/ECS is deferred.
+          # Risk: ECS reveals a network prefix to Google and ECS-aware authorities.
+          # Verification: isolate a single ECS value per configuration; retain the sealed TOML.
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          runner_ipv4="$(curl --disable -4 --noproxy '*' --proto '=https' --fail --silent --show-error \
+            --connect-timeout 5 --max-time 15 https://api.ipify.org)"
+          python3 - "$config_dir" "$runner_ipv4" <<'PY'
+          import ipaddress
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          config_dir = Path(sys.argv[1])
+          address = ipaddress.IPv4Address(sys.argv[2].strip())
+          if not address.is_global or address.is_multicast or address.is_reserved:
+              raise ValueError('Hosted runner egress is not a global unicast IPv4 address')
+          cases = {
+              'default': '',
+              'zero': '0.0.0.0/0',
+              'v4-24': str(ipaddress.ip_network(f'{address}/24', strict=False)),
+              'v4-20': str(ipaddress.ip_network(f'{address}/20', strict=False)),
+          }
+          base = (config_dir / 'ecs.toml').read_text(encoding='utf-8')
+          baseline = tomllib.loads(base)
+          assert 'edns_client_subnet' not in baseline and baseline['cache'] is False
+          assert baseline['server_names'] == ['google-doh']
+          lines = base.splitlines(keepends=True)
+          listener = next(i for i, line in enumerate(lines) if line.startswith('listen_addresses = '))
+          lines[listener] = "listen_addresses = ['127.0.0.1:15451']\n"
+          for mode, subnet in cases.items():
+              config = ''.join(lines)
+              if subnet:
+                  config = f"edns_client_subnet = ['{subnet}']\n" + config
+              parsed = tomllib.loads(config)
+              expected = dict(baseline, listen_addresses=['127.0.0.1:15451'])
+              if subnet:
+                  expected['edns_client_subnet'] = [subnet]
+              assert parsed == expected
+              (config_dir / f'r5-{mode}.toml').write_text(config, encoding='utf-8')
+          (config_dir / 'r5-cases.tsv').write_text(
+              ''.join(f'{mode}\t{subnet}\n' for mode, subnet in cases.items()), encoding='utf-8')
+          print('Prepared four isolated ECS configurations (default, zero, /24, /20)')
+          PY
+          unset runner_ipv4
+
+      - name: (R5.1) Google DoH native ECS
+        id: dnscrypt-proxy_ecs_native
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_ecs_prepare.outcome == 'success' }}
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          source "$config_dir/test-functions.sh"
+          port=15451
+          domain=o-o.myaddr.l.google.com.
+          previous=''
+          while IFS=$'\t' read -r mode subnet; do
+            if [[ -n "$previous" ]]; then
+              docker stop --time 10 "$previous"
+            fi
+            name="dnscrypt-r5-$mode"
+            docker run --detach \
+              --name "$name" \
+              --platform linux/amd64 \
+              --network host \
+              --cap-drop ALL \
+              --security-opt no-new-privileges:true \
+              --mount "type=bind,src=$config_dir/r5-$mode.toml,dst=/etc/dnscrypt-proxy/dnscrypt-proxy.toml,readonly" \
+              "$image" --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+            ready=0
+            deadline=$((SECONDS + 65))
+            while (( SECONDS < deadline )); do
+              if query "$port" A +notcp >/dev/null 2>&1; then
+                ready=1
+                break
+              fi
+              [[ "$(docker inspect -f '{{.State.Running}}' "$name")" == true ]] || break
+              sleep 2
+            done
+            logs="$(docker logs --timestamps "$name" 2>&1)"
+            printf '%s\n' "$logs"
+            test "$ready" = 1
+            if [[ -n "$subnet" ]]; then
+              grep -Fq 'ECS plugin enabled' <<< "$logs"
+            else
+              if grep -Fq 'ECS plugin enabled' <<< "$logs"; then
+                echo '::error::Unexpected ECS plugin in default control'
+                exit 1
+              fi
+            fi
+            echo "::group::Native ECS $mode ${subnet:-unset}"
+            dig @127.0.0.1 -p "$port" "$domain" TXT +noedns \
+              +time=5 +tries=1 +noall +comments +answer | tee "$config_dir/r5-$mode.txt"
+            if [[ "$mode" == v4-24 ]]; then
+              # Existing client ECS must take precedence over the configured /24.
+              dig @127.0.0.1 -p "$port" "$domain" TXT +subnet=0.0.0.0/0 \
+                +time=5 +tries=1 +noall +comments +answer | tee "$config_dir/r5-client-zero.txt"
+            fi
+            docker exec "$name" cat /tmp/query.log | awk -F '\t' '
+              { sub(/\.$/, "", $3) }
+              $3 == "o-o.myaddr.l.google.com" && $4 == "TXT" && $5 == "PASS" && $7 == "google-doh" {print; found++}
+              END {exit !(found >= 1)}'
+            echo '::endgroup::'
+            previous="$name"
+          done < "$config_dir/r5-cases.tsv"
+
+      - name: (R5.2) Compare Google ECS echo and direct DoH controls
+        id: dnscrypt-proxy_ecs_compare
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_ecs_native.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          # Google JSON is an independent control, not evidence of the proxy's outgoing wire message.
+          # TXT echo is the observed authority-side subnet; JSON ECS metadata may contain scope length.
+          while IFS=$'\t' read -r mode subnet; do
+            args=(--data-urlencode 'name=o-o.myaddr.l.google.com.' --data-urlencode 'type=TXT')
+            if [[ -n "$subnet" ]]; then
+              args+=(--data-urlencode "edns_client_subnet=$subnet")
+            fi
+            curl --disable -4 --noproxy '*' --proto '=https' --fail --silent --show-error \
+              --connect-timeout 5 --max-time 15 --get "${args[@]}" https://dns.google/resolve \
+              > "$config_dir/r5-$mode.json"
+          done < "$config_dir/r5-cases.tsv"
+          python3 - "$config_dir" <<'PY'
+          import ipaddress
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          cases = dict(line.split('\t', 1) for line in (root / 'r5-cases.tsv').read_text().splitlines())
+
+          def echo(text):
+              values = re.findall(r'edns0-client-subnet\s+([0-9a-fA-F:.]+/\d+)', text, re.I)
+              return {str(ipaddress.ip_network(value, strict=False)) for value in values}
+
+          def native(mode):
+              text = (root / f'r5-{mode}.txt').read_text()
+              if 'status: NOERROR' not in text or not re.search(r'\sIN\s+TXT\s', text):
+                  raise ValueError(f'{mode}: native TXT response missing or failed')
+              return echo(text)
+
+          def direct(mode):
+              result = json.loads((root / f'r5-{mode}.json').read_text())
+              answers = [item['data'] for item in result.get('Answer', []) if item['type'] == 16]
+              if result.get('Status') != 0 or not answers:
+                  raise ValueError(f'{mode}: direct TXT response missing or failed')
+              return echo('\n'.join(answers))
+
+          def zero_only(values):
+              return all(ipaddress.ip_network(value).prefixlen == 0 for value in values)
+
+          observed = {mode: (native(mode), direct(mode)) for mode in cases}
+          ok = True
+          for mode, expected in cases.items():
+              proxy, control = observed[mode]
+              if mode == 'default':
+                  status = 'OBSERVED'
+              elif mode == 'zero':
+                  status = 'MATCH' if zero_only(proxy) and zero_only(control) else 'INCONCLUSIVE'
+              else:
+                  status = 'MATCH' if proxy == control == {expected} else 'INCONCLUSIVE'
+              print(f'{mode}: configured={expected or "unset"}; native={sorted(proxy)}; direct={sorted(control)}; {status}')
+              ok &= status != 'INCONCLUSIVE'
+          override = native('client-zero')
+          print(f'client-zero: native={sorted(override)}')
+          ok &= zero_only(override)
+          # An identical automatic default echo cannot establish explicit injection on its own.
+          distinct = observed['v4-20'][0] == {cases['v4-20']} and observed['v4-20'][0] != observed['default'][0]
+          print(f'Discriminating /20 vs default: {distinct}')
+          print('Zero/absent echo is consistent with suppression; it is not a raw wire capture.')
+          if not (ok and distinct):
+              raise SystemExit('ECS result inconclusive or mismatched; inspect native/direct evidence')
+          print('ECS echo comparison passed; no claim of CDN optimization or Dallas routing.')
+          PY
