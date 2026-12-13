@@ -1915,3 +1915,32 @@ jobs:
           assert sum(e[3] == 'AAAA' for e in business) >= 2, 'Missing successful Google AAAA queries'
           print('Bootstrap reordering: PASS (signed Source, first cold lookup failover, second cold lookup via Quad9, DNS UDP/TCP A/AAAA 4/4; no system fallback observed)')
           PY
+
+      - name: (R10) Runner DNS via ECS
+        id: dnscrypt-proxy_runner_dns_ecs
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_bootstrap_reorder.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euxo pipefail
+          # Requirement: leave the hosted Runner using ECS.
+          # Risk: competing per-link DNS routes.
+          # Verification: native DNS status and ECS query log.
+          sudo tee /run/systemd/resolved.conf.d/99-dnscrypt-test.conf >/dev/null <<'EOF'
+          [Resolve]
+          DNS=
+          DNS=127.0.0.1
+          FallbackDNS=
+          Domains=
+          Domains=~.
+          DNSOverTLS=no
+          EOF
+          sudo systemctl restart systemd-resolved
+          sudo resolvectl flush-caches
+          resolvectl status
+          cat /etc/resolv.conf
+          getent ahosts example.com
+          dig example.com A +time=3 +tries=1
+          source "$config_dir/dns-client-functions.sh"
+          name="$(probe_name runner-final)"
+          python3 "$config_dir/dns-probe.py" "$name"
+          require_local_query "$name"
