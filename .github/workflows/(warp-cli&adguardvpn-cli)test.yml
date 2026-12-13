@@ -146,7 +146,8 @@ jobs:
               return 'sdns://' + base64.urlsafe_b64encode(data).decode().rstrip('=')
 
           stages = [
-              ('bootstrap_ali', 15311, ['223.5.5.5:53', '223.6.6.6:53'], 'ali'),
+              ('bootstrap_google_ali', 15311,
+               ['8.8.8.8:53', '1.1.1.1:53', '223.5.5.5:53', '223.6.6.6:53'], 'google_ali'),
               ('bootstrap_cisco', 15321, ['127.0.0.1:15311'], 'cisco'),
               ('bootstrap_quad9', 15331, ['127.0.0.1:15321'], 'quad9'),
               ('bootstrap_google', 15332, ['127.0.0.1:15321'], 'google'),
@@ -168,7 +169,7 @@ jobs:
               if is_dnscrypt:
                   names, source, urls, key, prefix = sources[provider]
               else:
-                  names = ['alidns' if provider == 'ali' else 'google-doh']
+                  names = ['google-doh', 'alidns'] if provider == 'google_ali' else ['google-doh']
               listeners = [f'127.0.0.1:{port}']
               if instance == 'ecs':
                   listeners += ['127.0.0.1:53', f'{sys.argv[2]}:53']
@@ -194,9 +195,13 @@ jobs:
           block_ipv6 = false
           log_level = 2
           use_syslog = false
-          [query_log]
-          file = '/tmp/query.log'
-          format = 'tsv'
+          '''
+              if provider == 'google_ali':
+                  # first selects the lowest RTT, not the first configured name.
+                  config += "lb_strategy = 'first'\nlb_estimator = true\n"
+              config += '''[query_log]
+          file = '/dev/stdout'
+          format = 'ltsv'
           '''
               if is_dnscrypt:
                   config += f'''[sources.{source}]
@@ -207,8 +212,9 @@ jobs:
           prefix = '{prefix}'
           '''
               else:
-                  host = 'dns.alidns.com' if provider == 'ali' else 'dns.google'
-                  config += f"[static.'{names[0]}']\nstamp = '{doh_stamp(host)}'\n"
+                  for name in names:
+                      host = 'dns.alidns.com' if name == 'alidns' else 'dns.google'
+                      config += f"[static.'{name}']\nstamp = '{doh_stamp(host)}'\n"
               (Path(sys.argv[1]) / f'{instance}.toml').write_text(config, encoding='utf-8')
           PY
           query() {
@@ -219,7 +225,7 @@ jobs:
             grep -q 'status: NOERROR' <<< "$reply" && \
               awk -v type="$type" '$4 == type {found=1} END {exit !found}' <<< "$reply"
           }
-          for entry in bootstrap_ali:15311 bootstrap_cisco:15321 bootstrap_quad9:15331 bootstrap_google:15332 ecs:15341; do
+          for entry in bootstrap_google_ali:15311 bootstrap_cisco:15321 bootstrap_quad9:15331 bootstrap_google:15332 ecs:15341; do
             instance="${entry%:*}"
             port="${entry#*:}"
             name="vpn-dnscrypt-$instance"
@@ -235,12 +241,12 @@ jobs:
             deadline=$((SECONDS + 65))
             until query 127.0.0.1 "$port" A +notcp >/dev/null 2>&1; do
               if (( SECONDS >= deadline )) || [[ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]]; then
-                docker logs --timestamps "$name"
+                docker logs --timestamps "$name" 2>&1 | awk -F '\t' '$1 !~ /(^| )time:[0-9]+$/'
                 exit 1
               fi
               sleep 2
             done
-            docker logs --timestamps "$name"
+            docker logs --timestamps "$name" 2>&1 | awk -F '\t' '$1 !~ /(^| )time:[0-9]+$/'
             for transport in +notcp +tcp; do
               for type in A AAAA; do
                 query 127.0.0.1 "$port" "$type" "$transport"
@@ -279,7 +285,7 @@ jobs:
           sudo resolvectl flush-caches
           resolvectl status
           count_queries() {
-            docker exec vpn-dnscrypt-ecs cat /tmp/query.log | awk -F '\t' '{for (i=1; i<=NF; i++) if ($i == "example.com" || $i == "example.com.") {n++; break}} END {print n+0}'
+            docker logs vpn-dnscrypt-ecs 2>&1 | awk -F '\t' '$3 == "message:example.com" || $3 == "message:example.com." {n++} END {print n+0}'
           }
           verify_client() {
             local label="$1" before after attempt
@@ -382,7 +388,7 @@ jobs:
             --env SOCKS_PASSWORD \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:release -euxc 'exec sleep infinity'
-          docker exec adguardvpn-cli /bin/sh -euxc '
+          docker exec --env ECS_DNS_IP adguardvpn-cli /bin/sh -euxc '
               uname -a
               rm -rf /root/.local/share/adguardvpn-cli
               adguardvpn-cli --help-all
@@ -400,7 +406,7 @@ jobs:
               adguardvpn-cli config set-debug-logging on
               adguardvpn-cli config set-show-hints off
               adguardvpn-cli config set-show-notifications off
-              # adguardvpn-cli config set-dns 127.0.0.1
+              adguardvpn-cli config set-dns "$ECS_DNS_IP"
               adguardvpn-cli --version
             '
 
@@ -504,7 +510,7 @@ jobs:
             <key>auto_connect</key><integer>0</integer>
             <key>switch_locked</key><false/>
             <key>onboarding</key><false/>
-            <key>service_mode</key><string>warp</string>
+            <key>service_mode</key><string>tunnelonly</string>
           </dict>
           EOF
               chmod 600 /var/lib/cloudflare-warp/mdm.xml
@@ -514,6 +520,18 @@ jobs:
           docker exec warp-cli warp-cli --accept-tos disconnect
           docker exec warp-cli warp-cli --accept-tos connect
           timeout --kill-after 3s 60s docker logs --follow --timestamps warp-cli || [[ $? == 124 ]]
+          # Observe TunnelOnly DNS without preventing the existing VPN comparisons.
+          warp_status="$(timeout -k 1s 6s docker exec warp-cli warp-cli --accept-tos status)" || warp_status='WARP status unavailable'
+          printf '%s\n' "$warp_status"
+          docker exec warp-cli /bin/sh -c 'grep "^nameserver[[:space:]]" /etc/resolv.conf' || true
+          probe="r01-warp-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.example.com"
+          timeout -k 1s 6s docker exec warp-cli getent ahosts "$probe" || true
+          if grep -q '^Status update: Connected' <<< "$warp_status" &&
+            docker logs vpn-dnscrypt-ecs 2>&1 | awk -F '\t' -v q="$probe" '$3 == "message:" q || $3 == "message:" q "." {found=1} END {exit !found}'; then
+            echo 'R0.1 WARP Connected ECS query=PASS'
+          else
+            echo '::warning::R0.1 WARP Connected ECS query not confirmed'
+          fi
           docker cp \
             warp-cli:/var/lib/cloudflare-warp/mdm.xml \
             "$RUNNER_TEMP/mdm.xml"
@@ -1605,3 +1623,37 @@ jobs:
           observe_phase C1 connect 60
           stop_adguard
           stamp '=== R3-E FIRST WARP TRANSITION COMPLETE (OBSERVATIONS ONLY) ==='
+
+      - name: (R0.1) Show DNSCrypt Proxy logs
+        if: ${{ always() }}
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          # Public Actions: emit only allowlisted public DNS records, never arbitrary domain names.
+          # Unknown: all application-private DNS paths; preserve raw LTSV for the permitted records.
+          for instance in bootstrap_google_ali bootstrap_cisco bootstrap_quad9 bootstrap_google ecs; do
+            name="vpn-dnscrypt-$instance"
+            if docker container inspect "$name" >/dev/null 2>&1; then
+              echo "::group::$name"
+              docker logs "$name" 2>&1 | awk -F '\t' '
+                NF == 9 && $1 ~ /^time:[0-9]+$/ && $3 ~ /^message:/ &&
+                $5 ~ /^return:/ && $6 ~ /^cached:[01]$/ &&
+                $7 ~ /^duration:[0-9]+$/ && $8 ~ /^server:/ {
+                  q = tolower(substr($3, 9))
+                  if ($8 == "server:google-doh") google++
+                  if ($8 == "server:alidns") ali++
+                  sub(/\.$/, "", q)
+                  if (q ~ /^(example\.com|connectivity\.cloudflareclient\.com|dns\.google|dns\.alidns\.com|download\.dnscrypt\.info|raw\.githubusercontent\.com|quad9\.net|github\.com|api\.github\.com|registry-1\.docker\.io|auth\.docker\.io|dl-cdn\.alpinelinux\.org|archive\.ubuntu\.com|security\.ubuntu\.com|packages\.cloudflareclient\.com|r01-warp-[0-9]+-[0-9]+\.example\.com)$/) {
+                    print
+                    shown++
+                  } else {
+                    omitted++
+                  }
+                }
+                END {
+                  printf "Public query records: %d; other query records withheld: %d\n", shown+0, omitted+0
+                  printf "Google DoH queries: %d; AliDNS DoH queries: %d\n", google+0, ali+0
+                }'
+              echo "::endgroup::"
+            fi
+          done
