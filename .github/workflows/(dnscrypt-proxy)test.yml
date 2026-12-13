@@ -1430,3 +1430,133 @@ jobs:
           PY
             echo '::endgroup::'
           done
+
+      - name: (R8.0) Prepare native DNS cache experiment
+        id: dnscrypt-proxy_cache_prepare
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_http_native.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          # Requirements: independent cache, fixed Google IPv4 DoH, native cache-hit evidence.
+          # Unknowns: upstream DNS response and actual TTL rounding on the runner.
+          # Risks: ECS is not part of the cache key; keep ECS disabled in this experiment.
+          # Verification: cold/hot/expired queries, LTSV cached flag, returned RR TTL.
+          r8="$config_dir/r8"
+          mkdir -p "$r8"
+          echo "r8=$r8" >> "$GITHUB_ENV"
+          python3 - "$config_dir" <<'PY'
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          base = (root / 'r7/h2.toml').read_text()
+          baseline = tomllib.loads(base)
+          assert not baseline['cache'] and not baseline['http3']
+          assert 'edns_client_subnet' not in baseline
+          assert baseline['server_names'] == ['google-doh']
+          assert baseline['query_log']['format'] == 'tsv'
+          updates = {
+              'listen_addresses': "['127.0.0.1:15481']",
+              'cache': 'true',
+              'format': "'ltsv'",
+          }
+          lines = base.splitlines(keepends=True)
+          for key, value in updates.items():
+              indexes = [i for i, line in enumerate(lines) if line.startswith(key + ' = ')]
+              assert len(indexes) == 1, key
+              lines[indexes[0]] = f'{key} = {value}\n'
+          # Fixed short lifetimes are experimental, not recommended production TTLs.
+          params = dict(cache_size=512, cache_min_ttl=15, cache_max_ttl=15,
+                        cache_neg_min_ttl=12, cache_neg_max_ttl=12)
+          config = ''.join(f'{key} = {value}\n' for key, value in params.items()) + ''.join(lines)
+          expected = dict(baseline, cache=True, listen_addresses=['127.0.0.1:15481'],
+                          query_log=dict(baseline['query_log'], format='ltsv'), **params)
+          assert tomllib.loads(config) == expected
+          (root / 'r8/cache.toml').write_text(config)
+          print('Prepared independent cache: 512 entries; positive TTL=15s; negative TTL=12s; LTSV')
+          PY
+
+      - name: (R8.1) Native positive and negative cache lifetime
+        id: dnscrypt-proxy_cache_native
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_cache_prepare.outcome == 'success' }}
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          source "$config_dir/test-functions.sh"
+          port=15481
+          name=dnscrypt-r8-cache
+          docker run --detach --name "$name" --platform linux/amd64 --network host \
+            --cap-drop ALL --security-opt no-new-privileges:true --env DEBUG=1 \
+            --mount "type=bind,src=$r8/cache.toml,dst=/etc/dnscrypt-proxy/dnscrypt-proxy.toml,readonly" \
+            "$image" --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+          ready=0
+          deadline=$((SECONDS + 65))
+          while (( SECONDS < deadline )); do
+            if query "$port" A +notcp >/dev/null 2>&1; then ready=1; break; fi
+            [[ "$(docker inspect -f '{{.State.Running}}' "$name")" == true ]] || break
+            sleep 2
+          done
+          docker logs --timestamps "$name"
+          test "$ready" = 1
+          # Readiness uses example.com; neither target name has been warmed locally.
+          positive=example.net.
+          negative="r8-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.example.com."
+          observe() {
+            local phase="$1" kind="$2" domain="$3"
+            echo "::group::Cache $phase $kind"
+            dig @127.0.0.1 -p "$port" "$domain" A +notcp +noedns \
+              +time=3 +tries=1 +noall +comments +answer +authority | tee "$r8/$phase-$kind.txt"
+            echo '::endgroup::'
+          }
+          observe cold positive "$positive"
+          observe cold negative "$negative"
+          sleep 2
+          observe hot positive "$positive"
+          observe hot negative "$negative"
+          sleep 15
+          observe expired positive "$positive"
+          observe expired negative "$negative"
+          docker exec "$name" cat /tmp/query.log | tee "$r8/query.log"
+          docker logs --timestamps "$name" > "$r8/native.log" 2>&1
+          python3 - "$r8" "$positive" "$negative" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          entries = []
+          for line in (root / 'query.log').read_text().splitlines():
+              entries.append(dict(field.split(':', 1) for field in line.split('\t') if ':' in field))
+
+          def ttl(phase, kind, domain, status, rrtype):
+              text = (root / f'{phase}-{kind}.txt').read_text()
+              assert re.search(r'\bstatus: ' + status + r'\b', text), (phase, kind, status)
+              values = []
+              for line in text.splitlines():
+                  fields = line.split()
+                  if len(fields) >= 5 and fields[2:4] == ['IN', rrtype]:
+                      if rrtype == 'SOA' or fields[0].lower() == domain.lower():
+                          values.append(int(fields[1]))
+              assert values, (phase, kind, 'missing resource record')
+              return min(values)
+
+          for kind, domain, status, rrtype, lifetime in (
+                  ('positive', sys.argv[2], 'NOERROR', 'A', 15),
+                  ('negative', sys.argv[3], 'NXDOMAIN', 'SOA', 12)):
+              selected = [e for e in entries if e.get('message', '').strip('"').rstrip('.').lower()
+                          == domain.rstrip('.').lower() and e.get('type') == 'A']
+              flags = [e.get('cached') for e in selected]
+              servers = [e.get('server', '').strip('"') for e in selected]
+              values = [ttl(phase, kind, domain, status, rrtype)
+                        for phase in ('cold', 'hot', 'expired')]
+              print(f'{kind}: cached={flags}; servers={servers}; TTL={values}; '
+                    f'returns={[e.get("return") for e in selected]}')
+              assert flags == ['0', '1', '0'], (kind, flags)
+              assert servers == ['google-doh', '-', 'google-doh'], (kind, servers)
+              cold, hot, refreshed = values
+              assert lifetime - 1 <= cold <= lifetime, (kind, cold)
+              assert 0 < hot < cold, (kind, hot)
+              assert lifetime - 1 <= refreshed <= lifetime, (kind, refreshed)
+          print('Native positive and NXDOMAIN cache: PASS (cold miss, hot hit, expiry miss; TTL decay and refresh)')
+          PY
