@@ -1560,3 +1560,95 @@ jobs:
               assert lifetime - 1 <= refreshed <= lifetime, (kind, refreshed)
           print('Native positive and NXDOMAIN cache: PASS (cold miss, hot hit, expiry miss; TTL decay and refresh)')
           PY
+
+      - name: (R9-A) Google DoH cold start via Quad9 bootstrap
+        id: dnscrypt-proxy_bootstrap_quad9_cold
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_cache_native.outcome == 'success' && steps.dnscrypt-proxy_compose.outcome == 'success' }}
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          # Requirement: cold start using the existing Quad9 endpoint only.
+          # Unknown: actual bootstrap response and log correlation on the runner.
+          # Risk: system DNS can be a last resort; reject that path for this test.
+          # Verification: new upstream A log, native address cache and four DNS queries.
+          # Scope: no failover injection, no changes to existing services.
+          source "$config_dir/test-functions.sh"
+          r9="$config_dir/r9-a"
+          mkdir -p "$r9"
+          port=15491
+          name=dnscrypt-r9-a-quad9
+          upstream=dnscrypt-r3-bootstrap_quad9
+          python3 - "$config_dir/ecs.toml" "$r9/quad9.toml" "$port" <<'PY'
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          base = Path(sys.argv[1]).read_text()
+          original = tomllib.loads(base)
+          port = int(sys.argv[3])
+          assert original['server_names'] == ['google-doh']
+          assert original['bootstrap_resolvers'] == ['127.0.0.1:15332', '127.0.0.1:15331']
+          assert original['ignore_system_dns'] and not original['cache']
+          assert not original['http3'] and 'edns_client_subnet' not in original
+          updates = {
+              'listen_addresses': repr([f'127.0.0.1:{port}']),
+              'bootstrap_resolvers': "['127.0.0.1:15331']",
+              'log_level': '0',
+          }
+          lines = base.splitlines(keepends=True)
+          for key, value in updates.items():
+              indexes = [i for i, line in enumerate(lines) if line.startswith(key + ' = ')]
+              assert len(indexes) == 1, key
+              lines[indexes[0]] = f'{key} = {value}\n'
+          candidate = ''.join(lines)
+          expected = dict(original, listen_addresses=[f'127.0.0.1:{port}'],
+                          bootstrap_resolvers=['127.0.0.1:15331'], log_level=0)
+          assert tomllib.loads(candidate) == expected
+          Path(sys.argv[2]).write_text(candidate)
+          PY
+          docker exec "$upstream" cat /tmp/query.log > "$r9/quad9.before"
+          docker run --detach --name "$name" --platform linux/amd64 --network host \
+            --cap-drop ALL --security-opt no-new-privileges:true --env DEBUG=1 \
+            --mount "type=bind,src=$r9/quad9.toml,dst=/etc/dnscrypt-proxy/dnscrypt-proxy.toml,readonly" \
+            "$image" --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+          result=0
+          verify_instance r9-a-quad9 "$port" "$name" || result=$?
+          docker logs --timestamps "$name" > "$r9/native.log" 2>&1
+          docker exec "$upstream" cat /tmp/query.log > "$r9/quad9.after"
+          docker exec "$name" cat /tmp/query.log > "$r9/business.log"
+          cat "$r9/native.log" "$r9/business.log"
+          test "$result" = 0
+          python3 - "$r9" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          before = (root / 'quad9.before').read_bytes()
+          after = (root / 'quad9.after').read_bytes()
+          assert after.startswith(before), 'Quad9 query log was truncated or replaced'
+          delta = after[len(before):].decode()
+          print(delta, end='')
+
+          def entries(log):
+              for line in log.splitlines():
+                  fields = line.split('\t')
+                  if len(fields) == 8:
+                      yield [field.strip('"') for field in fields]
+
+          observed = [e for e in entries(delta)
+                      if e[2].rstrip('.').lower() == 'dns.google' and e[3] == 'A'
+                      and e[4] == 'PASS' and e[6].startswith('quad9-')]
+          assert observed, 'No new successful Quad9 A query for dns.google'
+          native = (root / 'native.log').read_text()
+          bootstrap = re.search(r'Resolving server host \[dns\.google\] using bootstrap resolvers over (udp|tcp)', native)
+          cached = re.search(r'\[dns\.google\] cached (?:IP \[|\d+ IP addresses \(first: )', native)
+          assert bootstrap and cached and bootstrap.start() < cached.start(), 'Missing cold-start address evidence'
+          assert 'Trying with the system resolver as a last resort' not in native, 'System DNS fallback observed'
+          business = [e for e in entries((root / 'business.log').read_text())
+                      if e[2].rstrip('.').lower() == 'example.com'
+                      and e[4] == 'PASS' and e[6] == 'google-doh']
+          assert sum(e[3] == 'A' for e in business) >= 2, 'Missing successful Google A queries'
+          assert sum(e[3] == 'AAAA' for e in business) >= 2, 'Missing successful Google AAAA queries'
+          print('Quad9-only bootstrap: PASS (cold start, native IP cache, DNS UDP/TCP A/AAAA 4/4; no system fallback observed)')
+          PY
