@@ -1275,3 +1275,157 @@ jobs:
           else:
               print('IPv6 ECS: INCONCLUSIVE (no exact /56 agreement; inspect upstream behavior)')
           PY
+
+      - name: (R7.0) Prepare HTTP transport experiment
+        id: dnscrypt-proxy_http_prepare
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_ipv6_prepare.outcome == 'success' && steps.dnscrypt-proxy_ipv6_transport.outcome == 'success' && steps.dnscrypt-proxy_ipv6_ecs.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          # Requirements: identical Google IPv4 DoH endpoint, no ECS or local DNS cache.
+          # Unknowns: runner UDP/443 reachability, curl HTTP/3 capability, package version.
+          # Risks: fallback can make a successful DNS query appear to be HTTP/3.
+          # Verification: native TLS ALPN, per-query transport selection and fallback logs.
+          r7="$config_dir/r7"
+          mkdir -p "$r7"
+          echo "r7=$r7" >> "$GITHUB_ENV"
+          python3 - "$config_dir" <<'PY'
+          import base64
+          import struct
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          out = root / 'r7'
+          base = (root / 'ecs.toml').read_text()
+          baseline = tomllib.loads(base)
+          assert baseline['server_names'] == ['google-doh']
+          assert not baseline['cache'] and 'edns_client_subnet' not in baseline
+          # Fixed public IPv4, normal SNI/certificate validation, no private stamp.
+          def lp(value):
+              raw = value.encode('ascii')
+              return bytes([len(raw)]) + raw
+          stamp = 'sdns://' + base64.urlsafe_b64encode(
+              b'\x02' + bytes(8) + lp('8.8.8.8') + b'\x00' + lp('dns.google') + lp('/dns-query')
+          ).decode().rstrip('=')
+          for mode, port, h3, probe in [('h2', 15471, False, False),
+                                        ('h3-auto', 15472, True, False),
+                                        ('h3-probe', 15473, True, True)]:
+              listeners = [f'127.0.0.1:{port}']
+              values = {'listen_addresses': repr(listeners), 'http3': str(h3).lower(),
+                        'http3_probe': str(probe).lower(), 'log_level': '0', 'stamp': repr(stamp)}
+              lines = base.splitlines(keepends=True)
+              for key, value in values.items():
+                  indexes = [i for i, line in enumerate(lines) if line.startswith(key + ' = ')]
+                  assert len(indexes) == 1, key
+                  lines[indexes[0]] = f'{key} = {value}\n'
+              config = ''.join(lines)
+              expected = dict(baseline, listen_addresses=listeners, http3=h3, http3_probe=probe,
+                              log_level=0, static={'google-doh': {'stamp': stamp}})
+              assert tomllib.loads(config) == expected
+              (out / f'{mode}.toml').write_text(config)
+          # RFC 8484 wire-format GET control; ID zero, example.com A, RD=1.
+          packet = struct.pack('!6H', 0, 0x0100, 1, 0, 0, 0) + b'\x07example\x03com\x00\x00\x01\x00\x01'
+          (out / 'wire.txt').write_text(base64.urlsafe_b64encode(packet).decode().rstrip('='))
+          print('Prepared three isolated HTTP transport configurations')
+          PY
+          curl --version
+          # Optional independent controls. Never install an HTTP/3 client solely for this test.
+          wire="$(cat "$r7/wire.txt")"
+          for mode in h2 h3; do
+            if [[ "$mode" == h2 ]]; then
+              feature=HTTP2; option=--http2; expected=2
+            else
+              feature=HTTP3; option=--http3-only; expected=3
+            fi
+            if ! curl --version | grep '^Features:' | grep -qw "$feature"; then
+              echo "Direct $mode: SKIP (curl lacks $feature)"
+              continue
+            fi
+            if version=$(curl --disable -4 --noproxy '*' --proto '=https' "$option" \
+              --resolve 'dns.google:443:8.8.8.8' --connect-timeout 5 --max-time 15 \
+              --fail --silent --show-error --get --data-urlencode "dns=$wire" \
+              -H 'Accept: application/dns-message' --dump-header "$r7/$mode.headers" \
+              --output "$r7/$mode.wire" --write-out '%{http_version}' https://dns.google/dns-query); then
+              grep -iE '^(HTTP/|alt-svc:|content-type:)' "$r7/$mode.headers" || true
+              python3 - "$r7/$mode.wire" "$version" "$expected" "$mode" <<'PY'
+          import struct
+          import sys
+          from pathlib import Path
+          data = Path(sys.argv[1]).read_bytes()
+          valid = False
+          if len(data) >= 12:
+              ident, flags, questions, answers, _, _ = struct.unpack('!6H', data[:12])
+              valid = ident == 0 and bool(flags & 0x8000) and not (flags & 15) and questions == 1 and answers > 0
+          status = 'PASS' if valid and sys.argv[2] == sys.argv[3] else 'INCONCLUSIVE'
+          print(f'Direct {sys.argv[4]}: {status}; HTTP version={sys.argv[2]}; DNS header valid={valid}')
+          PY
+            else
+              echo "Direct $mode: INCONCLUSIVE (connection/request failed)"
+            fi
+          done
+
+      - name: (R7.1) Google DoH native HTTP/2 and HTTP/3
+        id: dnscrypt-proxy_http_native
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_http_prepare.outcome == 'success' }}
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          source "$config_dir/test-functions.sh"
+          for mode in h2 h3-auto h3-probe; do
+            case "$mode" in h2) port=15471;; h3-auto) port=15472;; h3-probe) port=15473;; esac
+            name="dnscrypt-r7-$mode"
+            echo "::group::Native $mode"
+            docker run --detach --name "$name" --platform linux/amd64 --network host \
+              --cap-drop ALL --security-opt no-new-privileges:true \
+              --mount "type=bind,src=$r7/$mode.toml,dst=/etc/dnscrypt-proxy/dnscrypt-proxy.toml,readonly" \
+              "$image" --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+            ready=0
+            deadline=$((SECONDS + 65))
+            while (( SECONDS < deadline )); do
+              if query "$port" A +notcp >/dev/null 2>&1; then ready=1; break; fi
+              [[ "$(docker inspect -f '{{.State.Running}}' "$name")" == true ]] || break
+              sleep 2
+            done
+            docker logs --timestamps "$name" > "$r7/$mode.start.log" 2>&1
+            cat "$r7/$mode.start.log"
+            test "$ready" = 1
+            before="$(wc -l < "$r7/$mode.start.log")"
+            for transport in +notcp +tcp; do
+              for type in A AAAA; do query "$port" "$type" "$transport"; done
+            done
+            docker logs --timestamps "$name" > "$r7/$mode.all.log" 2>&1
+            tail -n "+$((before + 1))" "$r7/$mode.all.log" > "$r7/$mode.queries.log"
+            cat "$r7/$mode.queries.log"
+            docker exec "$name" cat /tmp/query.log
+            # quic-go uses an unconnected UDP socket; socket ownership is supporting evidence only.
+            pid="$(docker inspect --format '{{.State.Pid}}' "$name")"
+            sudo ss -Huanp | grep -F "pid=$pid," || true
+            sudo ss -Htnp state established | grep -F "pid=$pid," || true
+            python3 - "$r7" "$mode" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+          root, mode = Path(sys.argv[1]), sys.argv[2]
+          startup = (root / f'{mode}.start.log').read_text()
+          queries = (root / f'{mode}.queries.log').read_text()
+          protocols = re.findall(r'\[google-doh\] TLS version: .*? - Protocol: (\S+) -', startup)
+          selected = len(re.findall(r'(?:Using|Probing) HTTP/3 transport for \[dns\.google(?::443)?\]', queries))
+          fallback = len(re.findall(r'falling back to HTTP/2', queries))
+          startup_fallback = len(re.findall(r'falling back to HTTP/2', startup))
+          print(f'{mode}: startup ALPN={protocols}; startup fallback={startup_fallback}; query H3 selections={selected}; query fallback={fallback}')
+          if mode == 'h2':
+              if protocols and all(p == 'h2' for p in protocols) and not selected and not fallback:
+                  print('Native h2: PASS (HTTP/2 ALPN, DNS 4/4)')
+              else:
+                  raise SystemExit('Native h2: FAIL (unexpected or absent ALPN evidence)')
+          elif protocols and protocols[-1] == 'h3' and selected >= 4 and not fallback:
+              print(f'Native {mode}: PASS (HTTP/3 ALPN and four query selections without fallback)')
+          elif (startup_fallback or fallback) and protocols and protocols[-1] == 'h2':
+              print(f'Native {mode}: FALLBACK (HTTP/2 startup ALPN; H3 failure observed; DNS 4/4)')
+          else:
+              print(f'Native {mode}: INCONCLUSIVE (DNS 4/4, insufficient H3 evidence)')
+          PY
+            echo '::endgroup::'
+          done
