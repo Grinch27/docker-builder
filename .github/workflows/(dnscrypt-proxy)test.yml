@@ -1,0 +1,844 @@
+# Requirements: public-only six-instance runtime test with four bootstrap stages.
+# Unknowns: hosted upstream reachability, package compatibility, actual bootstrap use.
+# Follow-up: ECS, IPv6 transport, HTTP/3, caching and performance are separate experiments.
+# R1.5/R1.6 are baseline instances; no ECS override or Dallas location is asserted.
+# Reference: native Buildx and outcome-gated Steps from the VPN integration workflow.
+# Risks/verification: R4 changes DNS only on the disposable hosted runner.
+# R4 uses explicit container DNS; daemon-wide defaults and IPv6 are not certified.
+# Public DNS exit observations are not proof of absence of DNS bypass.
+name: "(dnscrypt-proxy)test"
+
+'on':
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/(dnscrypt-proxy)test.yml'
+
+run-name: >-
+  DNSCrypt Proxy -
+  ${{ github.event_name }} -
+  ${{ github.ref_name }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+  DEBCONF_NONINTERACTIVE_SEEN: "true"
+  APT_LISTCHANGES_FRONTEND: none
+  NEEDRESTART_MODE: a
+  TZ: Etc/UTC
+  DISPLAY_TZ: Etc/UTC
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+  # Git
+  GIT_TERMINAL_PROMPT: "0"
+  # Docker/BuildKit
+  DOCKER_BUILDKIT: "1"
+
+jobs:
+  runner-image:
+    name: ubuntu-latest - runner-image
+    runs-on: ubuntu-latest
+    outputs:
+      RUNNER_IMAGE: ${{ steps.runner-image_resolve.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Resolve runner-image
+        id: runner-image_resolve
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+
+  test:
+    name: >-
+      ${{ needs.runner-image.outputs.RUNNER_IMAGE }} -
+      Integration Test
+    needs: runner-image
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    timeout-minutes: 45
+    env:
+      image: local/dnscrypt-proxy:latest
+    steps:
+      - name: Checkout source
+        id: source_checkout
+        uses: actions/checkout@main
+        with:
+          persist-credentials: false
+
+      - name: (R0) Build DNSCrypt Proxy image
+        id: dnscrypt-proxy_build
+        if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
+        timeout-minutes: 8
+        run: |
+          set -euxo pipefail
+          docker pull --platform linux/amd64 alpine:edge
+          base_image="$(docker image inspect --format '{{index .RepoDigests 0}}' alpine:edge)"
+          echo "base_image=$base_image" >> "$GITHUB_OUTPUT"
+          docker buildx build \
+            --platform linux/amd64 \
+            --pull \
+            --load \
+            --file application/dnscrypt-proxy/latest.Dockerfile \
+            --build-arg base_image="$base_image" \
+            --tag "$image" \
+            application/dnscrypt-proxy
+          docker run --rm "$image" --version
+
+      - name: (R0) Prepare DNSCrypt Proxy configuration
+        id: dnscrypt-proxy_config
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_build.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          set -euxo pipefail
+          if ! command -v dig >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends dnsutils
+          fi
+          config_dir="$RUNNER_TEMP/dnscrypt-proxy-test"
+          mkdir -p "$config_dir"
+          echo "config_dir=$config_dir" >> "$GITHUB_ENV"
+          docker pull --platform linux/amd64 python:3-alpine
+          docker network create --driver bridge dnscrypt-client-test
+          bridge_gateway="$(docker network inspect --format '{{range .IPAM.Config}}{{if .Gateway}}{{println .Gateway}}{{end}}{{end}}' bridge | grep -m1 -E '^[0-9.]+$')"
+          custom_gateway="$(docker network inspect --format '{{range .IPAM.Config}}{{if .Gateway}}{{println .Gateway}}{{end}}{{end}}' dnscrypt-client-test | grep -m1 -E '^[0-9.]+$')"
+          printf 'bridge_gateway=%s\ncustom_gateway=%s\n' "$bridge_gateway" "$custom_gateway" >> "$GITHUB_ENV"
+          python3 - "$config_dir" "$bridge_gateway" "$custom_gateway" <<'PY'
+          import base64
+          import sys
+          from pathlib import Path
+
+          def doh_stamp(host):
+              # DoH protocol, no property claims, no fixed IP, no certificate pin.
+              host_bytes = host.encode('ascii')
+              path = b'/dns-query'
+              data = (b'\x02' + bytes(8) + b'\x00\x00' + bytes([len(host_bytes)])
+                      + host_bytes + bytes([len(path)]) + path)
+              return 'sdns://' + base64.urlsafe_b64encode(data).decode().rstrip('=')
+
+          stages = [
+              ('bootstrap_ali', 15311, ['223.5.5.5:53', '223.6.6.6:53'], 'ali'),
+              ('bootstrap_cisco', 15321, ['127.0.0.1:15311'], 'cisco'),
+              ('bootstrap_quad9', 15331, ['127.0.0.1:15321'], 'quad9'),
+              ('bootstrap_google', 15332, ['127.0.0.1:15321'], 'google'),
+              ('ecs', 15341, ['127.0.0.1:15332', '127.0.0.1:15331'], 'google'),
+              ('ecs_dallas', 15342, ['127.0.0.1:15332', '127.0.0.1:15331'], 'google'),
+          ]
+          sources = {
+              'cisco': (['cisco'], 'public-resolvers',
+                        ['https://raw.githubusercontent.com/DNSCrypt/dnscrypt-resolvers/master/v3/public-resolvers.md',
+                         'https://download.dnscrypt.info/dnscrypt-resolvers/v3/public-resolvers.md'],
+                        'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3', ''),
+              'quad9': (['quad9-dnscrypt-ip4-nofilter-ecs-pri', 'quad9-dnscrypt-ip4-nofilter-ecs-alt'],
+                        'quad9-resolvers',
+                        ['https://raw.githubusercontent.com/Quad9DNS/dnscrypt-settings/main/dnscrypt/quad9-resolvers.md',
+                         'https://quad9.net/dnscrypt/quad9-resolvers.md'],
+                        'RWTp2E4t64BrL651lEiDLNon+DqzPG4jhZ97pfdNkcq1VDdocLKvl5FW', 'quad9-'),
+          }
+          for instance, port, bootstrap, provider in stages:
+              is_dnscrypt = provider in sources
+              if is_dnscrypt:
+                  names, source, urls, key, prefix = sources[provider]
+              else:
+                  names = ['alidns' if provider == 'ali' else 'google-doh']
+              listeners = [f'127.0.0.1:{port}']
+              if instance == 'ecs':
+                  listeners += ['127.0.0.1:53', *(f'{ip}:53' for ip in sys.argv[2:])]
+              config = f'''server_names = {names!r}
+          listen_addresses = {listeners!r}
+          max_clients = 128
+          ipv4_servers = true
+          ipv6_servers = false
+          dnscrypt_servers = {str(is_dnscrypt).lower()}
+          doh_servers = {str(not is_dnscrypt).lower()}
+          odoh_servers = false
+          require_dnssec = false
+          require_nolog = false
+          require_nofilter = false
+          force_tcp = false
+          http3 = false
+          http3_probe = false
+          timeout = 10000
+          bootstrap_resolvers = {bootstrap!r}
+          ignore_system_dns = true
+          netprobe_timeout = -1
+          cache = false
+          block_ipv6 = false
+          log_level = 2
+          use_syslog = false
+          [query_log]
+          file = '/tmp/query.log'
+          format = 'tsv'
+          '''
+              if is_dnscrypt:
+                  config += f'''[sources.{source}]
+          urls = {urls!r}
+          cache_file = '/tmp/{source}.md'
+          minisign_key = '{key}'
+          refresh_delay = 72
+          prefix = '{prefix}'
+          '''
+              else:
+                  host = 'dns.alidns.com' if provider == 'ali' else 'dns.google'
+                  config += f"[static.'{names[0]}']\nstamp = '{doh_stamp(host)}'\n"
+              (Path(sys.argv[1]) / f'{instance}.toml').write_text(config, encoding='utf-8')
+          PY
+          cat > "$config_dir/test-functions.sh" <<'BASH'
+          query() {
+            local port="$1" type="$2" transport="$3" reply
+            reply="$(dig @127.0.0.1 -p "$port" example.com "$type" "$transport" \
+              +time=3 +tries=1 +noall +comments +answer)" || return 1
+            printf '%s\n' "$reply"
+            grep -q 'status: NOERROR' <<< "$reply" && \
+              awk -v type="$type" '$4 == type {found=1} END {exit !found}' <<< "$reply"
+          }
+          test_instance() {
+            local instance="$1" port="$2" name="dnscrypt-r1-$1"
+            local -a capabilities=()
+            if [[ "$instance" == ecs ]]; then
+              capabilities=(--cap-add NET_BIND_SERVICE)
+            fi
+            docker run --detach \
+              --name "$name" \
+              --platform linux/amd64 \
+              --network host \
+              --cap-drop ALL "${capabilities[@]}" \
+              --security-opt no-new-privileges:true \
+              --mount "type=bind,src=$config_dir/$instance.toml,dst=/etc/dnscrypt-proxy/dnscrypt-proxy.toml,readonly" \
+              "$image" --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+            verify_instance "$instance" "$port" "$name"
+          }
+          verify_instance() {
+            local instance="$1" port="$2" name="$3" ready=0
+            local transport type
+            echo "::group::$instance ($port)"
+            local deadline=$((SECONDS + 65))
+            while (( SECONDS < deadline )); do
+              if query "$port" A +notcp >/dev/null 2>&1; then
+                ready=1
+                break
+              fi
+              [[ "$(docker inspect -f '{{.State.Running}}' "$name")" == true ]] || break
+              sleep 2
+            done
+            docker logs --timestamps "$name"
+            if (( ! ready )); then
+              echo "::error::$instance did not become ready"
+              return 1
+            fi
+            for transport in +notcp +tcp; do
+              for type in A AAAA; do
+                query "$port" "$type" "$transport" || return 1
+              done
+            done
+            echo "::endgroup::"
+          }
+          test_stage4() {
+            local instance="$1" port="$2" upstream before after observed=0
+            for upstream in bootstrap_google bootstrap_quad9; do
+              docker exec "dnscrypt-r1-$upstream" cat /tmp/query.log > "$config_dir/$upstream.before"
+            done
+            test_instance "$instance" "$port"
+            for upstream in bootstrap_google bootstrap_quad9; do
+              before="$(wc -l < "$config_dir/$upstream.before")"
+              docker exec "dnscrypt-r1-$upstream" cat /tmp/query.log > "$config_dir/$upstream.after"
+              after="$config_dir/$instance-$upstream.log"
+              tail -n "+$((before + 1))" "$config_dir/$upstream.after" > "$after"
+              if grep -Fi 'dns.google' "$after"; then
+                echo "$instance: bootstrap query observed at $upstream"
+                observed=1
+              fi
+            done
+            if (( ! observed )); then
+              echo "::error::$instance bootstrap query not observed"
+              return 1
+            fi
+          }
+          BASH
+
+      - name: (R1.1) AliDNS DoH standalone
+        id: dnscrypt-proxy_bootstrap_ali
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_config.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          source "$config_dir/test-functions.sh"
+          test_instance bootstrap_ali 15311
+
+      - name: (R1.2) Cisco DNSCrypt with AliDNS bootstrap
+        id: dnscrypt-proxy_bootstrap_cisco
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_bootstrap_ali.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          source "$config_dir/test-functions.sh"
+          test_instance bootstrap_cisco 15321
+
+      - name: (R1.3) Quad9 DNSCrypt with Cisco bootstrap
+        id: dnscrypt-proxy_bootstrap_quad9
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_bootstrap_cisco.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          source "$config_dir/test-functions.sh"
+          test_instance bootstrap_quad9 15331
+
+      - name: (R1.4) Google DoH with Cisco bootstrap
+        id: dnscrypt-proxy_bootstrap_google
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_bootstrap_cisco.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          source "$config_dir/test-functions.sh"
+          test_instance bootstrap_google 15332
+
+      - name: (R1.5) Google DoH ECS baseline
+        id: dnscrypt-proxy_ecs
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_bootstrap_quad9.outcome == 'success' && steps.dnscrypt-proxy_bootstrap_google.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          source "$config_dir/test-functions.sh"
+          test_stage4 ecs 15341
+
+      - name: (R1.6) Google DoH ECS Dallas baseline
+        id: dnscrypt-proxy_ecs_dallas
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_bootstrap_quad9.outcome == 'success' && steps.dnscrypt-proxy_bootstrap_google.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          source "$config_dir/test-functions.sh"
+          test_stage4 ecs_dallas 15342
+
+      - name: (R2) Inspect DNSCrypt Proxy bootstrap logs
+        id: dnscrypt-proxy_bootstrap_logs
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_bootstrap_ali.outcome == 'success' && steps.dnscrypt-proxy_bootstrap_cisco.outcome == 'success' && steps.dnscrypt-proxy_bootstrap_quad9.outcome == 'success' && steps.dnscrypt-proxy_bootstrap_google.outcome == 'success' && steps.dnscrypt-proxy_ecs.outcome == 'success' && steps.dnscrypt-proxy_ecs_dallas.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          for instance in bootstrap_ali bootstrap_cisco bootstrap_quad9 bootstrap_google; do
+            echo "::group::Bootstrap query log: $instance"
+            docker exec "dnscrypt-r1-$instance" cat /tmp/query.log | tee "$config_dir/$instance.log"
+            echo "::endgroup::"
+          done
+          # Cold-start source resolution and DoH hostname resolution, not business forwarding.
+          grep -Eiq 'raw\.githubusercontent\.com|download\.dnscrypt\.info' "$config_dir/bootstrap_ali.log"
+          grep -Eiq 'raw\.githubusercontent\.com|quad9\.net' "$config_dir/bootstrap_cisco.log"
+          grep -Fiq 'dns.google' "$config_dir/bootstrap_cisco.log"
+          grep -Fiq 'dns.google' "$config_dir/bootstrap_quad9.log" "$config_dir/bootstrap_google.log"
+          echo 'Bootstrap names observed; alternate-resolver failover was not exercised.'
+
+      - name: (R3) Docker Compose deployment
+        id: dnscrypt-proxy_compose
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_bootstrap_logs.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          # Reuse public-only R1 configs; keep Compose running for subsequent DNS clients.
+          # R1 and R3 share listener addresses. Stop R1 before starting R3.
+          docker compose version
+          source "$config_dir/test-functions.sh"
+          compose_file="$config_dir/docker-compose.yml"
+          # Embed only the public R0 configuration; no configuration mounts are needed.
+          {
+            cat <<'COMPOSE'
+          name: dnscrypt-proxy-r3
+          services:
+          COMPOSE
+            cat <<'COMPOSE'
+            # Stage 1 / Priority 1
+            dnscrypt-proxy_bootstrap_ali:
+              container_name: dnscrypt-r3-bootstrap_ali
+              image: local/dnscrypt-proxy:latest
+              platform: linux/amd64
+              pull_policy: never
+              restart: "no"
+              network_mode: host
+              privileged: false
+              security_opt:
+                - no-new-privileges:true
+              cap_drop:
+                - ALL
+              logging:
+                driver: local
+                options:
+                  max-size: "256k"
+                  max-file: "2"
+              environment:
+                TZ: Etc/UTC
+              stdin_open: false
+              tty: false
+              entrypoint: []
+              command:
+                - /bin/sh
+                - -euxc
+                - |
+                  uname -a
+                  mkdir -p /etc/dnscrypt-proxy
+                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+          COMPOSE
+            sed 's/^/        /' "$config_dir/bootstrap_ali.toml"
+            cat <<'COMPOSE'
+                  EOF
+                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+          COMPOSE
+            cat <<'COMPOSE'
+            # Stage 2 / Priority 1
+            dnscrypt-proxy_bootstrap_cisco:
+              container_name: dnscrypt-r3-bootstrap_cisco
+              image: local/dnscrypt-proxy:latest
+              platform: linux/amd64
+              pull_policy: never
+              restart: "no"
+              network_mode: host
+              privileged: false
+              security_opt:
+                - no-new-privileges:true
+              cap_drop:
+                - ALL
+              logging:
+                driver: local
+                options:
+                  max-size: "256k"
+                  max-file: "2"
+              environment:
+                TZ: Etc/UTC
+              stdin_open: false
+              tty: false
+              entrypoint: []
+              command:
+                - /bin/sh
+                - -euxc
+                - |
+                  uname -a
+                  mkdir -p /etc/dnscrypt-proxy
+                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+          COMPOSE
+            sed 's/^/        /' "$config_dir/bootstrap_cisco.toml"
+            cat <<'COMPOSE'
+                  EOF
+                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+          COMPOSE
+            cat <<'COMPOSE'
+            # Stage 3 / Priority 1
+            dnscrypt-proxy_bootstrap_quad9:
+              container_name: dnscrypt-r3-bootstrap_quad9
+              image: local/dnscrypt-proxy:latest
+              platform: linux/amd64
+              pull_policy: never
+              restart: "no"
+              network_mode: host
+              privileged: false
+              security_opt:
+                - no-new-privileges:true
+              cap_drop:
+                - ALL
+              logging:
+                driver: local
+                options:
+                  max-size: "256k"
+                  max-file: "2"
+              environment:
+                TZ: Etc/UTC
+              stdin_open: false
+              tty: false
+              entrypoint: []
+              command:
+                - /bin/sh
+                - -euxc
+                - |
+                  uname -a
+                  mkdir -p /etc/dnscrypt-proxy
+                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+          COMPOSE
+            sed 's/^/        /' "$config_dir/bootstrap_quad9.toml"
+            cat <<'COMPOSE'
+                  EOF
+                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+          COMPOSE
+            cat <<'COMPOSE'
+            # Stage 3 / Priority 2
+            dnscrypt-proxy_bootstrap_google:
+              container_name: dnscrypt-r3-bootstrap_google
+              image: local/dnscrypt-proxy:latest
+              platform: linux/amd64
+              pull_policy: never
+              restart: "no"
+              network_mode: host
+              privileged: false
+              security_opt:
+                - no-new-privileges:true
+              cap_drop:
+                - ALL
+              logging:
+                driver: local
+                options:
+                  max-size: "256k"
+                  max-file: "2"
+              environment:
+                TZ: Etc/UTC
+              stdin_open: false
+              tty: false
+              entrypoint: []
+              command:
+                - /bin/sh
+                - -euxc
+                - |
+                  uname -a
+                  mkdir -p /etc/dnscrypt-proxy
+                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+          COMPOSE
+            sed 's/^/        /' "$config_dir/bootstrap_google.toml"
+            cat <<'COMPOSE'
+                  EOF
+                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+          COMPOSE
+            cat <<'COMPOSE'
+            # Stage 4 / Priority 1
+            dnscrypt-proxy_ecs:
+              container_name: dnscrypt-r3-ecs
+              image: local/dnscrypt-proxy:latest
+              platform: linux/amd64
+              pull_policy: never
+              restart: "no"
+              network_mode: host
+              privileged: false
+              security_opt:
+                - no-new-privileges:true
+              cap_drop:
+                - ALL
+              cap_add:
+                - NET_BIND_SERVICE
+              logging:
+                driver: local
+                options:
+                  max-size: "256k"
+                  max-file: "2"
+              environment:
+                TZ: Etc/UTC
+              stdin_open: false
+              tty: false
+              entrypoint: []
+              command:
+                - /bin/sh
+                - -euxc
+                - |
+                  uname -a
+                  mkdir -p /etc/dnscrypt-proxy
+                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+          COMPOSE
+            sed 's/^/        /' "$config_dir/ecs.toml"
+            cat <<'COMPOSE'
+                  EOF
+                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+          COMPOSE
+            cat <<'COMPOSE'
+            # Stage 4 / Priority 2
+            dnscrypt-proxy_ecs_dallas:
+              container_name: dnscrypt-r3-ecs_dallas
+              image: local/dnscrypt-proxy:latest
+              platform: linux/amd64
+              pull_policy: never
+              restart: "no"
+              network_mode: host
+              privileged: false
+              security_opt:
+                - no-new-privileges:true
+              cap_drop:
+                - ALL
+              logging:
+                driver: local
+                options:
+                  max-size: "256k"
+                  max-file: "2"
+              environment:
+                TZ: Etc/UTC
+              stdin_open: false
+              tty: false
+              entrypoint: []
+              command:
+                - /bin/sh
+                - -euxc
+                - |
+                  uname -a
+                  mkdir -p /etc/dnscrypt-proxy
+                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+          COMPOSE
+            sed 's/^/        /' "$config_dir/ecs_dallas.toml"
+            cat <<'COMPOSE'
+                  EOF
+                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+          COMPOSE
+          } > "$compose_file"
+          docker compose -f "$compose_file" config --quiet
+          for instance in ecs_dallas ecs bootstrap_google bootstrap_quad9 bootstrap_cisco bootstrap_ali; do
+            docker stop --time 10 "dnscrypt-r1-$instance"
+          done
+          # Explicit stage order; ready DNS responses, not just container start, gate the next service.
+          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_ali
+          verify_instance bootstrap_ali 15311 dnscrypt-r3-bootstrap_ali
+          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_cisco
+          verify_instance bootstrap_cisco 15321 dnscrypt-r3-bootstrap_cisco
+          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_quad9
+          verify_instance bootstrap_quad9 15331 dnscrypt-r3-bootstrap_quad9
+          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_google
+          verify_instance bootstrap_google 15332 dnscrypt-r3-bootstrap_google
+          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_ecs
+          verify_instance ecs 15341 dnscrypt-r3-ecs
+          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_ecs_dallas
+          verify_instance ecs_dallas 15342 dnscrypt-r3-ecs_dallas
+          docker compose -f "$compose_file" ps
+          docker compose -f "$compose_file" logs --timestamps
+
+      - name: (R4.0) Prepare DNS client observations
+        id: dnscrypt-proxy_r4_prepare
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_compose.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          # Validate standard DNS port before changing any client configuration.
+          for address in 127.0.0.1 "$bridge_gateway" "$custom_gateway"; do
+            for transport in +notcp +tcp; do
+              reply="$(dig @"$address" example.com A "$transport" +time=3 +tries=1 +noall +comments +answer)"
+              printf '%s\n' "$reply"
+              grep -q 'status: NOERROR' <<< "$reply"
+              awk '$4 == "A" {found=1} END {exit !found}' <<< "$reply"
+            done
+          done
+          cat > "$config_dir/dns-probe.py" <<'PY'
+          # Unique public test name: NXDOMAIN is acceptable, transport failure is not.
+          import socket
+          import sys
+
+          try:
+              print(socket.getaddrinfo(sys.argv[1], None, socket.AF_UNSPEC))
+          except socket.gaierror as exc:
+              if exc.errno != socket.EAI_NONAME:
+                  raise
+              print('NXDOMAIN/no address:', sys.argv[1])
+          PY
+          cat > "$config_dir/dns-client-functions.sh" <<'BASH'
+          probe_name() {
+            printf 'dnscrypt-%s-%s-%s.example.com\n' "$1" "$GITHUB_RUN_ID" "$(date +%s%N)"
+          }
+          require_local_query() {
+            local name="$1" attempt
+            for attempt in 1 2 3 4 5; do
+              if docker exec dnscrypt-r3-ecs cat /tmp/query.log | grep -Fi -- "$name"; then
+                return 0
+              fi
+              sleep 1
+            done
+            echo "::error::DNSCrypt query not observed: $name"
+            return 1
+          }
+          BASH
+          cat > "$config_dir/dns-observe.py" <<'PY'
+          # Requirements: public-only DNS exit observation via OS resolver.
+          # Unknowns: third-party API availability and authoritative reporting delay.
+          # Risks: the test operator observes synthetic queries and job egress.
+          # No browser DoH, credentials, user data or downloaded executable code.
+          import json
+          import re
+          import socket
+          import sys
+          import time
+          import urllib.request
+
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+          def fetch(path):
+              with opener.open('https://bash.ws/' + path, timeout=12) as response:
+                  return response.read().decode('utf-8')
+
+          def main():
+              test_id = fetch('id').strip()
+              if not re.fullmatch(r'[A-Za-z0-9-]{1,80}', test_id):
+                  raise ValueError('Unexpected test ID')
+              print('Test ID:', test_id, flush=True)
+              for index in range(1, 6):
+                  name = f'{index}.{test_id}.bash.ws'
+                  try:
+                      socket.getaddrinfo(name, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+                  except socket.gaierror as exc:
+                      print(f'{name}: {exc}', flush=True)
+              for _ in range(3):
+                  records = json.loads(fetch(f'dnsleak/test/{test_id}?json=2'))
+                  servers = [record for record in records if record.get('type') == 'dns']
+                  if servers:
+                      print(json.dumps(servers, ensure_ascii=False, indent=2))
+                      return
+                  time.sleep(2)
+              raise RuntimeError('No observed recursive DNS servers')
+
+          if __name__ == '__main__':
+              main()
+          PY
+          # Baseline is observation only, not a dependency for functional tests.
+          timeout 65s python3 "$config_dir/dns-observe.py" > "$config_dir/baseline.log" 2>&1 || echo '::warning::Baseline external observation unavailable'
+          cat "$config_dir/baseline.log"
+
+      - name: (R4.1) Runner DNS via DNSCrypt Proxy
+        id: dnscrypt-proxy_runner_dns
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_r4_prepare.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euxo pipefail
+          # Hosted Ubuntu VM only; preserve the native stub and NSS path.
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          systemctl is-active --quiet systemd-resolved
+          test "$(readlink -f /etc/resolv.conf)" = /run/systemd/resolve/stub-resolv.conf
+          resolvectl status
+          sudo install -d /run/systemd/resolved.conf.d
+          sudo tee /run/systemd/resolved.conf.d/99-dnscrypt-test.conf >/dev/null <<'EOF'
+          [Resolve]
+          DNS=
+          DNS=127.0.0.1
+          FallbackDNS=
+          Domains=
+          Domains=~.
+          DNSOverTLS=no
+          EOF
+          # Global route-only root prefers this resolver for ordinary public names.
+          # More specific or competing per-link DNS routes may still apply.
+          sudo systemctl restart systemd-resolved
+          sudo resolvectl flush-caches
+          resolvectl status
+          cat /etc/resolv.conf
+          getent ahosts example.com
+          dig example.com A +time=3 +tries=1
+          source "$config_dir/dns-client-functions.sh"
+          name="$(probe_name runner)"
+          python3 "$config_dir/dns-probe.py" "$name"
+          require_local_query "$name"
+
+      - name: (R4.2) Docker host network DNS
+        id: dnscrypt-proxy_host_dns
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_r4_prepare.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euxo pipefail
+          source "$config_dir/dns-client-functions.sh"
+          name="$(probe_name host)"
+          docker run --rm --platform linux/amd64 --network host --dns 127.0.0.1 \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            python:3-alpine /bin/sh -ec 'cat /etc/resolv.conf; python -c "import socket; print(socket.getaddrinfo(\"example.com\", 443))"'
+          docker run --rm --platform linux/amd64 --network host --dns 127.0.0.1 \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --volume "$config_dir/dns-probe.py:/tmp/dns-probe.py:ro" \
+            python:3-alpine python /tmp/dns-probe.py "$name"
+          require_local_query "$name"
+
+      - name: (R4.3) Docker default bridge DNS
+        id: dnscrypt-proxy_bridge_dns
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_r4_prepare.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euxo pipefail
+          source "$config_dir/dns-client-functions.sh"
+          name="$(probe_name bridge)"
+          docker run --rm --platform linux/amd64 --network bridge --dns "$bridge_gateway" \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            python:3-alpine /bin/sh -ec 'cat /etc/resolv.conf; python -c "import socket; print(socket.getaddrinfo(\"example.com\", 443))"'
+          docker run --rm --platform linux/amd64 --network bridge --dns "$bridge_gateway" \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --volume "$config_dir/dns-probe.py:/tmp/dns-probe.py:ro" \
+            python:3-alpine python /tmp/dns-probe.py "$name"
+          require_local_query "$name"
+
+      - name: (R4.4) Docker custom bridge DNS
+        id: dnscrypt-proxy_custom_dns
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_r4_prepare.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euxo pipefail
+          source "$config_dir/dns-client-functions.sh"
+          name="$(probe_name custom-bridge)"
+          docker run --rm --platform linux/amd64 --network dnscrypt-client-test --dns "$custom_gateway" \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            python:3-alpine /bin/sh -ec 'cat /etc/resolv.conf; python -c "import socket; print(socket.getaddrinfo(\"example.com\", 443))"'
+          docker run --rm --platform linux/amd64 --network dnscrypt-client-test --dns "$custom_gateway" \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --volume "$config_dir/dns-probe.py:/tmp/dns-probe.py:ro" \
+            python:3-alpine python /tmp/dns-probe.py "$name"
+          require_local_query "$name"
+
+      - name: (R4.5) Docker Compose client DNS
+        id: dnscrypt-proxy_compose_dns
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_r4_prepare.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          source "$config_dir/dns-client-functions.sh"
+          name="$(probe_name compose)"
+          cat > "$config_dir/client-compose.yml" <<'COMPOSE'
+          name: dnscrypt-client-r4
+          services:
+            client:
+              image: python:3-alpine
+              platform: linux/amd64
+              pull_policy: never
+              cap_drop:
+                - ALL
+              security_opt:
+                - no-new-privileges:true
+              dns:
+                - "${custom_gateway}"
+              volumes:
+                - "${config_dir}/dns-probe.py:/tmp/dns-probe.py:ro"
+                - "${config_dir}/dns-observe.py:/tmp/dns-observe.py:ro"
+              networks:
+                - client
+          networks:
+            client:
+              external: true
+              name: dnscrypt-client-test
+          COMPOSE
+          docker compose -f "$config_dir/client-compose.yml" run --rm --no-deps client \
+            /bin/sh -ec 'cat /etc/resolv.conf; python -c "import socket; print(socket.getaddrinfo(\"example.com\", 443))"'
+          docker compose -f "$config_dir/client-compose.yml" run --rm --no-deps client \
+            python /tmp/dns-probe.py "$name"
+          require_local_query "$name"
+
+      - name: (R4.6) Observe recursive DNS exits
+        id: dnscrypt-proxy_dns_exit
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_runner_dns.outcome == 'success' }}
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          observe() {
+            local context="$1" log="$config_dir/$1-observation.log" test_id
+            shift
+            echo "::group::DNS exit: $context"
+            if timeout 85s "$@" > "$log" 2>&1; then
+              cat "$log"
+              test_id="$(sed -n 's/^Test ID: //p' "$log")"
+              if [[ -n "$test_id" ]] && docker exec dnscrypt-r3-ecs cat /tmp/query.log | grep -Fi -- ".$test_id.bash.ws"; then
+                echo 'Local DNSCrypt query observed; external resolver list printed above.'
+              else
+                echo "::warning::$context: local query correlation unavailable"
+              fi
+            else
+              cat "$log"
+              echo "::warning::$context: external DNS observation unavailable"
+            fi
+            echo '::endgroup::'
+          }
+          observe runner python3 "$config_dir/dns-observe.py"
+          observe host docker run --rm --platform linux/amd64 --network host --dns 127.0.0.1 \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --volume "$config_dir/dns-observe.py:/tmp/dns-observe.py:ro" python:3-alpine python /tmp/dns-observe.py
+          observe bridge docker run --rm --platform linux/amd64 --network bridge --dns "$bridge_gateway" \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --volume "$config_dir/dns-observe.py:/tmp/dns-observe.py:ro" python:3-alpine python /tmp/dns-observe.py
+          observe custom-bridge docker run --rm --platform linux/amd64 --network dnscrypt-client-test --dns "$custom_gateway" \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --volume "$config_dir/dns-observe.py:/tmp/dns-observe.py:ro" python:3-alpine python /tmp/dns-observe.py
+          if [[ '${{ steps.dnscrypt-proxy_compose_dns.outcome }}' == success ]]; then
+            observe compose docker compose -f "$config_dir/client-compose.yml" run --rm --no-deps client python /tmp/dns-observe.py
+          fi
+          echo 'Observation only: no assertion of exclusive DNS use or browser DNS behavior.'
