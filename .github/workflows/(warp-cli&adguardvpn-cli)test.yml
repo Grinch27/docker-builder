@@ -483,6 +483,45 @@ jobs:
                 - -euc
                 - |
                   exec sleep infinity
+
+            # ========== Group 3: One-shot tools ==========
+            curl:
+              image: curlimages/curl:latest
+              platform: linux/amd64
+              profiles: [tools]
+              restart: "no"
+              read_only: true
+              cap_drop: [ALL]
+              security_opt:
+                - no-new-privileges:true
+              entrypoint: [curl]
+
+            python:
+              image: python:alpine
+              platform: linux/amd64
+              profiles: [tools]
+              restart: "no"
+              network_mode: none
+              read_only: true
+              cap_drop: [ALL]
+              security_opt:
+                - no-new-privileges:true
+              entrypoint:
+                - python
+                - -c
+                - |
+                  import base64
+                  import hmac
+                  import sys
+                  import time
+                  seed = ''.join(sys.stdin.read().split())
+                  key = base64.b32decode(seed + '=' * (-len(seed) % 8), casefold=True)
+                  timestamp = int(sys.argv[1]) if len(sys.argv) > 1 else int(time.time())
+                  digest = hmac.digest(key, (timestamp // 30).to_bytes(8, 'big'), 'sha1')
+                  offset = digest[-1] & 0x0f
+                  value = int.from_bytes(digest[offset:offset + 4], 'big') & 0x7fffffff
+                  print(f'{value % 1_000_000:06d}')
+              command: []
           secrets:
             warp_mdm_b64:
               environment: WARP_MDM_B64
@@ -579,6 +618,22 @@ jobs:
               ' || echo "Route observation exit=$?"
             fi
           fi
+          if (( trace_rc == 0 )); then
+            printf '%s\n' GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ |
+              docker compose -f "$compose_file" run --rm -T --no-deps python 59 |
+              docker compose -f "$compose_file" exec -T adguardvpn_cli /bin/sh -ec '
+                IFS= read -r code
+                test "$code" = 287082
+                printf "R1.5 public TOTP stdin handoff=PASS\n"
+              '
+            printf 'proxy-user = "runner:%s"\n' "$SOCKS_PASSWORD" |
+              docker compose -f "$compose_file" run --rm -T --no-deps curl \
+                --disable --config - --fail --silent --show-error \
+                --proxy socks5h://warp_cli:14664 --noproxy '' \
+                --connect-timeout 5 --max-time 20 \
+                --write-out '\nR1.5 curl container http=%{http_code} tls=%{ssl_verify_result}\n' \
+                https://connectivity.cloudflareclient.com/cdn-cgi/trace
+          fi
           exit "$trace_rc"
 
       - name: (R1.6) Probe Compose config generator capabilities
@@ -595,12 +650,13 @@ jobs:
           umask 077
           compose_file="$RUNNER_TEMP/adguard-config-generator-r16-probe.yml"
           printf '%s' GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ > "$RUNNER_TEMP/r16-rfc6238-seed"
+          chmod 0444 "$RUNNER_TEMP/r16-rfc6238-seed" # Public RFC6238 test vector only.
           cat > "$compose_file" <<'COMPOSE'
           name: adguard-config-r16-probe
           services:
             # ========== Group 1: Python TOTP ==========
             totp:
-              image: python:3.12-alpine
+              image: python:alpine
               platform: linux/amd64
               restart: "no"
               network_mode: none
