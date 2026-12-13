@@ -74,9 +74,256 @@ jobs:
         id: source_checkout
         uses: actions/checkout@main
 
+      - name: (R0) Build DNSCrypt Proxy image
+        id: ecs_build
+        if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          # Requirement: reuse the sealed DNSCrypt build before switching Runner DNS.
+          # Unknown: current Alpine package and upstream availability.
+          docker pull --platform linux/amd64 alpine:edge
+          base_image="$(docker image inspect --format '{{index .RepoDigests 0}}' alpine:edge)"
+          docker buildx build --platform linux/amd64 --pull --load \
+            --file application/dnscrypt-proxy/latest.Dockerfile \
+            --build-arg base_image="$base_image" \
+            --tag local/dnscrypt-proxy:latest application/dnscrypt-proxy
+          docker run --rm local/dnscrypt-proxy:latest --version
+
+      - name: (R0) Deploy DNSCrypt Proxy ECS and configure Docker DNS
+        id: ecs_deploy
+        if: ${{ !cancelled() && steps.ecs_build.outcome == 'success' }}
+        timeout-minutes: 9
+        run: |
+          set -euo pipefail
+          # Requirement: five existing bootstrap/ECS instances, no ECS Dallas or ECS injection.
+          # Risk: Docker daemon restart and cross-bridge access; only on an empty hosted Runner.
+          # Verification: native DNS queries, no global firewall or VPN route changes.
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -z "$(docker ps -q)"
+          if ! command -v dig >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends dnsutils
+          fi
+          bridge_gateway() {
+            docker network inspect --format '{{range .IPAM.Config}}{{if .Gateway}}{{println .Gateway}}{{end}}{{end}}' bridge | grep -m1 -E '^[0-9.]+$'
+          }
+          dns_ip="$(bridge_gateway)"
+          config_dir="$RUNNER_TEMP/vpn-ecs"
+          mkdir -p "$config_dir"
+          # Preserve other daemon options. Restart before starting any DNS/VPN containers.
+          sudo python3 - "$dns_ip" "$config_dir/daemon.json" <<'PY'
+          import ipaddress
+          import json
+          import sys
+          from pathlib import Path
+
+          ipaddress.IPv4Address(sys.argv[1])
+          path = Path('/etc/docker/daemon.json')
+          config = json.loads(path.read_text()) if path.exists() else {}
+          config['dns'] = [sys.argv[1]]
+          Path(sys.argv[2]).write_text(json.dumps(config, indent=2) + '\n')
+          PY
+          sudo dockerd --validate --config-file "$config_dir/daemon.json"
+          sudo install -d /etc/docker
+          sudo install -m 0644 "$config_dir/daemon.json" /etc/docker/daemon.json
+          sudo systemctl restart docker
+          test "$(bridge_gateway)" = "$dns_ip"
+          builder="$(docker buildx inspect)"
+          printf '%s\n' "$builder"
+          grep -Eq '^Driver:[[:space:]]+docker[[:space:]]*$' <<< "$builder"
+          printf 'ECS_DNS_IP=%s\n' "$dns_ip" >> "$GITHUB_ENV"
+          python3 - "$config_dir" "$dns_ip" <<'PY'
+          import base64
+          import sys
+          from pathlib import Path
+
+          def doh_stamp(host):
+              host_bytes = host.encode('ascii')
+              path = b'/dns-query'
+              data = (b'\x02' + bytes(8) + b'\x00\x00' + bytes([len(host_bytes)])
+                      + host_bytes + bytes([len(path)]) + path)
+              return 'sdns://' + base64.urlsafe_b64encode(data).decode().rstrip('=')
+
+          stages = [
+              ('bootstrap_ali', 15311, ['223.5.5.5:53', '223.6.6.6:53'], 'ali'),
+              ('bootstrap_cisco', 15321, ['127.0.0.1:15311'], 'cisco'),
+              ('bootstrap_quad9', 15331, ['127.0.0.1:15321'], 'quad9'),
+              ('bootstrap_google', 15332, ['127.0.0.1:15321'], 'google'),
+              ('ecs', 15341, ['127.0.0.1:15332', '127.0.0.1:15331'], 'google'),
+          ]
+          sources = {
+              'cisco': (['cisco'], 'public-resolvers',
+                        ['https://raw.githubusercontent.com/DNSCrypt/dnscrypt-resolvers/master/v3/public-resolvers.md',
+                         'https://download.dnscrypt.info/dnscrypt-resolvers/v3/public-resolvers.md'],
+                        'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3', ''),
+              'quad9': (['quad9-dnscrypt-ip4-nofilter-ecs-pri', 'quad9-dnscrypt-ip4-nofilter-ecs-alt'],
+                        'quad9-resolvers',
+                        ['https://raw.githubusercontent.com/Quad9DNS/dnscrypt-settings/main/dnscrypt/quad9-resolvers.md',
+                         'https://quad9.net/dnscrypt/quad9-resolvers.md'],
+                        'RWTp2E4t64BrL651lEiDLNon+DqzPG4jhZ97pfdNkcq1VDdocLKvl5FW', 'quad9-'),
+          }
+          for instance, port, bootstrap, provider in stages:
+              is_dnscrypt = provider in sources
+              if is_dnscrypt:
+                  names, source, urls, key, prefix = sources[provider]
+              else:
+                  names = ['alidns' if provider == 'ali' else 'google-doh']
+              listeners = [f'127.0.0.1:{port}']
+              if instance == 'ecs':
+                  listeners += ['127.0.0.1:53', f'{sys.argv[2]}:53']
+              config = f'''server_names = {names!r}
+          listen_addresses = {listeners!r}
+          max_clients = 128
+          ipv4_servers = true
+          ipv6_servers = false
+          dnscrypt_servers = {str(is_dnscrypt).lower()}
+          doh_servers = {str(not is_dnscrypt).lower()}
+          odoh_servers = false
+          require_dnssec = false
+          require_nolog = false
+          require_nofilter = false
+          force_tcp = false
+          http3 = false
+          http3_probe = false
+          timeout = 10000
+          bootstrap_resolvers = {bootstrap!r}
+          ignore_system_dns = true
+          netprobe_timeout = -1
+          cache = false
+          block_ipv6 = false
+          log_level = 2
+          use_syslog = false
+          [query_log]
+          file = '/tmp/query.log'
+          format = 'tsv'
+          '''
+              if is_dnscrypt:
+                  config += f'''[sources.{source}]
+          urls = {urls!r}
+          cache_file = '/tmp/{source}.md'
+          minisign_key = '{key}'
+          refresh_delay = 72
+          prefix = '{prefix}'
+          '''
+              else:
+                  host = 'dns.alidns.com' if provider == 'ali' else 'dns.google'
+                  config += f"[static.'{names[0]}']\nstamp = '{doh_stamp(host)}'\n"
+              (Path(sys.argv[1]) / f'{instance}.toml').write_text(config, encoding='utf-8')
+          PY
+          query() {
+            local address="$1" port="$2" type="$3" transport="$4" reply
+            reply="$(dig "@$address" -p "$port" example.com "$type" "$transport" \
+              +time=3 +tries=1 +noall +comments +answer)" || return 1
+            printf '%s\n' "$reply"
+            grep -q 'status: NOERROR' <<< "$reply" && \
+              awk -v type="$type" '$4 == type {found=1} END {exit !found}' <<< "$reply"
+          }
+          for entry in bootstrap_ali:15311 bootstrap_cisco:15321 bootstrap_quad9:15331 bootstrap_google:15332 ecs:15341; do
+            instance="${entry%:*}"
+            port="${entry#*:}"
+            name="vpn-dnscrypt-$instance"
+            capabilities=()
+            if [[ "$instance" == ecs ]]; then
+              capabilities=(--cap-add NET_BIND_SERVICE)
+            fi
+            docker run --detach --name "$name" --platform linux/amd64 \
+              --network host --cap-drop ALL "${capabilities[@]}" \
+              --security-opt no-new-privileges:true \
+              --mount "type=bind,src=$config_dir/$instance.toml,dst=/etc/dnscrypt-proxy/dnscrypt-proxy.toml,readonly" \
+              local/dnscrypt-proxy:latest --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+            deadline=$((SECONDS + 65))
+            until query 127.0.0.1 "$port" A +notcp >/dev/null 2>&1; do
+              if (( SECONDS >= deadline )) || [[ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]]; then
+                docker logs --timestamps "$name"
+                exit 1
+              fi
+              sleep 2
+            done
+            docker logs --timestamps "$name"
+            for transport in +notcp +tcp; do
+              for type in A AAAA; do
+                query 127.0.0.1 "$port" "$type" "$transport"
+              done
+            done
+          done
+          for address in 127.0.0.1 "$dns_ip"; do
+            for transport in +notcp +tcp; do
+              query "$address" 53 A "$transport"
+            done
+          done
+
+      - name: (R0) Runner, Docker and BuildKit DNS via ECS
+        id: ecs_ready
+        if: ${{ !cancelled() && steps.ecs_deploy.outcome == 'success' }}
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          # Requirement: preserve the systemd-resolved stub and native Docker service DNS.
+          # Unknown: competing per-link routes, custom bridge reachability and BuildKit DNS.
+          # Verification: correlate each fresh client probe with ECS native query logs.
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          systemctl is-active --quiet systemd-resolved
+          test "$(readlink -f /etc/resolv.conf)" = /run/systemd/resolve/stub-resolv.conf
+          sudo install -d /run/systemd/resolved.conf.d
+          sudo tee /run/systemd/resolved.conf.d/99-vpn-ecs.conf >/dev/null <<'EOF'
+          [Resolve]
+          DNS=
+          DNS=127.0.0.1
+          FallbackDNS=
+          Domains=
+          Domains=~.
+          DNSOverTLS=no
+          EOF
+          sudo systemctl restart systemd-resolved
+          sudo resolvectl flush-caches
+          resolvectl status
+          count_queries() {
+            docker exec vpn-dnscrypt-ecs cat /tmp/query.log | awk -F '\t' '{for (i=1; i<=NF; i++) if ($i == "example.com" || $i == "example.com.") {n++; break}} END {print n+0}'
+          }
+          verify_client() {
+            local label="$1" before after attempt
+            shift
+            before="$(count_queries)"
+            "$@"
+            for attempt in 1 2 3 4 5; do
+              after="$(count_queries)"
+              if (( after > before )); then
+                printf '%s ECS queries: %s -> %s\n' "$label" "$before" "$after"
+                return 0
+              fi
+              sleep 1
+            done
+            echo "::error::$label DNS query not observed at ECS"
+            return 1
+          }
+          verify_client Runner getent ahosts example.com
+          verify_client Docker-default docker run --rm --pull never alpine:edge nslookup example.com
+          # Use a disposable Compose project to verify embedded DNS on a real custom bridge.
+          compose_file="$RUNNER_TEMP/vpn-ecs/client.yml"
+          cat > "$compose_file" <<'COMPOSE'
+          name: vpn-ecs-probe
+          services:
+            client:
+              image: alpine:edge
+              pull_policy: never
+              command: [nslookup, example.com]
+          COMPOSE
+          trap 'docker compose -f "$compose_file" down --volumes' EXIT
+          verify_client Compose docker compose -f "$compose_file" run --rm -T client
+          docker compose -f "$compose_file" down --volumes
+          trap - EXIT
+          mkdir -p "$RUNNER_TEMP/vpn-ecs/build-context"
+          verify_client BuildKit docker buildx build --no-cache --progress plain --platform linux/amd64 \
+            --output type=cacheonly --file - "$RUNNER_TEMP/vpn-ecs/build-context" <<'DOCKERFILE'
+          FROM alpine:edge
+          RUN nslookup example.com
+          DOCKERFILE
+          # Keep all DNS instances running for the remainder of the disposable Runner job.
+
       - name: (R0) Build AdGuard VPN CLI image
         id: adguardvpn-cli_build
-        if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.ecs_ready.outcome == 'success' }}
         run: |
           set -euo pipefail
           # Requirements: isolate anonymous version discovery to this test build.
@@ -213,7 +460,7 @@ jobs:
 
       - name: (R0) Build Cloudflare WARP image
         id: warp-cli_build
-        if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.ecs_ready.outcome == 'success' }}
         run: |
           set -euo pipefail
           docker pull --platform linux/amd64 ubuntu:devel
@@ -393,7 +640,7 @@ jobs:
 
       - name: (R1.5) Docker Compose Test
         id: warp-cli_and_adguardvpn-cli_compose_test
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ecs_ready.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 5
         run: |
