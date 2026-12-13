@@ -1605,18 +1605,3 @@ jobs:
           observe_phase C1 connect 60
           stop_adguard
           stamp '=== R3-E FIRST WARP TRANSITION COMPLETE (OBSERVATIONS ONLY) ==='
-
-      - name: (R3) Remove isolated gateway test containers
-        if: ${{ always() && steps.warp_gateway_create.outcome != 'skipped' && steps.warp_gateway_create.outcome != '' }}
-        continue-on-error: true
-        timeout-minutes: 2
-        run: |
-          set -euo pipefail
-          for container in adguard-gateway warp-gateway; do
-            if docker container inspect "$container" >/dev/null 2>&1; then
-              timeout -k 1s 15s docker rm --force --volumes "$container"
-            fi
-          done
-          if docker network inspect warp-gateway-test >/dev/null 2>&1; then
-            timeout -k 1s 15s docker network rm warp-gateway-test
-          fi
