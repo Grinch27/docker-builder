@@ -90,7 +90,6 @@ jobs:
         run: |
           docker pull --platform linux/amd64 ubuntu:devel
           base_image="$(docker image inspect --format '{{index .RepoDigests 0}}' ubuntu:devel)"
-          echo "base_image=$base_image" >> "$GITHUB_OUTPUT"
           docker buildx build \
             --platform linux/amd64 \
             --pull \
@@ -174,8 +173,10 @@ jobs:
             status=$(curl --noproxy "*" --interface "$lan_ip" -ksSL --max-time 15 -D /tmp/luci-test.headers -o /tmp/luci-test.html -w "%{http_code}" "https://$lan_ip/cgi-bin/luci/")
             echo "LuCI LAN address: $lan_ip; HTTP $status"
             wc -c /tmp/luci-test.html
-            grep -i "^X-LuCI-Login-Required:" /tmp/luci-test.headers || test "$?" = 1
-            grep -Eio "name=\"luci_(username|password)\"" /tmp/luci-test.html || test "$?" = 1'
+            test "$status" = 403
+            grep -iE "^X-LuCI-Login-Required:[[:space:]]*yes[[:space:]]*$" /tmp/luci-test.headers
+            grep -Eio "name=\"luci_username\"" /tmp/luci-test.html
+            grep -Eio "name=\"luci_password\"" /tmp/luci-test.html'
 
       - name: (R1) Create integration containers
         id: create_integration_containers
@@ -225,7 +226,9 @@ jobs:
           cat "$RUNNER_TEMP/openwrt-network.env" >> "$GITHUB_ENV"
           # Release the standalone fixture regardless of its test outcomes.
           if docker container inspect "$container" >/dev/null 2>&1; then
-            docker logs --timestamps "$container" || true
+            if [[ '${{ job.status }}' == failure ]]; then
+              docker logs --timestamps "$container" || true
+            fi
             docker rm --force --volumes "$container"
           fi
           if docker network inspect "$network" >/dev/null 2>&1; then
@@ -333,6 +336,7 @@ jobs:
               test "$host" -lt "$((DHCP_START + DHCP_LIMIT))"
               test "$subnet" = 255.255.255.0
               test "${router%% *}" = "$LAN_ROUTER_IP"
+              test "${dns-}" = "$LAN_ROUTER_IP"
               ip -4 addr flush dev "$interface"
               ip addr add "$ip/24" dev "$interface"
               ip route replace default via "${router%% *}" dev "$interface"
@@ -348,7 +352,7 @@ jobs:
           ip route get "$WAN_SERVER_IP"
           DHCP_CLIENT
           then
-            echo "FAIL: DHCP lease or gateway"
+            echo "FAIL: DHCP lease, gateway or DNS"
             docker exec "$container" /bin/sh -c 'logread -e dnsmasq; cat /tmp/dhcp.leases' || true
             exit 1
           fi
@@ -358,7 +362,13 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 1
         run: |
-          docker exec "$client" nslookup -type=A "$WAN_TEST_HOST" "$LAN_ROUTER_IP"
+          docker exec "$client" nslookup -type=A "$WAN_TEST_HOST" "$LAN_ROUTER_IP" |
+            awk -v host="$WAN_TEST_HOST" -v expected="$WAN_SERVER_IP" '
+              {print}
+              $1 == "Name:" {name = tolower($2); sub(/[.]$/, "", name); answer = (name == tolower(host))}
+              answer && $1 == "Address:" && $2 == expected {found = 1}
+              END {if (!found) {print "FAIL: missing expected LAN DNS A record" > "/dev/stderr"; exit 1}}
+            '
 
       - name: (R1) Test NAT
         id: nat
@@ -369,8 +379,11 @@ jobs:
           import os
           import urllib.request
           with urllib.request.urlopen(os.environ["WAN_TEST_URL"], timeout=5) as response:
+              source = response.read().decode().strip()
               print("HTTP status:", response.status)
-              print("WAN source:", response.read().decode())
+              print("WAN source:", source)
+              if response.status != 200 or source != os.environ["WAN_ROUTER_IP"]:
+                  raise SystemExit("FAIL: unexpected NAT status or source address")
           '
 
       - name: (R1) Test firewall4
@@ -378,6 +391,19 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 1
         run: |
+          check_connection() {
+            docker exec "$client" python -c '
+          import os
+          import urllib.request
+          with urllib.request.urlopen(os.environ["WAN_TEST_URL"], timeout=5) as response:
+              print("HTTP status:", response.status)
+              print("WAN source:", response.read().decode().strip())
+              if response.status != 200:
+                  raise SystemExit("FAIL: expected HTTP 200")
+          '
+          }
+          echo "Connection before rule installation:"
+          check_connection
           # Restore only the temporary rule if this Step exits early; retain the original failure.
           restore_firewall_rule() {
             docker exec "$container" /bin/sh -ec '
@@ -401,26 +427,22 @@ jobs:
             fw4 reload
             uci show firewall.ci_block
           '
-          # The connection outcome is evidence; unrelated Python errors still fail the Step.
+          # Require the observed TCP reject; unrelated network errors must fail the Step.
           docker exec "$client" python -c '
           import os
           import socket
           try:
               with socket.create_connection((os.environ["WAN_SERVER_IP"], int(os.environ["WAN_TEST_PORT"])), timeout=3):
-                  print("Firewall reject phase: connected")
-          except OSError as exc:
+                  pass
+          except ConnectionRefusedError as exc:
               print(f"Firewall reject phase: {type(exc).__name__}: {exc}")
+          else:
+              raise SystemExit("FAIL: firewall reject rule allowed connection")
           '
           restore_firewall_rule
           trap - EXIT
           echo "Connection after rule removal:"
-          docker exec "$client" python -c '
-          import os
-          import urllib.request
-          with urllib.request.urlopen(os.environ["WAN_TEST_URL"], timeout=5) as response:
-              print("HTTP status:", response.status)
-              print("WAN source:", response.read().decode())
-          '
+          check_connection
 
       - name: (R1) Prepare WAN internet
         id: prepare_wan_internet
@@ -860,11 +882,6 @@ jobs:
               chmod 0644 "$ROOT/instances/cisco/dnscrypt-proxy.toml"
           }
 
-          prepare_dnscrypt_core() {
-              prepare_ali
-              prepare_cisco
-          }
-
           prepare_container_bootstrap() {
               preflight_container
               check_runner_clock
@@ -872,22 +889,11 @@ jobs:
               wait_ready 127.0.0.1:15311
           }
 
-          prepare_container_core() {
-              preflight_container
-              check_runner_clock
-              prepare_bootstrap
-              prepare_dnscrypt_core
-              # Keep dnsmasq on the public Ali helper; do not change LAN addressing.
-              wait_ready 127.0.0.1
-              echo CONTAINER_DNS_CORE_READY
-          }
-
           case "${1:-}" in
               --container)
                   [[ $# == 2 ]] || return 2
                   case "$2" in
                       --check) preflight_container ;;
-                      --prepare-core) prepare_container_core ;;
                       --prepare-bootstrap) prepare_container_bootstrap ;;
                       --prepare-ali) preflight_container; prepare_ali ;;
                       --prepare-cisco) preflight_container; prepare_cisco ;;
@@ -899,7 +905,6 @@ jobs:
 
           setup_usage() {
               printf '%s\n' 'Usage: bash setup-container.sh --container --check' \
-                  '       bash setup-container.sh --container --prepare-core' \
                   '       bash setup-container.sh --container --prepare-bootstrap' \
                   '       bash setup-container.sh --container --prepare-ali' \
                   '       bash setup-container.sh --container --prepare-cisco'
@@ -917,7 +922,7 @@ jobs:
                   --container)
                       [[ $# == 2 ]] || { setup_usage >&2; return 2; }
                       case "$2" in
-                          --check|--prepare-core|--prepare-bootstrap|--prepare-ali|--prepare-cisco) setup_dns_multi "$@" ;;
+                          --check|--prepare-bootstrap|--prepare-ali|--prepare-cisco) setup_dns_multi "$@" ;;
                           *) setup_usage >&2; return 2 ;;
                       esac ;;
                   *) setup_usage >&2; return 2 ;;
@@ -1685,7 +1690,7 @@ jobs:
 
           main() {
               if [[ $# == 1 && $1 == --help ]]; then
-                  echo 'Usage: bash setup-modules.sh --container MODULE'
+                  echo 'Usage: bash -s -- --container MODULE (shared helpers and module on stdin)'
                   return 0
               fi
               [[ $# == 2 && $1 == --container ]] || return 2
