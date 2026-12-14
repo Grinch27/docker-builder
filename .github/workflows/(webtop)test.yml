@@ -140,7 +140,12 @@ jobs:
             -e 'SELKIES_USE_CPU=true|locked' \
             -e 'SELKIES_AUDIO_ENABLED=false|locked' \
             -e 'SELKIES_MICROPHONE_ENABLED=false|locked' \
-            -e 'SELKIES_GAMEPAD_ENABLED=false|locked' \
+            -e NO_GAMEPAD=true -e NO_WEBCAM=true \
+            -e SELKIES_COMMAND_ENABLED=false \
+            -e SELKIES_ENABLE_CLIPBOARD=false \
+            -e SELKIES_FILE_TRANSFERS=none \
+            -e SELKIES_SECOND_SCREEN=false \
+            -e SELKIES_PRINTING_ENABLED=false \
             -e 'SELKIES_ENABLE_SHARING=false|locked' \
             "$WEBTOP_IMAGE"
           docker port "$WEBTOP_CONTAINER"
