@@ -1,0 +1,521 @@
+# IMPORTANT / 用途与限制（适用于 AI、开发者和维护者）：
+# 本工作流仅用于本仓库 Webtop 的宿主机本地配置、高级参数、启动及部署集成测试。
+# Chrome 仅使用本地合成数据，不访问公网业务页面，不使用真实账号。
+# 严禁任何远程桌面使用（包括无头远程桌面）、人工远程会话、云浏览器服务、
+# 公网访问入口、隧道、端口转发服务或常驻服务；仅在宿主机 IPv4 环回地址
+# 127.0.0.1 发布 Webtop 端口，Chrome CDP 仅监听容器内 127.0.0.1。
+# Host-local test scope: Webtop configuration, advanced settings, startup and deployment.
+# Local synthetic tests only; no remote desktop use, remote sessions, external ingress or persistent service.
+# Dedicated normal Docker bridge; publish only to host 127.0.0.1, never to public/LAN interfaces.
+# Host-local refers to inbound service exposure; network air-gapping is not a requirement.
+# IMPORTANT: container internet egress is ON HOLD until explicit human approval at a later mature stage.
+# 当前阶段暂停容器公网出站联网及联网实验；仅在后续成熟阶段经人工明确批准后才可执行。
+# 保留普通 Bridge/NAT，不实施出站阻断，也不恢复 Internal Bridge 或完全断网研究。
+# Existing image/package download commands (R0/R1/R4) are draft implementation only, not execution authorization.
+# 现有镜像和软件包下载命令仅为研究候选；未获批准不得执行依赖下载或真实部署。
+# 禁止对公网或局域网发布服务，不启用直接路由或外部转发。
+# Egress HOLD is an authorization boundary, not an enforced network firewall. Do not run this draft.
+# GitHub ToS takes precedence; loopback binding does not establish a policy exemption.
+# https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features#actions
+#
+# OFFICIAL TECHNICAL REFERENCES / 官方技术文档（长期维护入口）
+# 修改 Webtop 配置、默认值、高级参数或启动机制前，优先查阅以下完整官方文档。
+# LinuxServer image and downstream platform documentation take precedence for image settings;
+# consult matching upstream source/runtime when documentation and actual image differ.
+# Webtop image: https://docs.linuxserver.io/images/docker-webtop/
+# Selkies full platform: https://docs.linuxserver.io/selkies/
+# Configuration Reference: https://docs.linuxserver.io/selkies/user-guide/configuration/
+# User Guide: https://docs.linuxserver.io/selkies/user-guide/
+# Installation: https://docs.linuxserver.io/selkies/user-guide/installation/
+# Security and Hardening: https://docs.linuxserver.io/selkies/user-guide/security/
+# Troubleshooting: https://docs.linuxserver.io/selkies/user-guide/troubleshooting/
+# Developer Guide: https://docs.linuxserver.io/selkies/developer-guide/
+# Architecture: https://docs.linuxserver.io/selkies/developer-guide/architecture/
+# Baseimage Internals: https://docs.linuxserver.io/selkies/developer-guide/baseimage-internals/
+# Building Custom Images (KDE): https://docs.linuxserver.io/selkies/developer-guide/building-images/
+# Customizing Containers: https://docs.linuxserver.io/selkies/developer-guide/customization/
+# Pixelflux/Pcmflux: https://docs.linuxserver.io/selkies/components/pixelflux/
+# Upstream Selkies: https://docs.selkies.io/
+# Upstream settings: https://docs.selkies.io/latest/settings/
+# Source: https://github.com/linuxserver/docker-webtop
+# Baseimage source: https://github.com/linuxserver/docker-baseimage-selkies
+# Docker bridge: https://docs.docker.com/engine/network/drivers/bridge/
+# Docker network create: https://docs.docker.com/reference/cli/docker/network/create/
+# Docker port publishing: https://docs.docker.com/engine/network/port-publishing/
+# These references do not authorize enabling any feature outside the host-local test scope.
+#
+# DRAFT/DISABLED: no Actions execution before explicit approval and policy clarification.
+# R0-R5-F3-C1: host-local test scope and native sandbox evaluation.
+# Session bus: separate dbus-run-session for Chrome; KDE bus integration remains unverified.
+# Requirements: repository-specific, non-interactive Webtop/Chrome integration tests only.
+# DRAFT: commit-only research is permitted; do not run Actions until explicit human approval and GitHub policy clarification.
+# No remote desktop use, human sessions, tunnels, external access or persistent service.
+# Requirements: isolated bridge Webtop, native Chrome install, headed Wayland and CDP.
+# Unknowns: current upstream image, Chrome sandbox and hosted Runner compatibility.
+# Research: Webtop streaming, browser lifecycle, targeted seccomp only if needed.
+# Optimization: keep one instance, native /init and no shared Dockerfile changes.
+# Risks: dynamic upstream versions, self-signed TLS, Chrome sandbox startup failure.
+# Verification: host loopback publication, package installation, desktop and CDP.
+name: "(webtop)test"
+
+'on':
+  workflow_dispatch:
+
+run-name: >-
+  Webtop & Chrome -
+  ${{ github.event_name }} -
+  ${{ github.ref_name }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+  TZ: Etc/UTC
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+  WEBTOP_IMAGE: linuxserver/webtop:ubuntu-kde
+  WEBTOP_CONTAINER: webtop-test-${{ github.run_id }}-${{ github.run_attempt }}
+  WEBTOP_NETWORK: webtop-test-net-${{ github.run_id }}-${{ github.run_attempt }}
+  WEBTOP_VOLUME: webtop-test-config-${{ github.run_id }}-${{ github.run_attempt }}
+  WEBTOP_HTTP_PORT: "3190"
+  WEBTOP_HTTPS_PORT: "3199"
+  WEBTOP_USER: ci
+  # Public synthetic test credential; never use this for a real deployment.
+  WEBTOP_PASSWORD: webtop-ci-only
+  CHROME_DEB_URL: https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+  CHROME_SESSION: /tmp/chrome-sessions
+  CHROME_DEBUG_PORT: "9231"
+
+jobs:
+  runner-image:
+    name: ubuntu-latest - runner-image
+    # DRAFT: replace false only after explicit approval and policy clarification.
+    if: false && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    outputs:
+      RUNNER_IMAGE: ${{ steps.runner-image_resolve.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Resolve runner-image
+        id: runner-image_resolve
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+
+  test:
+    name: >-
+      ${{ needs.runner-image.outputs.RUNNER_IMAGE }} -
+      Integration Test
+    needs: runner-image
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    timeout-minutes: 40
+    steps:
+      - name: (R0) Deploy Webtop on bridge network
+        id: webtop_deploy
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          docker version
+          docker pull --platform linux/amd64 "$WEBTOP_IMAGE"
+          docker network create --driver bridge \
+            --opt com.docker.network.bridge.host_binding_ipv4=127.0.0.1 \
+            --opt com.docker.network.bridge.gateway_mode_ipv4=nat \
+            "$WEBTOP_NETWORK"
+          docker volume create "$WEBTOP_VOLUME"
+          docker run -d --name "$WEBTOP_CONTAINER" \
+            --platform linux/amd64 --network "$WEBTOP_NETWORK" \
+            --publish "127.0.0.1:$WEBTOP_HTTP_PORT:3000" \
+            --publish "127.0.0.1:$WEBTOP_HTTPS_PORT:3001" \
+            --shm-size 1gb \
+            --mount "type=volume,source=$WEBTOP_VOLUME,target=/config" \
+            --tmpfs "$CHROME_SESSION:rw,nosuid,nodev,size=2g,mode=0700,uid=1000,gid=1000" \
+            -e PUID=1000 -e PGID=1000 -e TZ=Etc/UTC \
+            -e START_DOCKER=false \
+            -e CUSTOM_USER="$WEBTOP_USER" -e PASSWORD="$WEBTOP_PASSWORD" \
+            -e SELKIES_MANUAL_WIDTH=1920 -e SELKIES_MANUAL_HEIGHT=1080 \
+            -e SELKIES_FRAMERATE=30-30 \
+            -e 'SELKIES_USE_CPU=true|locked' \
+            -e 'SELKIES_AUDIO_ENABLED=false|locked' \
+            -e 'SELKIES_MICROPHONE_ENABLED=false|locked' \
+            -e 'SELKIES_GAMEPAD_ENABLED=false|locked' \
+            -e 'SELKIES_ENABLE_SHARING=false|locked' \
+            "$WEBTOP_IMAGE"
+          docker port "$WEBTOP_CONTAINER"
+          docker inspect --format '{{json .HostConfig.PortBindings}}' "$WEBTOP_CONTAINER" |
+            python3 -c 'import json, os, sys; actual=json.load(sys.stdin); expected={"3000/tcp":[{"HostIp":"127.0.0.1","HostPort":os.environ["WEBTOP_HTTP_PORT"]}],"3001/tcp":[{"HostIp":"127.0.0.1","HostPort":os.environ["WEBTOP_HTTPS_PORT"]}]}; assert actual == expected, actual; print("Loopback port bindings: PASS")'
+          test "$(docker network inspect --format '{{.Driver}}' "$WEBTOP_NETWORK")" = bridge
+          timeout 120 bash -c '
+            until curl --noproxy "*" -kfsS --max-time 4 \
+              --user "$WEBTOP_USER:$WEBTOP_PASSWORD" \
+              "https://127.0.0.1:$WEBTOP_HTTPS_PORT/" -o /dev/null 2>/dev/null; do
+              sleep 1
+            done
+          '
+          code=$(curl --noproxy '*' -ksS --max-time 10 \
+            --user "$WEBTOP_USER:$WEBTOP_PASSWORD" \
+            -o /dev/null -w '%{http_code}' \
+            "https://127.0.0.1:$WEBTOP_HTTPS_PORT/")
+          printf 'HTTPS status=%s\n' "$code"
+          test "$code" = 200
+          code=$(curl --noproxy '*' -ksS --max-time 10 -o /dev/null -w '%{http_code}' \
+            "https://127.0.0.1:$WEBTOP_HTTPS_PORT/")
+          test "$code" = 401
+          code=$(curl --noproxy '*' -sS --max-time 10 -o /dev/null -w '%{http_code}' \
+            --user "$WEBTOP_USER:$WEBTOP_PASSWORD" \
+            "http://127.0.0.1:$WEBTOP_HTTP_PORT/")
+          printf 'HTTP status=%s\n' "$code"
+          case "$code" in 200|301|302|307|308) ;; *) exit 1 ;; esac
+
+      - name: (R1) Install Google Chrome Stable
+        id: chrome_install
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          package="$RUNNER_TEMP/google-chrome-stable.deb"
+          curl --fail --show-error --silent --location --retry 2 \
+            --connect-timeout 15 --max-time 180 "$CHROME_DEB_URL" -o "$package"
+          docker cp "$package" "$WEBTOP_CONTAINER:/tmp/google-chrome-stable.deb"
+          docker exec --user root "$WEBTOP_CONTAINER" bash -euc '
+            package=/tmp/google-chrome-stable.deb
+            test "$(dpkg-deb -f "$package" Package)" = google-chrome-stable
+            test "$(dpkg-deb -f "$package" Architecture)" = amd64
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              "$package" python3-websocket
+            expected=$(dpkg-deb -f "$package" Version)
+            installed=$(dpkg-query -W -f='\''${Status} ${Version}'\'' google-chrome-stable)
+            test "$installed" = "install ok installed $expected"
+            printf "Installed Chrome package: %s\n" "$expected"
+            google-chrome-stable --version
+            /usr/bin/python3 -c "import websocket"
+            rm -f "$package"
+            install -d /etc/opt/chrome/policies/managed
+            printf "%s\n" '\''{"BrowserSignin":0,"SyncDisabled":true,"BackgroundModeEnabled":false}'\'' \
+              > /etc/opt/chrome/policies/managed/webtop-ci.json
+          '
+
+      - name: (R2) Launch headed Chrome in KDE Wayland
+        id: chrome_launch
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/webtop-wait.sh" <<'BASH'
+          set -euo pipefail
+          timeout 120 bash -c '
+            until docker exec --user abc "$WEBTOP_CONTAINER" \
+              /usr/bin/python3 -c "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect(\"/config/.XDG/wayland-0\"); s.close()" 2>/dev/null; do
+              sleep 1
+            done
+          '
+          BASH
+          cat > "$RUNNER_TEMP/webtop-launch.sh" <<'BASH'
+          set -euo pipefail
+          bash "$RUNNER_TEMP/webtop-wait.sh"
+          docker exec --user abc "$WEBTOP_CONTAINER" bash -euc '
+            test "$(id -u)" = 1000
+            test "$(stat -f -c %T "$1")" = tmpfs
+            mkdir -p "$1/profile" "$1/cache"
+            test -w "$1/profile"
+            test -w "$1/cache"
+          ' _ "$CHROME_SESSION"
+          # Use the existing KDE socket, not the outer Selkies wayland-1.
+          # No --headless, --no-sandbox or extra capabilities.
+          docker exec -d --user abc \
+            -e HOME=/config -e XDG_RUNTIME_DIR=/config/.XDG \
+            -e WAYLAND_DISPLAY=wayland-0 \
+            "$WEBTOP_CONTAINER" bash -c '
+              printf "%s\n" "$$" > "$1/launcher.pid"
+              exec dbus-run-session -- google-chrome-stable \
+                --ozone-platform=wayland \
+                --user-data-dir="$1/profile" --disk-cache-dir="$1/cache" \
+                --remote-debugging-address=127.0.0.1 --remote-debugging-port="$2" \
+                --no-first-run --no-default-browser-check about:blank \
+                >> /tmp/webtop-ci-chrome.log 2>&1
+            ' _ "$CHROME_SESSION" "$CHROME_DEBUG_PORT"
+          docker exec -i --user abc "$WEBTOP_CONTAINER" \
+            /usr/bin/python3 - "$CHROME_DEBUG_PORT" <<'PY'
+          import json
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          url = f'http://127.0.0.1:{sys.argv[1]}/json/version'
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          deadline = time.monotonic() + 90
+          while time.monotonic() < deadline:
+              try:
+                  with opener.open(url, timeout=2) as response:
+                      version = json.load(response)
+                  assert version['Browser'].startswith('Chrome/')
+                  print('CDP browser:', version['Browser'])
+                  break
+              except (OSError, urllib.error.URLError):
+                  time.sleep(1)
+          else:
+              raise SystemExit('Chrome CDP did not become ready')
+          PY
+          BASH
+          bash "$RUNNER_TEMP/webtop-launch.sh"
+
+      - name: (R3) Automate Chrome using local CDP
+        id: chrome_cdp
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/webtop-cdp.py" <<'PY'
+          # Requirements: local synthetic CDP page and browser cookie lifecycle only.
+          # Unknown: Chrome sandbox and current upstream runtime; no remote desktop use.
+          # Risk: browser close can disconnect before acknowledgement; verify process exit.
+          import base64
+          import json
+          import struct
+          import sys
+          import time
+          import urllib.parse
+          import urllib.request
+          import websocket
+
+          port, action = sys.argv[1:]
+          endpoint = f'http://127.0.0.1:{port}'
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          if action == 'automate':
+              with opener.open(endpoint + '/json/list', timeout=5) as response:
+                  target = next(t for t in json.load(response) if t['type'] == 'page'
+                                and t['url'] == 'about:blank')
+          else:
+              with opener.open(endpoint + '/json/version', timeout=5) as response:
+                  target = json.load(response)
+          ws = websocket.create_connection(target['webSocketDebuggerUrl'], timeout=5,
+                                           suppress_origin=True,
+                                           http_no_proxy=['127.0.0.1', 'localhost'])
+          counter = 0
+
+          def call(method, params=None):
+              global counter
+              counter += 1
+              ws.send(json.dumps({'id': counter, 'method': method, 'params': params or {}}))
+              deadline = time.monotonic() + 10
+              while time.monotonic() < deadline:
+                  payload = ws.recv()
+                  if not payload:
+                      raise websocket.WebSocketConnectionClosedException('CDP connection closed')
+                  reply = json.loads(payload)
+                  if reply.get('id') == counter:
+                      if 'error' in reply:
+                          raise RuntimeError(reply['error'])
+                      return reply['result']
+              raise TimeoutError(method)
+
+          def evaluate(expression):
+              result = call('Runtime.evaluate', {'expression': expression, 'returnByValue': True})
+              if 'exceptionDetails' in result:
+                  raise RuntimeError(result['exceptionDetails'])
+              return result['result'].get('value')
+
+          try:
+              if action == 'automate':
+                  html = ('<!doctype html><title>Webtop CDP</title>'
+                          '<button id="go" onclick="this.textContent=\'PASS\'">Ready</button>')
+                  url = 'data:text/html;charset=utf-8,' + urllib.parse.quote(html)
+                  result = call('Page.navigate', {'url': url})
+                  assert not result.get('errorText'), result
+                  deadline = time.monotonic() + 15
+                  while time.monotonic() < deadline:
+                      if evaluate('document.readyState === "complete" && '
+                                  'document.title === "Webtop CDP" && !!document.querySelector("#go")'):
+                          break
+                      time.sleep(0.2)
+                  else:
+                      raise TimeoutError('Synthetic page did not load')
+                  point = evaluate('(()=>{const r=document.querySelector("#go").getBoundingClientRect();'
+                                   'return {x:r.x+r.width/2,y:r.y+r.height/2}})()')
+                  for event in ('mousePressed', 'mouseReleased'):
+                      call('Input.dispatchMouseEvent', {'type': event, **point,
+                                                        'button': 'left', 'clickCount': 1})
+                  assert evaluate('document.querySelector("#go").textContent') == 'PASS'
+                  print('CDP navigate, DOM and mouse input: PASS')
+                  screenshot = base64.b64decode(call('Page.captureScreenshot',
+                                                     {'format': 'png'})['data'])
+                  assert screenshot[:8] == b'\x89PNG\r\n\x1a\n'
+                  width, height = struct.unpack('>II', screenshot[16:24])
+                  assert width > 0 and height > 0
+                  print(f'Chrome page screenshot: {width}x{height}, {len(screenshot)} bytes')
+                  result = call('Page.navigate', {'url': 'chrome://sandbox/'})
+                  assert not result.get('errorText'), result
+                  # Chromium sandbox_internals.ts: #evaluation is the native overall result.
+                  deadline = time.monotonic() + 10
+                  status = None
+                  while time.monotonic() < deadline:
+                      status = evaluate('location.href === "chrome://sandbox/" && '
+                                        'document.readyState === "complete" && '
+                                        'document.querySelector("#evaluation")?.innerText.trim()')
+                      if status in ('You are adequately sandboxed.',
+                                    'You are NOT adequately sandboxed.'):
+                          print('Chrome native sandbox report:')
+                          print(evaluate('document.body.innerText'))
+                          if status != 'You are adequately sandboxed.':
+                              raise RuntimeError(status)
+                          print('Chrome native sandbox evaluation: PASS')
+                          break
+                      time.sleep(0.2)
+                  else:
+                      print('Chrome native sandbox evaluation:', repr(status))
+                      raise TimeoutError('Known final sandbox evaluation not available')
+              elif action in ('seed', 'present', 'absent'):
+                  if action == 'seed':
+                      call('Storage.setCookies', {'cookies': [{'name': 'webtop_ci', 'value': 'synthetic',
+                           'url': 'https://webtop-ci.invalid/', 'expires': time.time() + 3600}]})
+                  cookies = call('Storage.getCookies')['cookies']
+                  found = any(c['name'] == 'webtop_ci' and c['domain'] == 'webtop-ci.invalid'
+                              and c['value'] == 'synthetic' for c in cookies)
+                  assert found == (action != 'absent'), (action, found)
+                  print(f'Browser cookie {action}: PASS')
+                  if action == 'seed':
+                      # Chrome can close the websocket before delivering the acknowledgement.
+                      try:
+                          call('Browser.close')
+                      except websocket.WebSocketConnectionClosedException:
+                          pass
+              else:
+                  raise ValueError(action)
+          finally:
+              ws.close()
+          PY
+          docker exec -i --user abc "$WEBTOP_CONTAINER" /usr/bin/python3 - "$CHROME_DEBUG_PORT" automate < "$RUNNER_TEMP/webtop-cdp.py"
+
+      - name: (R4) Attach Selenium to existing Chrome
+        id: chrome_selenium
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          docker exec --user root "$WEBTOP_CONTAINER" apt-get install -y --no-install-recommends python3-selenium
+          version=$(docker exec "$WEBTOP_CONTAINER" google-chrome-stable --version | awk '{print $3}')
+          python3 - "$version" "$RUNNER_TEMP/chromedriver.zip" <<'PY'
+          import json
+          import sys
+          import urllib.request
+          from pathlib import Path
+          from shutil import copyfileobj
+          from zipfile import ZipFile
+
+          version, archive = sys.argv[1:]
+          build = version.rsplit('.', 1)[0]
+          url = ('https://googlechromelabs.github.io/chrome-for-testing/'
+                 'latest-patch-versions-per-build-with-downloads.json')
+          with urllib.request.urlopen(url, timeout=30) as response:
+              entry = json.load(response)['builds'][build]
+          assert entry['version'].rsplit('.', 1)[0] == build
+          asset = next(item['url'] for item in entry['downloads']['chromedriver']
+                       if item['platform'] == 'linux64')
+          with urllib.request.urlopen(asset, timeout=60) as source, Path(archive).open('wb') as target:
+              copyfileobj(source, target)
+          with ZipFile(archive) as bundle:
+              driver = Path(archive).with_name('webtop-chromedriver')
+              with bundle.open('chromedriver-linux64/chromedriver') as source, driver.open('wb') as target:
+                  copyfileobj(source, target)
+          print('ChromeDriver:', entry['version'])
+          PY
+          docker cp "$RUNNER_TEMP/webtop-chromedriver" "$WEBTOP_CONTAINER:/tmp/webtop-chromedriver"
+          docker exec --user root "$WEBTOP_CONTAINER" install -m 0755 /tmp/webtop-chromedriver /usr/local/bin/webtop-chromedriver
+          docker exec -i --user abc "$WEBTOP_CONTAINER" /usr/bin/python3 - "$CHROME_DEBUG_PORT" <<'PY'
+          import sys
+          import urllib.parse
+          import urllib.request
+          import json
+          from selenium import webdriver
+          from selenium.webdriver.chrome.options import Options
+          from selenium.webdriver.chrome.service import Service
+          from selenium.webdriver.common.by import By
+          from selenium.webdriver.support import expected_conditions as EC
+          from selenium.webdriver.support.ui import WebDriverWait
+
+          endpoint = f'http://127.0.0.1:{sys.argv[1]}/json/version'
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+          def browser_identity():
+              with opener.open(endpoint, timeout=5) as response:
+                  return json.load(response)['webSocketDebuggerUrl']
+
+          original_browser = browser_identity()
+          options = Options()
+          options.debugger_address = f'127.0.0.1:{sys.argv[1]}'
+          service = Service('/usr/local/bin/webtop-chromedriver')
+          driver = webdriver.Chrome(service=service, options=options)
+          try:
+              driver.set_page_load_timeout(15)
+              html = '<title>Webtop Selenium</title><button id="go" onclick="this.textContent=\'PASS\'">Ready</button>'
+              driver.get('data:text/html;charset=utf-8,' + urllib.parse.quote(html))
+              WebDriverWait(driver, 10).until(EC.element_to_be_clickable((By.ID, 'go'))).click()
+              WebDriverWait(driver, 10).until(EC.text_to_be_present_in_element((By.ID, 'go'), 'PASS'))
+              assert driver.title == 'Webtop Selenium'
+              print('Selenium attach, navigation and click: PASS')
+          finally:
+              driver.quit()
+          assert browser_identity() == original_browser, 'Attached Chrome did not survive Selenium quit'
+          print('Existing Chrome survives Selenium quit: PASS')
+          PY
+
+      - name: (R5) Verify tmpfs browser lifecycle
+        id: chrome_lifecycle
+        timeout-minutes: 9
+        run: |
+          set -euo pipefail
+          # Reuse the R3 CDP client for a synthetic cookie on an unvisited .invalid origin.
+          cookie() {
+            docker exec -i --user abc "$WEBTOP_CONTAINER" /usr/bin/python3 - "$CHROME_DEBUG_PORT" "$1" < "$RUNNER_TEMP/webtop-cdp.py"
+          }
+          cookie seed
+          timeout 30 bash -c '
+            while docker exec --user abc "$WEBTOP_CONTAINER" bash -c '\''kill -0 "$(cat "$1/launcher.pid")" 2>/dev/null'\'' _ "$CHROME_SESSION"; do
+              sleep 1
+            done
+          '
+          docker exec --user abc "$WEBTOP_CONTAINER" touch "$CHROME_SESSION/cache/webtop-ci-marker" /config/.webtop-ci-marker
+          bash "$RUNNER_TEMP/webtop-launch.sh"
+          cookie present
+          docker exec --user abc "$WEBTOP_CONTAINER" test -f "$CHROME_SESSION/cache/webtop-ci-marker"
+          docker stop --time 20 "$WEBTOP_CONTAINER"
+          docker start "$WEBTOP_CONTAINER"
+          bash "$RUNNER_TEMP/webtop-wait.sh"
+          docker exec --user abc "$WEBTOP_CONTAINER" bash -euc '
+            test "$(stat -f -c %T "$1")" = tmpfs
+            test ! -e "$1/profile"
+            test ! -e "$1/cache"
+            test -f /config/.webtop-ci-marker
+            google-chrome-stable --version
+          ' _ "$CHROME_SESSION"
+          bash "$RUNNER_TEMP/webtop-launch.sh"
+          cookie absent
+          echo 'Profile reuse and stop/start clearing; config and package persist: PASS'
+
+      - name: Webtop and Chrome native logs
+        if: ${{ always() }}
+        timeout-minutes: 1
+        run: |
+          if docker container inspect "$WEBTOP_CONTAINER" >/dev/null 2>&1; then
+            echo '::group::Webtop logs'
+            docker logs "$WEBTOP_CONTAINER" 2>&1 || true
+            echo '::endgroup::'
+            echo '::group::Chrome logs'
+            docker exec "$WEBTOP_CONTAINER" cat /tmp/webtop-ci-chrome.log 2>/dev/null || true
+            echo '::endgroup::'
+          fi
+
+      - name: Remove temporary test resources
+        if: ${{ always() }}
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          if docker container inspect "$WEBTOP_CONTAINER" >/dev/null 2>&1; then
+            docker rm -f "$WEBTOP_CONTAINER"
+          fi
+          if docker network inspect "$WEBTOP_NETWORK" >/dev/null 2>&1; then
+            docker network rm "$WEBTOP_NETWORK"
+          fi
+          if docker volume inspect "$WEBTOP_VOLUME" >/dev/null 2>&1; then
+            docker volume rm "$WEBTOP_VOLUME"
+          fi
