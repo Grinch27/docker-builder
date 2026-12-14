@@ -1,7 +1,7 @@
-# Requirements: load tagged MaaFgo bundles and exercise isolated native Agent IPC.
-# Unknowns: PI/Pipeline version compatibility and native IPC behavior on Linux.
+# Requirements: load tagged MaaFgo bundles and exercise native Agent IPC and offline OCR.
+# Unknowns: production native libraries and reverse IPC OCR compatibility on Linux.
 # Future: physical device acceptance and remaining task compatibility.
-# Risks/verification: no controller, no game task, bounded child-process lifecycle.
+# Risks/verification: no device or game task; reject input, protect config, bound Agent lifecycle.
 """R3 resource and cross-runtime IPC probes."""
 
 import argparse
@@ -136,7 +136,9 @@ def test_config(write=False):
             "resource_option": [{"name": "资源包类型-cn", "value": "cn"}],
             "task": [],
         }
-        path.write_text(json.dumps(seed, ensure_ascii=False), encoding="utf-8")
+        # Never overwrite a real config or follow a pre-existing symlink.
+        with path.open("x", encoding="utf-8") as stream:
+            json.dump(seed, stream, ensure_ascii=False)
         # Native menu: Switch controller -> Manual input -> path -> serial.
         # EOF at the next menu, never select Run tasks.
         inputs = "1\n2\n/usr/bin/adb\n" + marker + "\n"
@@ -155,27 +157,112 @@ def test_config(write=False):
     print("CLI configuration saved" if write else "CLI configuration restored")
 
 
+def test_native_recognition(resource, fixture):
+    """Run the upstream badge recognition over real IPC without executing an action."""
+    import cv2
+    import numpy as np
+    from maa.controller import CustomController
+    from maa.pipeline import JCustomRecognition, JRecognitionType
+    from maa.tasker import Tasker
 
-def run_server(identifier):
-    from maa.agent.agent_server import AgentServer
-    from maa.custom_action import CustomAction
+    badge = cv2.imdecode(np.fromfile(fixture, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if badge is None or badge.shape[:2] != (51, 51):
+        raise RuntimeError("Invalid upstream badge fixture")
+    image = np.zeros((720, 1280, 3), dtype=np.uint8)
+    height, width = badge.shape[:2]
+    image[200:200+height, 800:800+width] = badge
+    image[340:340+height, 910:910+width] = badge
 
-    @AgentServer.custom_action("DockerIpcProbe")
-    class DockerIpcProbe(CustomAction):
-        def run(self, context, argv):
+    class RecognitionController(CustomController):
+        def __init__(self):
+            self.input_attempts = 0
+            super().__init__()
+
+        def connect(self):
             return True
 
-    if not AgentServer.start_up(identifier):
-        raise RuntimeError("AgentServer.start_up failed")
-    print("AgentServer started", flush=True)
+        def request_uuid(self):
+            return "fgo-native-recognition-memory-only"
+
+        def get_features(self):
+            return 0
+
+        def screencap(self):
+            return image.copy()
+
+        def reject(self, *args):
+            self.input_attempts += 1
+            return False
+
+        start_app = stop_app = click = swipe = reject
+        touch_down = touch_move = touch_up = reject
+        click_key = input_text = key_down = key_up = reject
+        scroll = relative_move = reject
+
+        def shell(self, cmd, timeout):
+            self.input_attempts += 1
+            return None
+
+    node = resource.get_node_data("Free-地图数字")
+    if not node or node["recognition"]["type"] != "Custom":
+        raise RuntimeError("Original badge recognition node is missing")
+    params = node["recognition"]["param"]
+    if params["custom_recognition"] != "free_quest_badge":
+        raise RuntimeError("Unexpected badge recognition implementation")
+    controller = RecognitionController()
+    if not controller.post_connection().wait().succeeded:
+        raise RuntimeError("Memory-only controller connection failed")
+    tasker = Tasker()
+    if not tasker.bind(resource, controller) or not tasker.inited:
+        raise RuntimeError("Native recognition Tasker initialization failed")
+
+    def recognize(frame, excluded=None):
+        recognition_params = dict(params)
+        if excluded is not None:
+            recognition_params["custom_recognition_param"] = {
+                **params["custom_recognition_param"], "excluded_clicks": excluded,
+            }
+        job = tasker.post_recognition(JRecognitionType.Custom,
+                                      JCustomRecognition(**recognition_params), frame).wait()
+        detail = job.get()
+        if not job.succeeded or detail is None or len(detail.nodes) != 1:
+            raise RuntimeError("No valid native recognition task detail")
+        node_detail = detail.nodes[0]
+        if node_detail is None or node_detail.recognition is None or node_detail.action is not None:
+            raise RuntimeError("Expected recognition detail without an action")
+        return node_detail.recognition
+
+    def badge_result(result):
+        if not result.hit or result.box is None:
+            raise RuntimeError("Remote badge recognition did not hit")
+        digit = result.raw_detail["best"]["detail"]["digit"]["best"]
+        if digit["text"] != "1" or not digit["score"] > .99:
+            raise RuntimeError(f"Unexpected remote OCR result: {digit}")
+        box = list(result.box)
+        if box[2:] != [1, 1]:
+            raise RuntimeError(f"Unexpected badge result box: {box}")
+        print("Remote badge:", box, "digit:", digit["text"], "score:", digit["score"])
+        return box
+
     try:
-        sys.stdin.read()
+        first = badge_result(recognize(image))
+        print("R3-H1 PASS: original Agent reverse IPC OCR")
+        second = badge_result(recognize(image, [first[:2]]))
+        restored = badge_result(recognize(image))
+        if (second[0]-first[0], second[1]-first[1]) != (110, 140) or restored != first:
+            raise RuntimeError("Remote badge exclusion or repeat differs")
+        print("R3-H2 PASS: exclusion and repeat")
+        miss = recognize(np.zeros_like(image))
+        if miss.hit or miss.box is not None:
+            raise RuntimeError("Blank image unexpectedly matched")
+        if controller.input_attempts:
+            raise RuntimeError("Unexpected input or shell callback")
+        print("R3-H3 PASS: blank image, no action or input")
     finally:
-        AgentServer.shut_down()
-        print("AgentServer shut down", flush=True)
+        tasker.post_stop().wait()
 
 
-def probe_ipc(upstream=False):
+def probe_ipc(fixture=None):
     from maa.agent_client import AgentClient
     from maa.resource import Resource
     from maa.toolkit import Toolkit
@@ -183,19 +270,29 @@ def probe_ipc(upstream=False):
 
     Toolkit.init_option(ROOT)
     resource = Resource()
+    if fixture is not None:
+        if (Library.framework_libpath != ROOT / "libMaaFramework.so" or
+                Library.agent_client_libpath != ROOT / "libMaaAgentClient.so"):
+            raise RuntimeError("Expected production native libraries for R3-H")
+        print("Framework library:", Library.framework_libpath)
+        if not resource.use_cpu():
+            raise RuntimeError("Unable to select CPU recognition")
+        for region in ("base", "jp"):
+            if not resource.post_bundle(ROOT / "resource" / region).wait().succeeded:
+                raise RuntimeError(f"Bundle load failed: {region}")
+
     client = AgentClient()
     print("Client library:", Library.agent_client_libpath)
     if not client.identifier or not client.bind(resource):
         raise RuntimeError("Agent client initialization failed")
-    client.set_timeout(30000 if upstream else 10000)
+    if not client.set_timeout(30000):
+        raise RuntimeError("Agent timeout setup failed")
     environment = os.environ.copy()
     environment.pop("MAAFW_BINARY_PATH", None)
-    command = [sys.executable, __file__, "server", client.identifier]
-    if upstream:
-        interface = json.loads((ROOT / "interface.json").read_text(encoding="utf-8"))
-        agent = interface["agent"]
-        command = [agent["child_exec"], *agent["child_args"], client.identifier]
-        print("Agent command:", command[:-1], "cwd:", ROOT)
+    interface = json.loads((ROOT / "interface.json").read_text(encoding="utf-8"))
+    agent = interface["agent"]
+    command = [agent["child_exec"], *agent["child_args"], client.identifier]
+    print("Agent command:", command[:-1], "cwd:", ROOT)
 
     terminated = False
     with subprocess.Popen(
@@ -210,17 +307,18 @@ def probe_ipc(upstream=False):
             print("Agent connected:", client.connected)
             actions = client.custom_action_list
             print("Agent custom actions:", actions)
-            if upstream:
-                recognitions = client.custom_recognition_list
-                print("Agent custom recognitions:", recognitions)
-                print("Agent registration counts:", len(actions), len(recognitions))
-                required = {"auto_battle", "auto_battle_repeat"}
-                if not required.issubset(actions):
-                    raise RuntimeError("Native battle actions are missing")
-                if "formation_restriction_enabled" not in recognitions:
-                    raise RuntimeError("Native recognition is missing")
-            elif "DockerIpcProbe" not in actions:
-                raise RuntimeError("Agent registration was not received")
+            recognitions = client.custom_recognition_list
+            print("Agent custom recognitions:", recognitions)
+            print("Agent registration counts:", len(actions), len(recognitions))
+            required = {"auto_battle", "auto_battle_repeat"}
+            if not required.issubset(actions):
+                raise RuntimeError("Native battle actions are missing")
+            if "formation_restriction_enabled" not in recognitions:
+                raise RuntimeError("Native recognition is missing")
+            if fixture is not None:
+                if "free_quest_badge" not in recognitions:
+                    raise RuntimeError("Original Agent badge recognition is missing")
+                test_native_recognition(resource, fixture)
             if not client.connected:
                 raise RuntimeError("Agent connection was lost")
         finally:
@@ -232,12 +330,8 @@ def probe_ipc(upstream=False):
             finally:
                 child.stdin.close()
                 try:
-                    child.wait(timeout=5 if upstream else 10)
+                    child.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    if not upstream:
-                        child.kill()
-                        child.wait()
-                        raise
                     # The original CLI also terminates its Agent child on cleanup.
                     print("Agent still waiting; sending SIGTERM")
                     child.terminate()
@@ -255,16 +349,20 @@ def probe_ipc(upstream=False):
             terminated and child.returncode == -signal.SIGTERM
         ):
             raise RuntimeError(f"Agent process exit: {child.returncode}")
-    print("Original MaaFgo Agent IPC completed" if upstream
-          else "Cross-runtime IPC probe completed")
+    print("Original MaaFgo Agent IPC completed")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("resources", "ipc", "server", "interface", "upstream-ipc",
-                                         "prepare", "config-write", "config-read"))
+    parser.add_argument("mode", choices=("resources", "interface", "upstream-ipc",
+                                         "prepare", "config-write", "config-read",
+                                         "native-recognition"))
     parser.add_argument("identifier", nargs="?")
+    parser.add_argument("--disposable-config", action="store_true",
+                        help="Confirm config-write targets an empty, disposable test volume")
     args = parser.parse_args()
+    if args.mode == "config-write" and not args.disposable_config:
+        parser.error("config-write requires --disposable-config")
     if args.mode == "resources":
         load_resources()
     elif args.mode == "prepare":
@@ -275,12 +373,12 @@ def main():
         run_interface()
     elif args.mode in ("config-write", "config-read"):
         test_config(write=args.mode == "config-write")
-    elif args.mode in ("ipc", "upstream-ipc"):
-        probe_ipc(upstream=args.mode == "upstream-ipc")
-    else:
+    elif args.mode == "upstream-ipc":
+        probe_ipc()
+    elif args.mode == "native-recognition":
         if not args.identifier:
-            parser.error("server mode requires an identifier")
-        run_server(args.identifier)
+            parser.error("native-recognition requires the upstream badge fixture")
+        probe_ipc(Path(args.identifier))
 
 
 if __name__ == "__main__":

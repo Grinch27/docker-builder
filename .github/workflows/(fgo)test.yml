@@ -14,11 +14,13 @@ name: "(fgo)test"
         options:
           - headless
           - offline
+          - both
   push:
     branches:
       - main
     paths:
       - 'application/.experimental/fgo/**'
+      - '!application/.experimental/fgo/README.md'
       - '.github/workflows/(fgo)test.yml'
 
 run-name: >-
@@ -58,8 +60,12 @@ jobs:
       image: local/fgo:main
       container: fgo-runtime-test
       config_volume: fgo-runtime-config-test
-      # Ordinary pushes retain the sealed headless test; explicit offline pushes run only R3-G.
-      test_mode: ${{ ((github.event_name == 'workflow_dispatch' && inputs.mode == 'offline') || (github.event_name == 'push' && contains(github.event.head_commit.message, '[fgo-offline]'))) && 'offline' || 'headless' }}
+      # Ordinary pushes stay headless; explicit markers select offline or both.
+      test_mode: >-
+        ${{ github.event_name == 'workflow_dispatch' && inputs.mode ||
+            contains(github.event.head_commit.message, '[fgo-both]') && 'both' ||
+            contains(github.event.head_commit.message, '[fgo-offline]') && 'offline' ||
+            'headless' }}
     steps:
       - name: Checkout source
         id: source_checkout
@@ -67,8 +73,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Validate FGO Compose configuration
+        id: compose_config
+        run: |
+          docker compose -f application/.experimental/fgo/compose.yml config --quiet
+
       - name: Build FGO runtime
         id: fgo_build
+        if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
         run: |
           docker buildx build \
             --platform linux/amd64 \
@@ -80,23 +92,27 @@ jobs:
 
       - name: Start ADB runtime
         id: adb_start
-        if: ${{ env.test_mode == 'headless' }}
+        if: ${{ !cancelled() && env.test_mode != 'offline' && steps.fgo_build.outcome == 'success' }}
         run: |
-          docker run --detach --init --name "$container" \
-            --mount "type=volume,source=$config_volume,target=/opt/maafgo/config" "$image"
+          docker run --detach --init --name "$container" "$image"
+
+      - name: Test ADB readiness
+        id: adb_ready
+        if: ${{ !cancelled() && env.test_mode != 'offline' && steps.adb_start.outcome == 'success' }}
+        run: |
           timeout 15s bash -c 'until docker exec "$container" adb devices -l; do sleep 1; done'
           docker exec "$container" adb version
           docker exec "$container" adb devices -l
 
       - name: Test MaaFramework headless
         id: maafw_test
-        if: ${{ env.test_mode == 'headless' }}
+        if: ${{ !cancelled() && env.test_mode != 'offline' && steps.adb_start.outcome == 'success' }}
         run: |
           docker exec "$container" python /app/probe.py
 
       - name: Test MaaFgo Python dependencies
         id: maafgo_dependencies
-        if: ${{ env.test_mode == 'headless' }}
+        if: ${{ !cancelled() && env.test_mode != 'offline' && steps.adb_start.outcome == 'success' }}
         run: |
           docker exec "$container" python --version
           docker exec "$container" python -m pip list
@@ -104,36 +120,38 @@ jobs:
 
       - name: Load MaaFgo Linux PI V2
         id: maafgo_interface
-        if: ${{ !cancelled() && env.test_mode == 'headless' && steps.maafgo_dependencies.outcome == 'success' }}
+        if: ${{ !cancelled() && env.test_mode != 'offline' && steps.adb_start.outcome == 'success' }}
         run: |
           docker exec "$container" cat /opt/maafgo/maafw-version.txt
           docker exec "$container" timeout 60s python /app/r3_probe.py interface
 
       - name: Load MaaFgo resource bundles
         id: maafgo_resources
-        if: ${{ !cancelled() && env.test_mode == 'headless' && steps.maafw_test.outcome == 'success' }}
+        if: ${{ !cancelled() && env.test_mode != 'offline' && steps.adb_start.outcome == 'success' }}
         run: |
           docker exec "$container" timeout 120s python /app/r3_probe.py resources
 
       - name: Test original MaaFgo Agent IPC
         id: maafgo_original_agent
-        if: ${{ !cancelled() && env.test_mode == 'headless' && steps.maafgo_dependencies.outcome == 'success' }}
+        if: ${{ !cancelled() && env.test_mode != 'offline' && steps.adb_start.outcome == 'success' }}
         run: |
           docker exec -e MAAFW_BINARY_PATH=/opt/maafgo "$container" \
             timeout 90s python /app/r3_probe.py upstream-ipc
 
       - name: Test persistent MaaPiCli configuration
         id: maafgo_config
-        if: ${{ !cancelled() && env.test_mode == 'headless' && steps.maafgo_interface.outcome == 'success' }}
+        if: ${{ !cancelled() && env.test_mode != 'offline' && steps.maafgo_interface.outcome == 'success' }}
         run: |
-          docker exec "$container" timeout 90s python /app/r3_probe.py config-write
-          docker run --rm \
-            --mount "type=volume,source=$config_volume,target=/opt/maafgo/config" \
+          docker run --rm --init --network none \
+            --mount "type=volume,source=$config_volume,target=/opt/maafgo/config,volume-nocopy" \
+            --entrypoint timeout "$image" 90s python /app/r3_probe.py config-write --disposable-config
+          docker run --rm --init --network none \
+            --mount "type=volume,source=$config_volume,target=/opt/maafgo/config,volume-nocopy" \
             --entrypoint timeout "$image" 60s python /app/r3_probe.py config-read
 
       - name: Fetch public MaaFgo offline tests
         id: maafgo_offline_sources
-        if: ${{ env.test_mode == 'offline' }}
+        if: ${{ !cancelled() && env.test_mode != 'headless' && steps.fgo_build.outcome == 'success' }}
         run: |
           git clone --depth 1 --branch v2.0.49 --filter=blob:none --sparse \
             https://github.com/xlxyvergil/MaaFgo.git "$RUNNER_TEMP/maafgo-offline"
@@ -150,7 +168,7 @@ jobs:
 
       - name: Test offline template matching, OCR and Pipeline
         id: maafgo_offline
-        if: ${{ !cancelled() && env.test_mode == 'offline' && steps.maafgo_offline_sources.outcome == 'success' }}
+        if: ${{ !cancelled() && env.test_mode != 'headless' && steps.maafgo_offline_sources.outcome == 'success' }}
         run: |
           docker run --rm --init --network none \
             --mount "type=bind,source=$RUNNER_TEMP/maafgo-offline/tests,target=/offline/tests,readonly" \
@@ -169,6 +187,16 @@ jobs:
                 test_free_quest_framework.FreeQuestFrameworkTests.test_real_badge_digit_is_not_mistaken_for_outer_ring_zero \
                 test_chaldea_gate_selection.ChaldeaGateSelectionTests
             '
+
+      - name: Test original Agent reverse IPC OCR
+        id: maafgo_native_recognition
+        if: ${{ !cancelled() && env.test_mode != 'headless' && steps.maafgo_offline_sources.outcome == 'success' }}
+        run: |
+          docker run --rm --init --network none \
+            --mount "type=bind,source=$RUNNER_TEMP/maafgo-offline/tests,target=/offline/tests,readonly" \
+            --env MAAFW_BINARY_PATH=/opt/maafgo \
+            --entrypoint timeout "$image" 180s python /app/r3_probe.py native-recognition \
+            /offline/tests/fixtures/free_quest_badge_1.png
 
       - name: Display logs and remove test container
         if: always() && steps.adb_start.outcome != 'skipped'
