@@ -234,20 +234,24 @@ jobs:
             mkdir -p "$1/profile" "$1/cache"
             test -w "$1/profile"
             test -w "$1/cache"
+            rm -f "$1/launcher.exit" "$1/launcher.exit.tmp"
           ' _ "$CHROME_SESSION"
           # Use the existing KDE socket, not the outer Selkies wayland-1.
           # No --headless, --no-sandbox or extra capabilities.
           docker exec -d --user abc \
             -e HOME=/config -e XDG_RUNTIME_DIR=/config/.XDG \
             -e WAYLAND_DISPLAY=wayland-0 \
-            "$WEBTOP_CONTAINER" bash -c '
-              printf "%s\n" "$$" > "$1/launcher.pid"
-              exec dbus-run-session -- google-chrome-stable \
+            "$WEBTOP_CONTAINER" bash -ec '
+              status=0
+              dbus-run-session -- google-chrome-stable \
                 --ozone-platform=wayland \
                 --user-data-dir="$1/profile" --disk-cache-dir="$1/cache" \
                 --remote-debugging-address=127.0.0.1 --remote-debugging-port="$2" \
                 --no-first-run --no-default-browser-check about:blank \
-                >> /tmp/webtop-ci-chrome.log 2>&1
+                >> /tmp/webtop-ci-chrome.log 2>&1 || status=$?
+              printf "%s\n" "$status" > "$1/launcher.exit.tmp"
+              mv "$1/launcher.exit.tmp" "$1/launcher.exit"
+              exit "$status"
             ' _ "$CHROME_SESSION" "$CHROME_DEBUG_PORT"
           docker exec -i --user abc "$WEBTOP_CONTAINER" \
             /usr/bin/python3 - "$CHROME_DEBUG_PORT" <<'PY'
@@ -384,9 +388,15 @@ jobs:
                       call('Storage.setCookies', {'cookies': [{'name': 'webtop_ci', 'value': 'synthetic',
                            'url': 'https://webtop-ci.invalid/', 'expires': time.time() + 3600}]})
                   cookies = call('Storage.getCookies')['cookies']
-                  found = any(c['name'] == 'webtop_ci' and c['domain'] == 'webtop-ci.invalid'
-                              and c['value'] == 'synthetic' for c in cookies)
-                  assert found == (action != 'absent'), (action, found)
+                  matches = [c for c in cookies if c['name'] == 'webtop_ci'
+                             and c['domain'] == 'webtop-ci.invalid' and c['path'] == '/']
+                  if action == 'absent':
+                      assert not matches, 'Synthetic cookie still exists after stop/start'
+                  else:
+                      assert len(matches) == 1, (action, len(matches))
+                      cookie = matches[0]
+                      assert cookie['value'] == 'synthetic', action
+                      assert not cookie['session'] and cookie['expires'] > time.time(), action
                   print(f'Browser cookie {action}: PASS')
                   if action == 'seed':
                       # Chrome can close the websocket before delivering the acknowledgement.
@@ -501,10 +511,13 @@ jobs:
           }
           cookie seed
           timeout 30 bash -c '
-            while docker exec --user abc "$WEBTOP_CONTAINER" bash -c '\''kill -0 "$(cat "$1/launcher.pid")" 2>/dev/null'\'' _ "$CHROME_SESSION"; do
+            until docker exec --user abc "$WEBTOP_CONTAINER" test -f "$CHROME_SESSION/launcher.exit"; do
               sleep 1
             done
           '
+          status=$(docker exec --user abc "$WEBTOP_CONTAINER" cat "$CHROME_SESSION/launcher.exit")
+          printf 'Chrome launcher exit status: %s\n' "$status"
+          test "$status" = 0
           docker exec --user abc "$WEBTOP_CONTAINER" touch "$CHROME_SESSION/cache/webtop-ci-marker" /config/.webtop-ci-marker
           bash "$RUNNER_TEMP/webtop-launch.sh"
           cookie present
@@ -516,6 +529,7 @@ jobs:
             test "$(stat -f -c %T "$1")" = tmpfs
             test ! -e "$1/profile"
             test ! -e "$1/cache"
+            test ! -e "$1/launcher.exit"
             test -f /config/.webtop-ci-marker
             google-chrome-stable --version
           ' _ "$CHROME_SESSION"
