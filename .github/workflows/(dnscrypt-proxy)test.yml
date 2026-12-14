@@ -31,6 +31,17 @@ defaults:
 
 env:
   DNS_TEST_DOMAIN: connectivity.cloudflareclient.com
+  DNS_LOOPBACK: "127.0.0.1"
+  DNS_PORT_SYSTEM: "53"
+  DNS_PORT_ALI: "15311"
+  DNS_PORT_CISCO: "15321"
+  DNS_PORT_QUAD9: "15331"
+  DNS_PORT_GOOGLE: "15332"
+  DNS_PORT_ECS: "15341"
+  DNS_PORT_DALLAS: "15342"
+  DNS_BOOTSTRAP_ALI_PRIMARY: "223.5.5.5:53"
+  DNS_BOOTSTRAP_ALI_SECONDARY: "223.6.6.6:53"
+  DNS_PORT_R9_UNAVAILABLE: "15499"
   DEBIAN_FRONTEND: noninteractive
   DEBCONF_NONINTERACTIVE_SEEN: "true"
   APT_LISTCHANGES_FRONTEND: none
@@ -120,6 +131,8 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends dnsutils
           fi
+          # Docker --dns and systemd-resolved use the standard DNS port.
+          test "$DNS_PORT_SYSTEM" = 53
           config_dir="$RUNNER_TEMP/dnscrypt-proxy-test"
           mkdir -p "$config_dir"
           echo "config_dir=$config_dir" >> "$GITHUB_ENV"
@@ -129,9 +142,15 @@ jobs:
           custom_gateway="$(docker network inspect --format '{{range .IPAM.Config}}{{if .Gateway}}{{println .Gateway}}{{end}}{{end}}' dnscrypt-client-test | grep -m1 -E '^[0-9.]+$')"
           printf 'bridge_gateway=%s\ncustom_gateway=%s\n' "$bridge_gateway" "$custom_gateway" >> "$GITHUB_ENV"
           python3 - "$config_dir" "$bridge_gateway" "$custom_gateway" <<'PY'
+          import os
           import base64
           import sys
           from pathlib import Path
+
+          dns_loopback = os.environ['DNS_LOOPBACK']
+          system_port = os.environ['DNS_PORT_SYSTEM']
+          def endpoint(port):
+              return f'{dns_loopback}:{os.environ[port]}'
 
           def doh_stamp(host):
               # DoH protocol, no property claims, no fixed IP, no certificate pin.
@@ -142,12 +161,12 @@ jobs:
               return 'sdns://' + base64.urlsafe_b64encode(data).decode().rstrip('=')
 
           stages = [
-              ('bootstrap_ali', 15311, ['223.5.5.5:53', '223.6.6.6:53'], 'ali'),
-              ('bootstrap_cisco', 15321, ['127.0.0.1:15311'], 'cisco'),
-              ('bootstrap_quad9', 15331, ['127.0.0.1:15321'], 'quad9'),
-              ('bootstrap_google', 15332, ['127.0.0.1:15321'], 'google'),
-              ('ecs', 15341, ['127.0.0.1:15332', '127.0.0.1:15331'], 'google'),
-              ('ecs_dallas', 15342, ['127.0.0.1:15332', '127.0.0.1:15331'], 'google'),
+              ('bootstrap_ali', os.environ['DNS_PORT_ALI'], [os.environ['DNS_BOOTSTRAP_ALI_PRIMARY'], os.environ['DNS_BOOTSTRAP_ALI_SECONDARY']], 'ali'),
+              ('bootstrap_cisco', os.environ['DNS_PORT_CISCO'], [endpoint('DNS_PORT_ALI')], 'cisco'),
+              ('bootstrap_quad9', os.environ['DNS_PORT_QUAD9'], [endpoint('DNS_PORT_CISCO')], 'quad9'),
+              ('bootstrap_google', os.environ['DNS_PORT_GOOGLE'], [endpoint('DNS_PORT_CISCO')], 'google'),
+              ('ecs', os.environ['DNS_PORT_ECS'], [endpoint('DNS_PORT_GOOGLE'), endpoint('DNS_PORT_QUAD9')], 'google'),
+              ('ecs_dallas', os.environ['DNS_PORT_DALLAS'], [endpoint('DNS_PORT_GOOGLE'), endpoint('DNS_PORT_QUAD9')], 'google'),
           ]
           sources = {
               'cisco': (['cisco'], 'public-resolvers',
@@ -166,9 +185,9 @@ jobs:
                   names, source, urls, key, prefix = sources[provider]
               else:
                   names = ['alidns' if provider == 'ali' else 'google-doh']
-              listeners = [f'127.0.0.1:{port}']
+              listeners = [f'{dns_loopback}:{port}']
               if instance == 'ecs':
-                  listeners += ['127.0.0.1:53', *(f'{ip}:53' for ip in sys.argv[2:])]
+                  listeners += [f'{dns_loopback}:{system_port}', *(f'{ip}:{system_port}' for ip in sys.argv[2:])]
               config = f'''server_names = {names!r}
           listen_addresses = {listeners!r}
           max_clients = 128
@@ -220,7 +239,7 @@ jobs:
           }
           query() {
             local port="$1" type="$2" transport="$3"
-            query_dns "$type" "$transport" @127.0.0.1 -p "$port"
+            query_dns "$type" "$transport" @"$DNS_LOOPBACK" -p "$port"
           }
           test_instance() {
             local instance="$1" port="$2" name="dnscrypt-r1-$1"
@@ -325,7 +344,7 @@ jobs:
         run: |
           set -euo pipefail
           source "$config_dir/test-functions.sh"
-          test_instance bootstrap_ali 15311
+          test_instance bootstrap_ali "$DNS_PORT_ALI"
 
       - name: (R1.2) Cisco DNSCrypt with AliDNS bootstrap
         id: dnscrypt-proxy_bootstrap_cisco
@@ -334,7 +353,7 @@ jobs:
         run: |
           set -euo pipefail
           source "$config_dir/test-functions.sh"
-          test_instance bootstrap_cisco 15321
+          test_instance bootstrap_cisco "$DNS_PORT_CISCO"
 
       - name: (R1.3) Quad9 DNSCrypt with Cisco bootstrap
         id: dnscrypt-proxy_bootstrap_quad9
@@ -343,7 +362,7 @@ jobs:
         run: |
           set -euo pipefail
           source "$config_dir/test-functions.sh"
-          test_instance bootstrap_quad9 15331
+          test_instance bootstrap_quad9 "$DNS_PORT_QUAD9"
 
       - name: (R1.4) Google DoH with Cisco bootstrap
         id: dnscrypt-proxy_bootstrap_google
@@ -352,7 +371,7 @@ jobs:
         run: |
           set -euo pipefail
           source "$config_dir/test-functions.sh"
-          test_instance bootstrap_google 15332
+          test_instance bootstrap_google "$DNS_PORT_GOOGLE"
 
       - name: (R1.5) Google DoH ECS baseline
         id: dnscrypt-proxy_ecs
@@ -361,7 +380,7 @@ jobs:
         run: |
           set -euo pipefail
           source "$config_dir/test-functions.sh"
-          test_stage4 ecs 15341
+          test_stage4 ecs "$DNS_PORT_ECS"
 
       - name: (R1.6) Google DoH ECS Dallas baseline
         id: dnscrypt-proxy_ecs_dallas
@@ -370,7 +389,7 @@ jobs:
         run: |
           set -euo pipefail
           source "$config_dir/test-functions.sh"
-          test_stage4 ecs_dallas 15342
+          test_stage4 ecs_dallas "$DNS_PORT_DALLAS"
 
       - name: (R2) Inspect DNSCrypt Proxy bootstrap logs
         id: dnscrypt-proxy_bootstrap_logs
@@ -405,32 +424,34 @@ jobs:
           {
             cat <<'COMPOSE'
           name: dnscrypt-proxy-r3
+          x-service: &service
+            image: local/dnscrypt-proxy:latest
+            platform: linux/amd64
+            pull_policy: never
+            restart: "no"
+            network_mode: host
+            privileged: false
+            security_opt:
+              - no-new-privileges:true
+            cap_drop:
+              - ALL
+            logging:
+              driver: local
+              options:
+                max-size: "256k"
+                max-file: "2"
+            environment:
+              TZ: Etc/UTC
+            stdin_open: false
+            tty: false
+            entrypoint: []
           services:
           COMPOSE
             cat <<'COMPOSE'
             # Stage 1 / Priority 1
             dnscrypt-proxy_bootstrap_ali:
+              <<: *service
               container_name: dnscrypt-r3-bootstrap_ali
-              image: local/dnscrypt-proxy:latest
-              platform: linux/amd64
-              pull_policy: never
-              restart: "no"
-              network_mode: host
-              privileged: false
-              security_opt:
-                - no-new-privileges:true
-              cap_drop:
-                - ALL
-              logging:
-                driver: local
-                options:
-                  max-size: "256k"
-                  max-file: "2"
-              environment:
-                TZ: Etc/UTC
-              stdin_open: false
-              tty: false
-              entrypoint: []
               command:
                 - /bin/sh
                 - -euxc
@@ -447,27 +468,8 @@ jobs:
             cat <<'COMPOSE'
             # Stage 2 / Priority 1
             dnscrypt-proxy_bootstrap_cisco:
+              <<: *service
               container_name: dnscrypt-r3-bootstrap_cisco
-              image: local/dnscrypt-proxy:latest
-              platform: linux/amd64
-              pull_policy: never
-              restart: "no"
-              network_mode: host
-              privileged: false
-              security_opt:
-                - no-new-privileges:true
-              cap_drop:
-                - ALL
-              logging:
-                driver: local
-                options:
-                  max-size: "256k"
-                  max-file: "2"
-              environment:
-                TZ: Etc/UTC
-              stdin_open: false
-              tty: false
-              entrypoint: []
               command:
                 - /bin/sh
                 - -euxc
@@ -484,27 +486,8 @@ jobs:
             cat <<'COMPOSE'
             # Stage 3 / Priority 1
             dnscrypt-proxy_bootstrap_quad9:
+              <<: *service
               container_name: dnscrypt-r3-bootstrap_quad9
-              image: local/dnscrypt-proxy:latest
-              platform: linux/amd64
-              pull_policy: never
-              restart: "no"
-              network_mode: host
-              privileged: false
-              security_opt:
-                - no-new-privileges:true
-              cap_drop:
-                - ALL
-              logging:
-                driver: local
-                options:
-                  max-size: "256k"
-                  max-file: "2"
-              environment:
-                TZ: Etc/UTC
-              stdin_open: false
-              tty: false
-              entrypoint: []
               command:
                 - /bin/sh
                 - -euxc
@@ -521,27 +504,8 @@ jobs:
             cat <<'COMPOSE'
             # Stage 3 / Priority 2
             dnscrypt-proxy_bootstrap_google:
+              <<: *service
               container_name: dnscrypt-r3-bootstrap_google
-              image: local/dnscrypt-proxy:latest
-              platform: linux/amd64
-              pull_policy: never
-              restart: "no"
-              network_mode: host
-              privileged: false
-              security_opt:
-                - no-new-privileges:true
-              cap_drop:
-                - ALL
-              logging:
-                driver: local
-                options:
-                  max-size: "256k"
-                  max-file: "2"
-              environment:
-                TZ: Etc/UTC
-              stdin_open: false
-              tty: false
-              entrypoint: []
               command:
                 - /bin/sh
                 - -euxc
@@ -558,29 +522,10 @@ jobs:
             cat <<'COMPOSE'
             # Stage 4 / Priority 1
             dnscrypt-proxy_ecs:
+              <<: *service
               container_name: dnscrypt-r3-ecs
-              image: local/dnscrypt-proxy:latest
-              platform: linux/amd64
-              pull_policy: never
-              restart: "no"
-              network_mode: host
-              privileged: false
-              security_opt:
-                - no-new-privileges:true
-              cap_drop:
-                - ALL
               cap_add:
                 - NET_BIND_SERVICE
-              logging:
-                driver: local
-                options:
-                  max-size: "256k"
-                  max-file: "2"
-              environment:
-                TZ: Etc/UTC
-              stdin_open: false
-              tty: false
-              entrypoint: []
               command:
                 - /bin/sh
                 - -euxc
@@ -597,27 +542,8 @@ jobs:
             cat <<'COMPOSE'
             # Stage 4 / Priority 2
             dnscrypt-proxy_ecs_dallas:
+              <<: *service
               container_name: dnscrypt-r3-ecs_dallas
-              image: local/dnscrypt-proxy:latest
-              platform: linux/amd64
-              pull_policy: never
-              restart: "no"
-              network_mode: host
-              privileged: false
-              security_opt:
-                - no-new-privileges:true
-              cap_drop:
-                - ALL
-              logging:
-                driver: local
-                options:
-                  max-size: "256k"
-                  max-file: "2"
-              environment:
-                TZ: Etc/UTC
-              stdin_open: false
-              tty: false
-              entrypoint: []
               command:
                 - /bin/sh
                 - -euxc
@@ -638,20 +564,20 @@ jobs:
           done
           # Explicit stage order; ready DNS responses, not just container start, gate the next service.
           docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_ali
-          verify_instance bootstrap_ali 15311 dnscrypt-r3-bootstrap_ali
+          verify_instance bootstrap_ali "$DNS_PORT_ALI" dnscrypt-r3-bootstrap_ali
           docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_cisco
-          verify_instance bootstrap_cisco 15321 dnscrypt-r3-bootstrap_cisco
+          verify_instance bootstrap_cisco "$DNS_PORT_CISCO" dnscrypt-r3-bootstrap_cisco
           docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_quad9
-          verify_instance bootstrap_quad9 15331 dnscrypt-r3-bootstrap_quad9
+          verify_instance bootstrap_quad9 "$DNS_PORT_QUAD9" dnscrypt-r3-bootstrap_quad9
           echo 'quad9_ready=true' >> "$GITHUB_OUTPUT"
           docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_google
-          verify_instance bootstrap_google 15332 dnscrypt-r3-bootstrap_google
+          verify_instance bootstrap_google "$DNS_PORT_GOOGLE" dnscrypt-r3-bootstrap_google
           echo 'bootstrap_ready=true' >> "$GITHUB_OUTPUT"
           docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_ecs
-          verify_instance ecs 15341 dnscrypt-r3-ecs
+          verify_instance ecs "$DNS_PORT_ECS" dnscrypt-r3-ecs
           echo 'ecs_ready=true' >> "$GITHUB_OUTPUT"
           docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_ecs_dallas
-          verify_instance ecs_dallas 15342 dnscrypt-r3-ecs_dallas
+          verify_instance ecs_dallas "$DNS_PORT_DALLAS" dnscrypt-r3-ecs_dallas
           docker compose -f "$compose_file" ps
           docker compose -f "$compose_file" logs --timestamps
 
@@ -663,9 +589,9 @@ jobs:
           set -euo pipefail
           # Validate standard DNS port before changing any client configuration.
           source "$config_dir/test-functions.sh"
-          for address in 127.0.0.1 "$bridge_gateway" "$custom_gateway"; do
+          for address in "$DNS_LOOPBACK" "$bridge_gateway" "$custom_gateway"; do
             for transport in +notcp +tcp; do
-              query_dns A "$transport" @"$address"
+              query_dns A "$transport" @"$address" -p "$DNS_PORT_SYSTEM"
             done
           done
           cat > "$config_dir/dns-observe.py" <<'PY'
@@ -725,10 +651,10 @@ jobs:
           test "$(readlink -f /etc/resolv.conf)" = /run/systemd/resolve/stub-resolv.conf
           resolvectl status
           sudo install -d /run/systemd/resolved.conf.d
-          sudo tee /run/systemd/resolved.conf.d/99-dnscrypt-test.conf >/dev/null <<'EOF'
+          sudo tee /run/systemd/resolved.conf.d/99-dnscrypt-test.conf >/dev/null <<EOF
           [Resolve]
           DNS=
-          DNS=127.0.0.1
+          DNS=$DNS_LOOPBACK
           FallbackDNS=
           Domains=
           Domains=~.
@@ -756,11 +682,11 @@ jobs:
           set -euxo pipefail
           source "$config_dir/dns-client-functions.sh"
           name="$(probe_name host)"
-          docker run --rm --platform linux/amd64 --network host --dns 127.0.0.1 \
+          docker run --rm --platform linux/amd64 --network host --dns "$DNS_LOOPBACK" \
             --cap-drop ALL --security-opt no-new-privileges:true \
             --env DNS_TEST_DOMAIN \
             python:3-alpine /bin/sh -ec 'cat /etc/resolv.conf; python -c "import os, socket; print(socket.getaddrinfo(os.environ[\"DNS_TEST_DOMAIN\"], 443))"'
-          docker run --rm --platform linux/amd64 --network host --dns 127.0.0.1 \
+          docker run --rm --platform linux/amd64 --network host --dns "$DNS_LOOPBACK" \
             --cap-drop ALL --security-opt no-new-privileges:true \
             --volume "$config_dir/dns-probe.py:/tmp/dns-probe.py:ro" \
             python:3-alpine python /tmp/dns-probe.py "$name"
@@ -864,7 +790,7 @@ jobs:
             echo '::endgroup::'
           }
           observe runner python3 "$config_dir/dns-observe.py"
-          observe host docker run --rm --platform linux/amd64 --network host --dns 127.0.0.1 \
+          observe host docker run --rm --platform linux/amd64 --network host --dns "$DNS_LOOPBACK" \
             --cap-drop ALL --security-opt no-new-privileges:true \
             --volume "$config_dir/dns-observe.py:/tmp/dns-observe.py:ro" python:3-alpine python /tmp/dns-observe.py
           observe bridge docker run --rm --platform linux/amd64 --network bridge --dns "$bridge_gateway" \
@@ -892,10 +818,13 @@ jobs:
           runner_ipv4="$(curl --disable -4 --noproxy '*' --proto '=https' --fail --silent --show-error \
             --connect-timeout 5 --max-time 15 https://api.ipify.org)"
           python3 - "$config_dir" "$runner_ipv4" <<'PY'
+          import os
           import ipaddress
           import sys
           import tomllib
           from pathlib import Path
+
+          dns_loopback = os.environ['DNS_LOOPBACK']
 
           config_dir = Path(sys.argv[1])
           address = ipaddress.IPv4Address(sys.argv[2].strip())
@@ -913,13 +842,13 @@ jobs:
           assert baseline['server_names'] == ['google-doh']
           lines = base.splitlines(keepends=True)
           listener = next(i for i, line in enumerate(lines) if line.startswith('listen_addresses = '))
-          lines[listener] = "listen_addresses = ['127.0.0.1:15451']\n"
+          lines[listener] = f"listen_addresses = ['{dns_loopback}:15451']\n"
           for mode, subnet in cases.items():
               config = ''.join(lines)
               if subnet:
                   config = f"edns_client_subnet = ['{subnet}']\n" + config
               parsed = tomllib.loads(config)
-              expected = dict(baseline, listen_addresses=['127.0.0.1:15451'])
+              expected = dict(baseline, listen_addresses=[f'{dns_loopback}:15451'])
               if subnet:
                   expected['edns_client_subnet'] = [subnet]
               assert parsed == expected
@@ -975,11 +904,11 @@ jobs:
               fi
             fi
             echo "::group::Native ECS $mode ${subnet:-unset}"
-            dig @127.0.0.1 -p "$port" "$domain" TXT +noedns \
+            dig @"$DNS_LOOPBACK" -p "$port" "$domain" TXT +noedns \
               +time=5 +tries=1 +noall +comments +answer | tee "$config_dir/r5-$mode.txt"
             if [[ "$mode" == v4-24 ]]; then
               # Existing client ECS must take precedence over the configured /24.
-              dig @127.0.0.1 -p "$port" "$domain" TXT +subnet=0.0.0.0/0 \
+              dig @"$DNS_LOOPBACK" -p "$port" "$domain" TXT +subnet=0.0.0.0/0 \
                 +time=5 +tries=1 +noall +comments +answer | tee "$config_dir/r5-client-zero.txt"
             fi
             docker exec "$name" cat /tmp/query.log | awk -F '\t' '
@@ -1105,6 +1034,7 @@ jobs:
             public6=''
           fi
           python3 - "$config_dir" "$public6" "$google6" <<'PY'
+          import os
           import base64
           import ipaddress
           import json
@@ -1112,6 +1042,8 @@ jobs:
           import sys
           import tomllib
           from pathlib import Path
+
+          dns_loopback = os.environ['DNS_LOOPBACK']
 
           root = Path(sys.argv[1])
           out = root / 'r6'
@@ -1147,7 +1079,7 @@ jobs:
           if subnet:
               configs.append(('ecs56', 15463, False, subnet))
           for mode, port, v6, ecs in configs:
-              listeners = [f'127.0.0.1:{port}']
+              listeners = [f'{dns_loopback}:{port}']
               if mode == 'local' and loopback:
                   listeners.append(f'[::1]:{port}')
               address = '[2001:4860:4860::8888]' if v6 else '8.8.8.8'
@@ -1255,7 +1187,7 @@ jobs:
           docker logs dnscrypt-r6-ecs56 2>&1 | grep -F 'ECS plugin enabled'
           subnet="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ecs56"])' "$r6/availability.json")"
           domain=o-o.myaddr.l.google.com.
-          dig -4 @127.0.0.1 -p 15463 "$domain" TXT +noedns \
+          dig -4 @"$DNS_LOOPBACK" -p 15463 "$domain" TXT +noedns \
             +time=5 +tries=1 +noall +comments +answer | tee "$r6/native.txt"
           docker exec dnscrypt-r6-ecs56 cat /tmp/query.log | awk -F '\t' '
             {sub(/\.$/, "", $3)}
@@ -1310,6 +1242,8 @@ jobs:
           import tomllib
           from pathlib import Path
 
+          dns_loopback = os.environ['DNS_LOOPBACK']
+
           root = Path(sys.argv[1])
           out = root / 'r7'
           base = (root / 'ecs.toml').read_text()
@@ -1326,7 +1260,7 @@ jobs:
           for mode, port, h3, probe in [('h2', 15471, False, False),
                                         ('h3-auto', 15472, True, False),
                                         ('h3-probe', 15473, True, True)]:
-              listeners = [f'127.0.0.1:{port}']
+              listeners = [f'{dns_loopback}:{port}']
               values = {'listen_addresses': repr(listeners), 'http3': str(h3).lower(),
                         'http3_probe': str(probe).lower(), 'log_level': '0', 'stamp': repr(stamp)}
               lines = base.splitlines(keepends=True)
@@ -1466,9 +1400,12 @@ jobs:
           mkdir -p "$r8"
           echo "r8=$r8" >> "$GITHUB_ENV"
           python3 - "$config_dir" <<'PY'
+          import os
           import sys
           import tomllib
           from pathlib import Path
+
+          dns_loopback = os.environ['DNS_LOOPBACK']
 
           root = Path(sys.argv[1])
           base = (root / 'r7/h2.toml').read_text()
@@ -1478,7 +1415,7 @@ jobs:
           assert baseline['server_names'] == ['google-doh']
           assert baseline['query_log']['format'] == 'tsv'
           updates = {
-              'listen_addresses': "['127.0.0.1:15481']",
+              'listen_addresses': f"['{dns_loopback}:15481']",
               'cache': 'true',
               'format': "'ltsv'",
           }
@@ -1491,7 +1428,7 @@ jobs:
           params = dict(cache_size=512, cache_min_ttl=15, cache_max_ttl=15,
                         cache_neg_min_ttl=12, cache_neg_max_ttl=12)
           config = ''.join(f'{key} = {value}\n' for key, value in params.items()) + ''.join(lines)
-          expected = dict(baseline, cache=True, listen_addresses=['127.0.0.1:15481'],
+          expected = dict(baseline, cache=True, listen_addresses=[f'{dns_loopback}:15481'],
                           query_log=dict(baseline['query_log'], format='ltsv'), **params)
           assert tomllib.loads(config) == expected
           (root / 'r8/cache.toml').write_text(config)
@@ -1526,7 +1463,7 @@ jobs:
           observe() {
             local phase="$1" kind="$2" domain="$3"
             echo "::group::Cache $phase $kind"
-            dig @127.0.0.1 -p "$port" "$domain" A +notcp +noedns \
+            dig @"$DNS_LOOPBACK" -p "$port" "$domain" A +notcp +noedns \
               +time=3 +tries=1 +noall +comments +answer +authority | tee "$r8/$phase-$kind.txt"
             echo '::endgroup::'
           }
@@ -1600,20 +1537,25 @@ jobs:
           name=dnscrypt-r9-a-quad9
           upstream=dnscrypt-r3-bootstrap_quad9
           python3 - "$config_dir/ecs.toml" "$r9/quad9.toml" "$port" <<'PY'
+          import os
           import sys
           import tomllib
           from pathlib import Path
+
+          dns_loopback = os.environ['DNS_LOOPBACK']
+          google_endpoint = f"{dns_loopback}:{os.environ['DNS_PORT_GOOGLE']}"
+          quad9_endpoint = f"{dns_loopback}:{os.environ['DNS_PORT_QUAD9']}"
 
           base = Path(sys.argv[1]).read_text()
           original = tomllib.loads(base)
           port = int(sys.argv[3])
           assert original['server_names'] == ['google-doh']
-          assert original['bootstrap_resolvers'] == ['127.0.0.1:15332', '127.0.0.1:15331']
+          assert original['bootstrap_resolvers'] == [google_endpoint, quad9_endpoint]
           assert original['ignore_system_dns'] and not original['cache']
           assert not original['http3'] and 'edns_client_subnet' not in original
           updates = {
-              'listen_addresses': repr([f'127.0.0.1:{port}']),
-              'bootstrap_resolvers': "['127.0.0.1:15331']",
+              'listen_addresses': repr([f'{dns_loopback}:{port}']),
+              'bootstrap_resolvers': repr([quad9_endpoint]),
               'log_level': '0',
           }
           lines = base.splitlines(keepends=True)
@@ -1622,8 +1564,8 @@ jobs:
               assert len(indexes) == 1, key
               lines[indexes[0]] = f'{key} = {value}\n'
           candidate = ''.join(lines)
-          expected = dict(original, listen_addresses=[f'127.0.0.1:{port}'],
-                          bootstrap_resolvers=['127.0.0.1:15331'], log_level=0)
+          expected = dict(original, listen_addresses=[f'{dns_loopback}:{port}'],
+                          bootstrap_resolvers=[quad9_endpoint], log_level=0)
           assert tomllib.loads(candidate) == expected
           Path(sys.argv[2]).write_text(candidate)
           PY
@@ -1690,7 +1632,7 @@ jobs:
           r9="$config_dir/r9-b"
           mkdir -p "$r9"
           port=15492
-          unavailable=15499
+          unavailable="$DNS_PORT_R9_UNAVAILABLE"
           name=dnscrypt-r9-b-quad9
           for candidate_port in "$port" "$unavailable"; do
             sockets="$(ss -H -a -n -t -u "sport = :$candidate_port")"
@@ -1703,21 +1645,26 @@ jobs:
           echo "R9-B precondition: no sockets on ports $port and $unavailable"
           upstream=dnscrypt-r3-bootstrap_quad9
           python3 - "$config_dir/ecs.toml" "$r9/quad9.toml" "$port" "$unavailable" <<'PY'
+          import os
           import sys
           import tomllib
           from pathlib import Path
 
+          dns_loopback = os.environ['DNS_LOOPBACK']
+          google_endpoint = f"{dns_loopback}:{os.environ['DNS_PORT_GOOGLE']}"
+          quad9_endpoint = f"{dns_loopback}:{os.environ['DNS_PORT_QUAD9']}"
+
           base = Path(sys.argv[1]).read_text()
           original = tomllib.loads(base)
           port = int(sys.argv[3])
-          bootstrap_servers = [f'127.0.0.1:{int(sys.argv[4])}', '127.0.0.1:15331']
+          bootstrap_servers = [f'{dns_loopback}:{int(sys.argv[4])}', quad9_endpoint]
           assert not original['force_tcp']
           assert original['server_names'] == ['google-doh']
-          assert original['bootstrap_resolvers'] == ['127.0.0.1:15332', '127.0.0.1:15331']
+          assert original['bootstrap_resolvers'] == [google_endpoint, quad9_endpoint]
           assert original['ignore_system_dns'] and not original['cache']
           assert not original['http3'] and 'edns_client_subnet' not in original
           updates = {
-              'listen_addresses': repr([f'127.0.0.1:{port}']),
+              'listen_addresses': repr([f'{dns_loopback}:{port}']),
               'bootstrap_resolvers': repr(bootstrap_servers),
               'log_level': '0',
           }
@@ -1727,7 +1674,7 @@ jobs:
               assert len(indexes) == 1, key
               lines[indexes[0]] = f'{key} = {value}\n'
           candidate = ''.join(lines)
-          expected = dict(original, listen_addresses=[f'127.0.0.1:{port}'],
+          expected = dict(original, listen_addresses=[f'{dns_loopback}:{port}'],
                           bootstrap_resolvers=bootstrap_servers, log_level=0)
           assert tomllib.loads(candidate) == expected
           Path(sys.argv[2]).write_text(candidate)
@@ -1750,6 +1697,9 @@ jobs:
           import sys
           from pathlib import Path
 
+          dns_loopback = os.environ['DNS_LOOPBACK']
+          quad9_endpoint = f"{dns_loopback}:{os.environ['DNS_PORT_QUAD9']}"
+
           root = Path(sys.argv[1])
           before = (root / 'quad9.before').read_bytes()
           after = (root / 'quad9.after').read_bytes()
@@ -1768,11 +1718,11 @@ jobs:
                       and e[4] == 'PASS' and e[6].startswith('quad9-')]
           assert observed, 'No new successful Quad9 A query for dns.google'
           native = (root / 'native.log').read_text()
-          primary = re.escape(f'127.0.0.1:{int(sys.argv[2])}')
+          primary = re.escape(f'{dns_loopback}:{int(sys.argv[2])}')
           bootstrap = re.search(r'Resolving server host \[dns\.google\] using bootstrap resolvers over udp', native)
           attempts = list(re.finditer(r'Resolver attempt (\d+) failed for \[dns\.google\] using \[' + primary + r'\] \(udp\):', native))
           exhausted = re.search(r'Unable to resolve \[dns\.google\] using resolver \[' + primary + r'\] \(udp\):', native)
-          alternate = re.search(r'Resolution succeeded with resolver udp\[127\.0\.0\.1:15331\]', native)
+          alternate = re.search(r'Resolution succeeded with resolver udp\[' + re.escape(quad9_endpoint) + r'\]', native)
           assert [m.group(1) for m in attempts] == ['1', '2', '3'], 'Missing ordered primary retries'
           assert bootstrap and exhausted and alternate, 'Missing native failover evidence'
           cached = re.search(r'\[dns\.google\] cached (?:IP \[|\d+ IP addresses \(first: )', native)
@@ -1803,7 +1753,7 @@ jobs:
           r9="$config_dir/r9-c"
           mkdir -p "$r9"
           port=15493
-          unavailable=15499
+          unavailable="$DNS_PORT_R9_UNAVAILABLE"
           name=dnscrypt-r9-c-quad9
           for candidate_port in "$port" "$unavailable"; do
             sockets="$(ss -H -a -n -t -u "sport = :$candidate_port")"
@@ -1816,17 +1766,22 @@ jobs:
           echo "R9-C precondition: no sockets on ports $port and $unavailable"
           upstream=dnscrypt-r3-bootstrap_quad9
           python3 - "$config_dir/ecs.toml" "$r9/quad9.toml" "$port" "$unavailable" <<'PY'
+          import os
           import base64
           import sys
           import tomllib
           from pathlib import Path
 
+          dns_loopback = os.environ['DNS_LOOPBACK']
+          google_endpoint = f"{dns_loopback}:{os.environ['DNS_PORT_GOOGLE']}"
+          quad9_endpoint = f"{dns_loopback}:{os.environ['DNS_PORT_QUAD9']}"
+
           base = Path(sys.argv[1]).read_text()
           original = tomllib.loads(base)
           port = int(sys.argv[3])
-          bootstrap_servers = [f'127.0.0.1:{int(sys.argv[4])}', '127.0.0.1:15331']
+          bootstrap_servers = [f'{dns_loopback}:{int(sys.argv[4])}', quad9_endpoint]
           assert original['server_names'] == ['google-doh']
-          assert original['bootstrap_resolvers'] == ['127.0.0.1:15332', '127.0.0.1:15331']
+          assert original['bootstrap_resolvers'] == [google_endpoint, quad9_endpoint]
           assert original['ignore_system_dns'] and not original['cache']
           assert not original['force_tcp'] and not original['http3']
           assert 'edns_client_subnet' not in original and 'sources' not in original
@@ -1836,7 +1791,7 @@ jobs:
               b'\x02' + bytes(8) + b'\x00\x00\x0adns.google\x0a/dns-query'
           ), 'Expected domain-only Google DoH stamp'
           updates = {
-              'listen_addresses': repr([f'127.0.0.1:{port}']),
+              'listen_addresses': repr([f'{dns_loopback}:{port}']),
               'bootstrap_resolvers': repr(bootstrap_servers),
               'log_level': '0',
           }
@@ -1854,7 +1809,7 @@ jobs:
           }
           candidate = ''.join(lines).rstrip('\n') + '\n\n[sources.r9c]\n'
           candidate += ''.join(f'{key} = {value!r}\n' for key, value in source.items())
-          expected = dict(original, listen_addresses=[f'127.0.0.1:{port}'],
+          expected = dict(original, listen_addresses=[f'{dns_loopback}:{port}'],
                           bootstrap_resolvers=bootstrap_servers, log_level=0,
                           sources={'r9c': source})
           assert tomllib.loads(candidate) == expected
@@ -1878,6 +1833,9 @@ jobs:
           import sys
           from pathlib import Path
 
+          dns_loopback = os.environ['DNS_LOOPBACK']
+          quad9_endpoint = f"{dns_loopback}:{os.environ['DNS_PORT_QUAD9']}"
+
           root = Path(sys.argv[1])
           before = (root / 'quad9.before').read_bytes()
           after = (root / 'quad9.after').read_bytes()
@@ -1897,7 +1855,7 @@ jobs:
                       and e[2].rstrip('.').lower() in hosts]
           assert observed == list(hosts), f'Ambiguous Quad9 A query sequence: {observed}'
           native = (root / 'native.log').read_text()
-          primary = re.escape(f'127.0.0.1:{int(sys.argv[2])}')
+          primary = re.escape(f'{dns_loopback}:{int(sys.argv[2])}')
 
           def unique(pattern):
               matches = list(re.finditer(pattern, native))
@@ -1914,11 +1872,11 @@ jobs:
           assert [m.groups() for m in boot] == [(host, 'udp') for host in hosts], 'Unexpected bootstrap path'
           attempts = list(re.finditer(r'Resolver attempt (\d+) failed for \[([^\]]+)\] using \[([^\]]+)\] \((udp|tcp)\):', native))
           assert [m.groups() for m in attempts] == [
-              (str(i), hosts[0], f'127.0.0.1:{int(sys.argv[2])}', 'udp') for i in range(1, 4)
+              (str(i), hosts[0], f'{dns_loopback}:{int(sys.argv[2])}', 'udp') for i in range(1, 4)
           ], 'Unexpected resolver attempts'
           exhausted = unique(r'Unable to resolve \[raw\.githubusercontent\.com\] using resolver \[' + primary + r'\] \(udp\):')
           assert len(re.findall(r'Unable to resolve \[', native)) == 1, 'Unexpected resolver exhaustion'
-          alternate = unique(r'Resolution succeeded with resolver udp\[127\.0\.0\.1:15331\]')
+          alternate = unique(r'Resolution succeeded with resolver udp\[' + re.escape(quad9_endpoint) + r'\]')
           assert len(re.findall(r'Resolution succeeded with resolver ', native)) == 1, 'Unexpected second alternate selection'
           missing = unique(r'Source \[r9c\] cache file \[/tmp/r9c-public-resolvers\.md\] not present')
           loading = unique(r'Source \[r9c\] loading from URL \[https://raw\.githubusercontent\.com/DNSCrypt/dnscrypt-resolvers/master/v3/public-resolvers\.md\]')
@@ -1953,13 +1911,13 @@ jobs:
           systemctl is-active --quiet systemd-resolved
           test "$(readlink -f /etc/resolv.conf)" = /run/systemd/resolve/stub-resolv.conf
           source "$config_dir/test-functions.sh"
-          query_dns A +notcp @127.0.0.1
-          query_dns AAAA +notcp @127.0.0.1
+          query_dns A +notcp @"$DNS_LOOPBACK" -p "$DNS_PORT_SYSTEM"
+          query_dns AAAA +notcp @"$DNS_LOOPBACK" -p "$DNS_PORT_SYSTEM"
           sudo install -d /run/systemd/resolved.conf.d
-          sudo tee /run/systemd/resolved.conf.d/99-dnscrypt-test.conf >/dev/null <<'EOF'
+          sudo tee /run/systemd/resolved.conf.d/99-dnscrypt-test.conf >/dev/null <<EOF
           [Resolve]
           DNS=
-          DNS=127.0.0.1
+          DNS=$DNS_LOOPBACK
           FallbackDNS=
           Domains=
           Domains=~.
