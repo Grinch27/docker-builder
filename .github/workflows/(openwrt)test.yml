@@ -87,15 +87,102 @@ jobs:
         id: build_openwrt_image
         if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
         timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          docker pull --platform linux/amd64 ubuntu:devel
-          base_image="$(docker image inspect --format '{{index .RepoDigests 0}}' ubuntu:devel)"
+          # Requirements: newest official OpenWrt main rootfs; tag is an opaque identifier.
+          # Unknowns: live GraphQL token access, filtered asset connection, remote ADD timing.
+          # Risks: malformed release metadata or missing rootfs must not cause silent fallback.
+          # Optimization: query only the named asset, then retrieve one exact REST release ID.
+          repo=Grinch27/openwrt-compiler
+          asset_name=openwrt-x86-64-generic-rootfs.tar.gz
+          metadata_filter='
+            def field($heading):
+              (. // "" | split("\n") | map(sub("\r$"; ""))) as $lines |
+              [range(0; $lines | length) as $i |
+                select($lines[$i] == ("### " + $heading)) |
+                ($lines[$i + 1] // "") |
+                if startswith("- [x] ") then ltrimstr("- [x] ") | if length > 0 then . else null end else null end] |
+              if length == 1 then .[0] else null end;
+            def source:
+              (field("Repository")) as $repo | (field("Repository Branch")) as $branch |
+              if $repo == null or $branch == null then "unknown"
+              elif ($repo == "https://github.com/openwrt/openwrt.git" or
+                    $repo == "https://git.openwrt.org/openwrt/openwrt.git" or
+                    $repo == "git://git.openwrt.org/openwrt/openwrt.git") and $branch == "main"
+              then "main" else "other" end;
+          '
+          release=$(gh api graphql --paginate -f assetName="$asset_name" -f query='
+            query($endCursor: String, $assetName: String!) {
+              repository(owner: "Grinch27", name: "openwrt-compiler") {
+                releases(first: 100, after: $endCursor) {
+                  nodes {
+                    databaseId tagName publishedAt isDraft isPrerelease description
+                    releaseAssets(first: 2, name: $assetName) {
+                      nodes { name }
+                      pageInfo { hasNextPage }
+                    }
+                  }
+                  pageInfo { hasNextPage endCursor }
+                }
+              }
+            }' | jq -cse --arg name "$asset_name" "$metadata_filter"'
+            if length == 0 or any(.[]; ((.errors // []) | length) > 0 or
+                (.data.repository.releases.nodes | type) != "array") or
+                .[-1].data.repository.releases.pageInfo.hasNextPage != false then
+              error("Incomplete Release metadata")
+            else
+              [.[].data.repository.releases.nodes[] |
+                select(.isDraft == false and .isPrerelease == false) |
+                if (.releaseAssets.nodes | type) != "array" or
+                    .releaseAssets.pageInfo.hasNextPage != false then error("Incomplete rootfs asset metadata")
+                else . end |
+                . + {source: (.description | source),
+                     rootfs_count: ([.releaseAssets.nodes[] | select(.name == $name)] | length)} |
+                # A declared x86 target with a missing archive must not silently select an older build.
+                select(.rootfs_count > 0 or (.description | field("Target")) == "x86 - x86_64 - x86_64") |
+                select(.source != "other") |
+                if (.publishedAt | type != "string" or length == 0) then error("Missing publication time") else . end] |
+              if length == 0 then error("No published official main x86_64 Release")
+              else sort_by(.publishedAt) | .[-1].publishedAt as $latest |
+                map(select(.publishedAt == $latest)) |
+                if length != 1 then error("Ambiguous latest Release")
+                elif .[0].source != "main" then error("Latest rootfs source metadata unknown")
+                elif .[0].rootfs_count != 1 then error("Latest Release requires exactly one rootfs asset")
+                elif (.[0].databaseId | type != "number" or . <= 0) then error("Missing Release ID")
+                else .[0] | {databaseId, tagName, publishedAt} end
+              end
+            end
+          ')
+          release_id=$(jq -er '.databaseId' <<< "$release")
+          rootfs=$(gh api --method GET "repos/$repo/releases/$release_id" | jq -ce \
+            --argjson selected "$release" --arg name "$asset_name" \
+            --arg prefix "https://github.com/$repo/releases/download/" "$metadata_filter"'
+            if .id != $selected.databaseId or .tag_name != $selected.tagName or
+                .published_at != $selected.publishedAt or .draft != false or .prerelease != false or
+                (.body | source) != "main" then error("Release changed during resolution")
+            else [.assets[] | select(.name == $name)] |
+              if length != 1 then error("Expected exactly one rootfs asset")
+              else .[0] | if .state != "uploaded" or (.size | type) != "number" or .size <= 0 or
+                (.browser_download_url | type != "string" or
+                  (startswith($prefix) and endswith("/" + $name) and (test("[\\s?#]") | not) | not)) or
+                ((.digest // "") | test("^sha256:[0-9a-f]{64}$") | not) then
+                error("Rootfs asset metadata incomplete")
+              else {release_id: $selected.databaseId, tag: $selected.tagName, published_at: $selected.publishedAt,
+                asset_id: .id, size: .size, url: .browser_download_url, digest: .digest}
+              end end
+            end
+          ')
+          printf 'Selected OpenWrt rootfs: %s\n' "$rootfs"
+          rootfs_url=$(jq -er '.url' <<< "$rootfs")
+          rootfs_digest=$(jq -er '.digest' <<< "$rootfs")
+          unset GH_TOKEN
           docker buildx build \
             --platform linux/amd64 \
-            --pull \
             --load \
             --file application/openwrt/main.Dockerfile \
-            --build-arg base_image="$base_image" \
+            --build-arg ROOTFS_URL="$rootfs_url" \
+            --build-arg ROOTFS_DIGEST="$rootfs_digest" \
             --tag "$image" \
             application/openwrt
 
