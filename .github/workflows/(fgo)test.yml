@@ -1,7 +1,7 @@
 # Requirements: build and run the experimental FGO runtime without real devices.
 # Unknowns: Linux dependency compatibility; physical USB is tested only locally.
 # Future: physical USB acceptance and additional offline recognition coverage.
-# Risks/verification: no secrets, no publication, no gameplay, manual dispatch and scoped main push.
+# Risks/verification: no secrets, no registry publication or gameplay; optional tested-image Artifact.
 name: "(fgo)test"
 
 'on':
@@ -15,6 +15,10 @@ name: "(fgo)test"
           - headless
           - offline
           - both
+      export_image:
+        description: Export the tested amd64 image (runs both modes)
+        type: boolean
+        default: false
   push:
     branches:
       - main
@@ -60,9 +64,12 @@ jobs:
       image: local/fgo:main
       container: fgo-runtime-test
       config_volume: fgo-runtime-config-test
-      # Ordinary pushes stay headless; explicit markers select offline or both.
+      # Export always requires both modes; ordinary pushes retain their existing routing.
+      export_image: ${{ ((github.event_name == 'workflow_dispatch' && inputs.export_image) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[fgo-export]'))) && 'true' || 'false' }}
       test_mode: >-
-        ${{ github.event_name == 'workflow_dispatch' && inputs.mode ||
+        ${{ ((github.event_name == 'workflow_dispatch' && inputs.export_image) ||
+            (github.event_name == 'push' && contains(github.event.head_commit.message, '[fgo-export]'))) && 'both' ||
+            github.event_name == 'workflow_dispatch' && inputs.mode ||
             contains(github.event.head_commit.message, '[fgo-both]') && 'both' ||
             contains(github.event.head_commit.message, '[fgo-offline]') && 'offline' ||
             'headless' }}
@@ -208,3 +215,37 @@ jobs:
           if docker volume inspect "$config_volume" >/dev/null 2>&1; then
             docker volume rm "$config_volume"
           fi
+
+      - name: Export tested FGO image
+        id: fgo_export
+        if: ${{ success() && env.export_image == 'true' && env.test_mode == 'both' }}
+        run: |
+          command -v zstd >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zstd
+          }
+          output="$RUNNER_TEMP/fgo-export"
+          mkdir -p "$output"
+          docker image save "$image" | zstd -T0 -3 -c | \
+            split -b 1900M -d -a 3 - "$output/fgo-linux-amd64.tar.zst.part"
+          parts=("$output"/fgo-linux-amd64.tar.zst.part*)
+          if [[ ${#parts[@]} == 1 ]]; then
+            mv "${parts[0]}" "$output/fgo-linux-amd64.tar.zst"
+          fi
+          cp application/.experimental/fgo/compose.yml "$output/"
+          {
+            printf 'source_commit=%s\n' "$GITHUB_SHA"
+            docker image inspect --format 'image_id={{.Id}} platform={{.Os}}/{{.Architecture}}' "$image"
+          } > "$output/image-info.txt"
+          ls -lh "$output"
+
+      - name: Upload tested FGO image
+        id: fgo_upload
+        if: ${{ success() && steps.fgo_export.outcome == 'success' }}
+        uses: actions/upload-artifact@main
+        with:
+          name: fgo-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fgo-export/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
