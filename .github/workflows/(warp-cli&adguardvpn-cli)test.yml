@@ -388,7 +388,7 @@ jobs:
             --env SOCKS_PASSWORD \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:release -euxc 'exec sleep infinity'
-          docker exec --env ECS_DNS_IP adguardvpn-cli /bin/sh -euxc '
+          docker exec adguardvpn-cli /bin/sh -euxc '
               uname -a
               rm -rf /root/.local/share/adguardvpn-cli
               adguardvpn-cli --help-all
@@ -406,7 +406,7 @@ jobs:
               adguardvpn-cli config set-debug-logging on
               adguardvpn-cli config set-show-hints off
               adguardvpn-cli config set-show-notifications off
-              adguardvpn-cli config set-dns "$ECS_DNS_IP"
+              # SOCKS5 custom DNS timed out in Run #143; retain native system DNS via ECS.
               adguardvpn-cli --version
             '
 
@@ -431,6 +431,20 @@ jobs:
         if: ${{ !cancelled() && steps.adguardvpn-cli_config.outcome == 'success' }}
         timeout-minutes: 3
         run: |
+          set -euo pipefail
+          # Requirement: release the test container and its port even on curl failure.
+          # Unknown: custom DNS tunnel routing; keep SOCKS5h and observe native results.
+          cleanup() {
+            local rc=$? cleanup_rc=0
+            trap - EXIT
+            timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli logout || cleanup_rc=$?
+            timeout -k 1s 15s docker stop --time 10 adguardvpn-cli || cleanup_rc=$?
+            timeout -k 1s 15s docker rm --force --volumes adguardvpn-cli || cleanup_rc=$?
+            if (( cleanup_rc != 0 )); then
+              echo "AdGuard standalone cleanup exit=$cleanup_rc" >&2
+            fi
+            exit "$(( rc != 0 ? rc : cleanup_rc ))"
+          }
           test -s "$RUNNER_TEMP/adguardvpn-cli.conf"
           docker run --detach \
             --name adguardvpn-cli \
@@ -444,6 +458,7 @@ jobs:
             --volume "$RUNNER_TEMP/adguardvpn-cli.conf:/tmp/adguardvpn-cli.conf:ro" \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:release -euxc 'exec sleep infinity'
+          trap cleanup EXIT
           docker exec adguardvpn-cli /bin/sh -euxc '
               umask 077
               mkdir -p /root/.local/share/adguardvpn-cli
@@ -460,9 +475,6 @@ jobs:
             --connect-timeout 5 --max-time 20 \
             --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
             https://connectivity.cloudflareclient.com/cdn-cgi/trace
-          docker exec adguardvpn-cli adguardvpn-cli logout
-          docker stop --time 10 adguardvpn-cli
-          docker rm --volumes adguardvpn-cli
 
       - name: (R0) Build Cloudflare WARP image
         id: warp-cli_build
@@ -675,7 +687,9 @@ jobs:
           ADGUARD_CONFIG_B64="$(sudo base64 -w0 "$RUNNER_TEMP/adguardvpn-cli.conf")"
           test -n "$WARP_MDM_B64"
           test -n "$ADGUARD_CONFIG_B64"
-          export WARP_MDM_B64 ADGUARD_CONFIG_B64
+          # Initialize the secret before creating other services; replace it before starting proxy.
+          PROXY_CONFIG='deny *'
+          export WARP_MDM_B64 ADGUARD_CONFIG_B64 PROXY_CONFIG
           compose_file="$RUNNER_TEMP/warp-adguardvpn-r15.yml"
           cat > "$compose_file" <<'COMPOSE'
           name: warp-adguardvpn-r15
@@ -749,7 +763,24 @@ jobs:
                 - |
                   exec sleep infinity
 
-            # ========== Group 3: One-shot tools ==========
+            # ========== Group 3: Local DNS and SOCKS5 chaining ==========
+            proxy:
+              container_name: 3proxy-r15
+              image: 3proxy/3proxy:latest
+              platform: linux/amd64
+              restart: "no"
+              read_only: true
+              cap_drop: [ALL]
+              security_opt:
+                - no-new-privileges:true
+              ports:
+                - "127.0.0.1:1080:1080/tcp"
+              secrets:
+                - source: proxy_config
+                  mode: 0400
+              command: [/bin/3proxy, /run/secrets/proxy_config]
+
+            # ========== Group 4: One-shot tools ==========
             curl:
               image: curlimages/curl:latest
               platform: linux/amd64
@@ -792,6 +823,8 @@ jobs:
               environment: WARP_MDM_B64
             adguard_config_b64:
               environment: ADGUARD_CONFIG_B64
+            proxy_config:
+              environment: PROXY_CONFIG
           # ========== EOD ==========
           COMPOSE
           cleanup() {
@@ -805,7 +838,7 @@ jobs:
               timeout -k 1s 10s docker compose -f "$compose_file" exec -T adguardvpn_cli adguardvpn-cli logout || echo "Logout exit=$?"
             fi
             timeout -k 1s 25s docker compose -f "$compose_file" down --volumes || down_rc=$?
-            unset WARP_MDM_B64 ADGUARD_CONFIG_B64
+            unset WARP_MDM_B64 ADGUARD_CONFIG_B64 PROXY_CONFIG
             if (( rc == 0 )); then rc=$down_rc; fi
             exit "$rc"
           }
@@ -899,7 +932,47 @@ jobs:
                 --write-out '\nR1.5 curl container http=%{http_code} tls=%{ssl_verify_result}\n' \
                 https://connectivity.cloudflareclient.com/cdn-cgi/trace
           fi
-          exit "$trace_rc"
+          # Preserve the existing direct SOCKS5h result; this independent chain resolves locally.
+          # Use a numeric parent address: nserver is ECS, not Docker's service-name resolver.
+          parent_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' warp-cli-r15)"
+          test -n "$parent_ip"
+          PROXY_CONFIG="$(printf '%s\n' \
+            "nserver $ECS_DNS_IP:53" \
+            'log' \
+            'logformat "G%t result:%E client:%C requested:%Q port:%q parent:%R hops:%h"' \
+            'auth strong' \
+            "users runner:CL:$SOCKS_PASSWORD" \
+            'allow runner * * * CONNECT' \
+            "parent 1000 socks5 $parent_ip 14664 runner $SOCKS_PASSWORD" \
+            'deny *' \
+            'socks -4 -p1080')"
+          PROXY_CONFIG+=$'\n'
+          docker compose -f "$compose_file" up -d --no-deps --pull always proxy
+          timeout 5s bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/1080) 2>/dev/null; do sleep 0.2; done'
+          proxy_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' 3proxy-r15)"
+          test -n "$proxy_ip"
+          count_proxy_queries() {
+            docker logs vpn-dnscrypt-ecs 2>&1 | awk -F '\t' -v ip="$proxy_ip" '
+              $2 == "host:" ip && ($3 == "message:connectivity.cloudflareclient.com" ||
+              $3 == "message:connectivity.cloudflareclient.com.") && $5 == "return:PASS" && $6 == "cached:0" {n++}
+              END {print n+0}'
+          }
+          before="$(count_proxy_queries)"
+          proxy_rc=0
+          curl --disable --fail --silent --show-error \
+            --proxy socks5h://127.0.0.1:1080 --noproxy '' \
+            --proxy-user "runner:$SOCKS_PASSWORD" \
+            --connect-timeout 5 --max-time 20 \
+            --write-out '\nR1.5 3proxy chain http=%{http_code} tls=%{ssl_verify_result}\n' \
+            https://connectivity.cloudflareclient.com/cdn-cgi/trace || proxy_rc=$?
+          after="$(count_proxy_queries)"
+          printf 'R1.5 3proxy ECS queries: %s -> %s\n' "$before" "$after"
+          docker compose -f "$compose_file" logs --timestamps proxy
+          if (( after <= before )); then
+            echo '::error::3proxy ECS query not observed'
+            if (( proxy_rc == 0 )); then proxy_rc=1; fi
+          fi
+          exit "$(( trace_rc != 0 ? trace_rc : proxy_rc ))"
 
       - name: (R1.6) Probe Compose config generator capabilities
         id: adguardvpn-cli_compose_generator_probe
