@@ -1023,8 +1023,7 @@ jobs:
               security_opt:
                 - no-new-privileges:true
               secrets:
-                - source: rfc6238_seed
-                  mode: 0400
+                - rfc6238_seed
               entrypoint: ["python", "-c"]
               command:
                 - |
@@ -1061,9 +1060,6 @@ jobs:
                 - -euc
                 - |
                   adguardvpn-cli --version
-                  help_rc=0
-                  adguardvpn-cli login --help || help_rc=$$?
-                  printf 'R1.6 login help exit=%s\n' "$$help_rc"
                   if ! command -v script >/dev/null 2>&1; then
                     echo 'R1.6 script=UNAVAILABLE'
                     exit 0
