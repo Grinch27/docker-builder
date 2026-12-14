@@ -349,6 +349,9 @@ jobs:
             uci set dhcp.lan.ignore=0
             uci set "dhcp.lan.start=$DHCP_START"
             uci set "dhcp.lan.limit=$DHCP_LIMIT"
+            # Log real DHCP messages without changing lease policy.
+            uci set "dhcp.@dnsmasq[0].logdhcp=1"
+            uci set "dhcp.@dnsmasq[0].quietdhcp=0"
             uci add_list "dhcp.@dnsmasq[0].address=/$WAN_TEST_HOST/$WAN_SERVER_IP"
             uci commit network
             uci commit dhcp
@@ -405,6 +408,20 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 1
         run: |
+          # Requirements: wait for initial proxy registration and DHCP listener before Discover.
+          # Unknown: readiness may change on a subsequent procd reload; a lease is the only PASS.
+          # Bound the readiness wait; still attempt DHCP if the service does not become ready.
+          if docker exec "$container" timeout 15 /bin/sh -ec '
+            until { ! /etc/init.d/https-dns-proxy enabled || /etc/init.d/https-dns-proxy running; } &&
+              /etc/init.d/dnsmasq running &&
+              netstat -lnu | grep -Eq "^udp[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+[^[:space:]]+:67[[:space:]]"; do
+              sleep 1
+            done
+          '; then
+            echo "DHCP service readiness confirmed"
+          else
+            echo "WARN: DHCP service readiness not confirmed before lease test"
+          fi
           # Test real DHCP on a disposable client, independent of other LAN tests.
           if ! docker run --rm --interactive --platform linux/amd64 --name "${client}-dhcp" \
             --network "$lan" --ip "$LAN_DHCP_CLIENT_IP" --env-file "$RUNNER_TEMP/openwrt-network.env" --cap-add NET_ADMIN "$peer" /bin/sh -es <<'DHCP_CLIENT'
@@ -440,7 +457,15 @@ jobs:
           DHCP_CLIENT
           then
             echo "FAIL: DHCP lease, gateway or DNS"
-            docker exec "$container" /bin/sh -c 'logread -e dnsmasq; cat /tmp/dhcp.leases' || true
+            docker exec "$container" /bin/sh -c '
+              ubus call network.interface.lan status
+              ubus call service list "{\"name\":\"dnsmasq\"}"
+              netstat -lnup
+              grep -E "^(interface|except-interface|no-dhcp-interface|dhcp-range|listen-address|log-dhcp|quiet-dhcp)(=|$)" /var/etc/dnsmasq.conf.*
+              logread -e dnsmasq
+              logread -e https-dns-proxy
+              cat /tmp/dhcp.leases
+            ' || true
             exit 1
           fi
 
