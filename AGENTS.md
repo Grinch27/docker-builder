@@ -546,6 +546,15 @@ Part I 是面向未来设计的通用规范；不得据此自动恢复已经退�
 - 每日清单扩展须在 `main` 完成同一矩阵的构建、全平台测试、OCI 比较、归档与发布验收。README 定义平台、构建参数、探针和 Docker Hub 目标。noVNC Debian 版发布至 `grinch27/novnc:latest`，Alpine 版发布至 `grinch27/novnc:alpine`。
 - 仅 `Grinch27/docker-builder` 的 `main` 可以使用现有 Docker Hub 凭据。每个 Target 仅发布同一提交验收成功的归档，并回读 Docker Hub 核对所有平台的 manifest 摘要和版本。证据须分别记录构建与发布结果。
 
+## 5. DNSCrypt Proxy 六实例统一规范
+
+- 本仓库所有 DNSCrypt Proxy 完整多实例部署统一采用六实例架构：Google/AliDNS（15311）、Cisco（15321）、Quad9（15331）、Google（15332）、ECS（15341）、ECS Dallas（15342）。
+- 保持六实例独立运行。Bootstrap 关系为 Google/AliDNS → Cisco → Quad9/Google → ECS/ECS Dallas。ECS 额外承担系统 DNS 53 端口，ECS Dallas 作为长期独立预留业务实例，不删除、不合并、不自动接管系统 DNS。
+- 优先使用 GitHub Actions 顶层 env 统一静态参数，Compose 使用 x-*、Anchor、Alias、Merge 及原生插值复用公共配置和端点。保持动态网络地址发现机制，禁止重复维护同一静态参数。
+- 保持 host network、必要权限隔离及真实 DNS 就绪顺序。不使用 depends_on，不引入额外配置生成器或无实际必要的依赖。
+- 各工作流保留既有实验目的、上游服务器选择、日志格式、ECS 策略及已验收成果。统一六实例架构不意味着无条件统一所有业务参数。
+- 现有五实例实现须在独立授权下迁移至六实例；保留其他 source_id 的成果及责任边界。专项实验可按实际需求使用部分实例，但不得以此替代正式六实例架构。
+
 <!-- END: DOCKER-BUILDER PROJECT RULES -->
 
 ### Part II-B — 原有 AGENTS.md 原文保留
