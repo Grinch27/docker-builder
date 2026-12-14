@@ -169,7 +169,10 @@ jobs:
               if is_dnscrypt:
                   names, source, urls, key, prefix = sources[provider]
               else:
-                  names = ['google-doh', 'alidns'] if provider == 'google_ali' else ['google-doh']
+                  names = [
+                      'google-doh',
+                      # 'alidns',
+                  ] if provider == 'google_ali' else ['google-doh']
               listeners = [f'127.0.0.1:{port}']
               if instance == 'ecs':
                   listeners += ['127.0.0.1:53', f'{sys.argv[2]}:53']
