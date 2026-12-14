@@ -42,6 +42,15 @@
 # Docker bridge: https://docs.docker.com/engine/network/drivers/bridge/
 # Docker network create: https://docs.docker.com/reference/cli/docker/network/create/
 # Docker port publishing: https://docs.docker.com/engine/network/port-publishing/
+# Selkies GPU acceleration: https://docs.linuxserver.io/selkies/user-guide/gpu/
+# Mesa environment variables: https://docs.mesa3d.org/envvars.html
+# Mesa LLVMpipe: https://docs.mesa3d.org/drivers/llvmpipe.html
+# Chromium SwiftShader: https://chromium.googlesource.com/chromium/src/+/main/docs/gpu/swiftshader.md
+# Chromium Linux sandbox: https://github.com/chromium/chromium/blob/main/sandbox/linux/README.md
+# Chrome installation: https://support.google.com/chrome/answer/95346
+# Chrome remote debugging profile: https://developer.chrome.com/blog/remote-debugging-port
+# ChromeDriver version selection: https://developer.chrome.com/docs/chromedriver/downloads/version-selection
+# ChromeDriver attach limitations: https://developer.chrome.com/docs/chromedriver/help/operation-not-supported-when-using-remote-debugging
 # These references do not authorize enabling any feature outside the host-local test scope.
 #
 # DRAFT/DISABLED: no Actions execution before explicit approval and policy clarification.
@@ -398,7 +407,24 @@ jobs:
         run: |
           set -euo pipefail
           docker exec --user root "$WEBTOP_CONTAINER" apt-get install -y --no-install-recommends python3-selenium
-          version=$(docker exec "$WEBTOP_CONTAINER" google-chrome-stable --version | awk '{print $3}')
+          version=$(docker exec -i --user abc "$WEBTOP_CONTAINER" /usr/bin/python3 - "$CHROME_DEBUG_PORT" <<'PYTHON'
+          import json
+          import sys
+          import urllib.request
+
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          with opener.open(f'http://127.0.0.1:{sys.argv[1]}/json/version', timeout=5) as response:
+              product = json.load(response)['Browser']
+          assert product.startswith('Chrome/'), product
+          print(product.split('/', 1)[1])
+          PYTHON
+          )
+          installed_version=$(docker exec "$WEBTOP_CONTAINER" google-chrome-stable --version | awk '{print $3}')
+          if [ "$version" != "$installed_version" ]; then
+            printf 'Running Chrome %s differs from installed Chrome %s\n' "$version" "$installed_version" >&2
+            exit 1
+          fi
+          printf 'Running Chrome: %s\n' "$version"
           python3 - "$version" "$RUNNER_TEMP/chromedriver.zip" <<'PY'
           import json
           import sys
