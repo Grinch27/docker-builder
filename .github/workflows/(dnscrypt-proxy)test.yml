@@ -15,6 +15,7 @@ name: "(dnscrypt-proxy)test"
       - main
     paths:
       - '.github/workflows/(dnscrypt-proxy)test.yml'
+      - 'application/dnscrypt-proxy/latest.Dockerfile'
 
 run-name: >-
   DNSCrypt Proxy -
@@ -29,6 +30,7 @@ defaults:
     shell: bash
 
 env:
+  DNS_TEST_DOMAIN: connectivity.cloudflareclient.com
   DEBIAN_FRONTEND: noninteractive
   DEBCONF_NONINTERACTIVE_SEEN: "true"
   APT_LISTCHANGES_FRONTEND: none
@@ -207,13 +209,18 @@ jobs:
               (Path(sys.argv[1]) / f'{instance}.toml').write_text(config, encoding='utf-8')
           PY
           cat > "$config_dir/test-functions.sh" <<'BASH'
-          query() {
-            local port="$1" type="$2" transport="$3" reply
-            reply="$(dig @127.0.0.1 -p "$port" connectivity.cloudflareclient.com "$type" "$transport" \
-              +time=3 +tries=1 +noall +comments +answer)" || return 1
+          query_dns() {
+            local type="$1" transport="$2" reply
+            shift 2
+            reply="$(dig "$@" "$DNS_TEST_DOMAIN" "$type" "$transport" \
+              +time=3 +tries=1 +noall +comments +answer +stats)" || return 1
             printf '%s\n' "$reply"
-            grep -q 'status: NOERROR' <<< "$reply" && \
-              awk -v type="$type" '$4 == type {found=1} END {exit !found}' <<< "$reply"
+            grep -q 'status: NOERROR' <<< "$reply" || return 1
+            awk -v type="$type" '$3 == "IN" && $4 == type {found=1} END {exit !found}' <<< "$reply"
+          }
+          query() {
+            local port="$1" type="$2" transport="$3"
+            query_dns "$type" "$transport" @127.0.0.1 -p "$port"
           }
           test_instance() {
             local instance="$1" port="$2" name="dnscrypt-r1-$1"
@@ -276,6 +283,38 @@ jobs:
               echo "::error::$instance bootstrap query not observed"
               return 1
             fi
+          }
+          BASH
+          cat > "$config_dir/dns-probe.py" <<'PY'
+          # Unique public test name: NXDOMAIN is acceptable, transport failure is not.
+          import socket
+          import sys
+
+          try:
+              print(socket.getaddrinfo(sys.argv[1], None, socket.AF_UNSPEC))
+          except socket.gaierror as exc:
+              if exc.errno not in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", -5)):
+                  raise
+              print('NXDOMAIN/no address:', sys.argv[1])
+          PY
+          cat > "$config_dir/dns-client-functions.sh" <<'BASH'
+          probe_name() {
+            printf 'dnscrypt-%s-%s-%s.example.com\n' "$1" "$GITHUB_RUN_ID" "$(date +%s%N)"
+          }
+          require_local_query() {
+            local name="$1" attempt matches
+            for attempt in 1 2 3 4 5; do
+              if matches="$(docker exec dnscrypt-r3-ecs cat /tmp/query.log | awk -F '\t' -v name="$name" '
+                { q = tolower($3); sub(/\.$/, "", q) }
+                q == tolower(name) && $4 ~ /^(A|AAAA)$/ && $5 ~ /^(PASS|NXDOMAIN)$/ && $7 == "google-doh" {print; found=1}
+                END {exit !found}')"; then
+                printf '%s\n' "$matches"
+                return 0
+              fi
+              sleep 1
+            done
+            echo "::error::DNSCrypt query not observed: $name"
+            return 1
           }
           BASH
 
@@ -353,7 +392,7 @@ jobs:
 
       - name: (R3) Docker Compose deployment
         id: dnscrypt-proxy_compose
-        if: ${{ !cancelled() && steps.dnscrypt-proxy_bootstrap_logs.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_bootstrap_ali.outcome == 'success' && steps.dnscrypt-proxy_bootstrap_cisco.outcome == 'success' && steps.dnscrypt-proxy_bootstrap_quad9.outcome == 'success' && steps.dnscrypt-proxy_bootstrap_google.outcome == 'success' && steps.dnscrypt-proxy_ecs.outcome == 'success' && steps.dnscrypt-proxy_ecs_dallas.outcome == 'success' }}
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -604,10 +643,13 @@ jobs:
           verify_instance bootstrap_cisco 15321 dnscrypt-r3-bootstrap_cisco
           docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_quad9
           verify_instance bootstrap_quad9 15331 dnscrypt-r3-bootstrap_quad9
+          echo 'quad9_ready=true' >> "$GITHUB_OUTPUT"
           docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_google
           verify_instance bootstrap_google 15332 dnscrypt-r3-bootstrap_google
+          echo 'bootstrap_ready=true' >> "$GITHUB_OUTPUT"
           docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_ecs
           verify_instance ecs 15341 dnscrypt-r3-ecs
+          echo 'ecs_ready=true' >> "$GITHUB_OUTPUT"
           docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_ecs_dallas
           verify_instance ecs_dallas 15342 dnscrypt-r3-ecs_dallas
           docker compose -f "$compose_file" ps
@@ -615,47 +657,17 @@ jobs:
 
       - name: (R4.0) Prepare DNS client observations
         id: dnscrypt-proxy_r4_prepare
-        if: ${{ !cancelled() && steps.dnscrypt-proxy_compose.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_compose.outputs.ecs_ready == 'true' }}
         timeout-minutes: 3
         run: |
           set -euo pipefail
           # Validate standard DNS port before changing any client configuration.
+          source "$config_dir/test-functions.sh"
           for address in 127.0.0.1 "$bridge_gateway" "$custom_gateway"; do
             for transport in +notcp +tcp; do
-              reply="$(dig @"$address" connectivity.cloudflareclient.com A "$transport" +time=3 +tries=1 +noall +comments +answer)"
-              printf '%s\n' "$reply"
-              grep -q 'status: NOERROR' <<< "$reply"
-              awk '$4 == "A" {found=1} END {exit !found}' <<< "$reply"
+              query_dns A "$transport" @"$address"
             done
           done
-          cat > "$config_dir/dns-probe.py" <<'PY'
-          # Unique public test name: NXDOMAIN is acceptable, transport failure is not.
-          import socket
-          import sys
-
-          try:
-              print(socket.getaddrinfo(sys.argv[1], None, socket.AF_UNSPEC))
-          except socket.gaierror as exc:
-              if exc.errno not in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", -5)):
-                  raise
-              print('NXDOMAIN/no address:', sys.argv[1])
-          PY
-          cat > "$config_dir/dns-client-functions.sh" <<'BASH'
-          probe_name() {
-            printf 'dnscrypt-%s-%s-%s.example.com\n' "$1" "$GITHUB_RUN_ID" "$(date +%s%N)"
-          }
-          require_local_query() {
-            local name="$1" attempt
-            for attempt in 1 2 3 4 5; do
-              if docker exec dnscrypt-r3-ecs cat /tmp/query.log | grep -Fi -- "$name"; then
-                return 0
-              fi
-              sleep 1
-            done
-            echo "::error::DNSCrypt query not observed: $name"
-            return 1
-          }
-          BASH
           cat > "$config_dir/dns-observe.py" <<'PY'
           # Requirements: public-only DNS exit observation via OS resolver.
           # Unknowns: third-party API availability and authoritative reporting delay.
@@ -728,8 +740,9 @@ jobs:
           sudo resolvectl flush-caches
           resolvectl status
           cat /etc/resolv.conf
-          getent ahosts connectivity.cloudflareclient.com
-          dig connectivity.cloudflareclient.com A +time=3 +tries=1
+          source "$config_dir/test-functions.sh"
+          getent ahosts "$DNS_TEST_DOMAIN"
+          query_dns A +notcp
           source "$config_dir/dns-client-functions.sh"
           name="$(probe_name runner)"
           python3 "$config_dir/dns-probe.py" "$name"
@@ -745,7 +758,8 @@ jobs:
           name="$(probe_name host)"
           docker run --rm --platform linux/amd64 --network host --dns 127.0.0.1 \
             --cap-drop ALL --security-opt no-new-privileges:true \
-            python:3-alpine /bin/sh -ec 'cat /etc/resolv.conf; python -c "import socket; print(socket.getaddrinfo(\"connectivity.cloudflareclient.com\", 443))"'
+            --env DNS_TEST_DOMAIN \
+            python:3-alpine /bin/sh -ec 'cat /etc/resolv.conf; python -c "import os, socket; print(socket.getaddrinfo(os.environ[\"DNS_TEST_DOMAIN\"], 443))"'
           docker run --rm --platform linux/amd64 --network host --dns 127.0.0.1 \
             --cap-drop ALL --security-opt no-new-privileges:true \
             --volume "$config_dir/dns-probe.py:/tmp/dns-probe.py:ro" \
@@ -762,7 +776,8 @@ jobs:
           name="$(probe_name bridge)"
           docker run --rm --platform linux/amd64 --network bridge --dns "$bridge_gateway" \
             --cap-drop ALL --security-opt no-new-privileges:true \
-            python:3-alpine /bin/sh -ec 'cat /etc/resolv.conf; python -c "import socket; print(socket.getaddrinfo(\"connectivity.cloudflareclient.com\", 443))"'
+            --env DNS_TEST_DOMAIN \
+            python:3-alpine /bin/sh -ec 'cat /etc/resolv.conf; python -c "import os, socket; print(socket.getaddrinfo(os.environ[\"DNS_TEST_DOMAIN\"], 443))"'
           docker run --rm --platform linux/amd64 --network bridge --dns "$bridge_gateway" \
             --cap-drop ALL --security-opt no-new-privileges:true \
             --volume "$config_dir/dns-probe.py:/tmp/dns-probe.py:ro" \
@@ -779,7 +794,8 @@ jobs:
           name="$(probe_name custom-bridge)"
           docker run --rm --platform linux/amd64 --network dnscrypt-client-test --dns "$custom_gateway" \
             --cap-drop ALL --security-opt no-new-privileges:true \
-            python:3-alpine /bin/sh -ec 'cat /etc/resolv.conf; python -c "import socket; print(socket.getaddrinfo(\"connectivity.cloudflareclient.com\", 443))"'
+            --env DNS_TEST_DOMAIN \
+            python:3-alpine /bin/sh -ec 'cat /etc/resolv.conf; python -c "import os, socket; print(socket.getaddrinfo(os.environ[\"DNS_TEST_DOMAIN\"], 443))"'
           docker run --rm --platform linux/amd64 --network dnscrypt-client-test --dns "$custom_gateway" \
             --cap-drop ALL --security-opt no-new-privileges:true \
             --volume "$config_dir/dns-probe.py:/tmp/dns-probe.py:ro" \
@@ -817,8 +833,8 @@ jobs:
               external: true
               name: dnscrypt-client-test
           COMPOSE
-          docker compose -f "$config_dir/client-compose.yml" run --rm --no-deps client \
-            /bin/sh -ec 'cat /etc/resolv.conf; python -c "import socket; print(socket.getaddrinfo(\"connectivity.cloudflareclient.com\", 443))"'
+          docker compose -f "$config_dir/client-compose.yml" run --rm --no-deps -e DNS_TEST_DOMAIN client \
+            /bin/sh -ec 'cat /etc/resolv.conf; python -c "import os, socket; print(socket.getaddrinfo(os.environ[\"DNS_TEST_DOMAIN\"], 443))"'
           docker compose -f "$config_dir/client-compose.yml" run --rm --no-deps client \
             python /tmp/dns-probe.py "$name"
           require_local_query "$name"
@@ -864,7 +880,7 @@ jobs:
 
       - name: (R5.0) Prepare Google ECS experiment
         id: dnscrypt-proxy_ecs_prepare
-        if: ${{ !cancelled() && steps.dnscrypt-proxy_dns_exit.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_config.outcome == 'success' }}
         timeout-minutes: 2
         run: |
           set -euo pipefail
@@ -916,7 +932,7 @@ jobs:
 
       - name: (R5.1) Google DoH native ECS
         id: dnscrypt-proxy_ecs_native
-        if: ${{ !cancelled() && steps.dnscrypt-proxy_ecs_prepare.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_ecs_prepare.outcome == 'success' && steps.dnscrypt-proxy_compose.outputs.bootstrap_ready == 'true' }}
         timeout-minutes: 8
         run: |
           set -euo pipefail
@@ -1047,7 +1063,7 @@ jobs:
 
       - name: (R6.0) Prepare IPv6 experiment
         id: dnscrypt-proxy_ipv6_prepare
-        if: ${{ !cancelled() && steps.dnscrypt-proxy_ecs_compare.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_config.outcome == 'success' }}
         timeout-minutes: 2
         run: |
           set -euo pipefail
@@ -1068,7 +1084,7 @@ jobs:
           google6=0
           if curl --disable -6 --noproxy '*' --proto '=https' --fail --silent --show-error \
             --resolve 'dns.google:443:[2001:4860:4860::8888]' --connect-timeout 5 --max-time 12 \
-            --get --data-urlencode 'name=connectivity.cloudflareclient.com.' --data-urlencode 'type=A' \
+            --get --data-urlencode "name=${DNS_TEST_DOMAIN%.}." --data-urlencode 'type=A' \
             https://dns.google/resolve > "$r6/google6.json"; then
             python3 - "$r6/google6.json" <<'PY'
           import json
@@ -1196,10 +1212,7 @@ jobs:
             start_r6 local 15461
             for transport in +notcp +tcp; do
               for type in A AAAA; do
-                reply="$(dig -6 @::1 -p 15461 connectivity.cloudflareclient.com "$type" "$transport" +time=3 +tries=1 +noall +comments +answer)"
-                printf '%s\n' "$reply"
-                grep -q 'status: NOERROR' <<< "$reply"
-                awk -v type="$type" '$4 == type {found=1} END {exit !found}' <<< "$reply"
+                query_dns "$type" "$transport" -6 @::1 -p 15461
               done
             done
             echo 'IPv6 local client: PASS (IPv4 upstream fixed)'
@@ -1220,7 +1233,7 @@ jobs:
               END {exit !found}'; then
               echo 'Google IPv6 transport: PASS (matching IPv6 TCP socket observed)'
             else
-              echo 'Google IPv6 transport: DNS success with fixed IPv6 stamp; live socket not observed'
+              echo 'Google IPv6 transport: INCONCLUSIVE (DNS success with fixed IPv6 stamp; live socket not observed)'
             fi
           else
             echo 'Google IPv6 transport: SKIP (direct IPv6 HTTPS unavailable)'
@@ -1271,14 +1284,14 @@ jobs:
           proxy, control = echo(native), echo('\n'.join(answers))
           print(f'Expected: {expected}; native: {sorted(map(str, proxy))}; direct: {sorted(map(str, control))}')
           if proxy == control == {expected}:
-              print('IPv6 ECS: MATCH (/56 echoed over IPv4 DoH)')
+              print('IPv6 ECS: PASS (/56 echoed over IPv4 DoH)')
           else:
               print('IPv6 ECS: INCONCLUSIVE (no exact /56 agreement; inspect upstream behavior)')
           PY
 
       - name: (R7.0) Prepare HTTP transport experiment
         id: dnscrypt-proxy_http_prepare
-        if: ${{ !cancelled() && steps.dnscrypt-proxy_ipv6_prepare.outcome == 'success' && steps.dnscrypt-proxy_ipv6_transport.outcome == 'success' && steps.dnscrypt-proxy_ipv6_ecs.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_config.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           set -euo pipefail
@@ -1291,6 +1304,7 @@ jobs:
           echo "r7=$r7" >> "$GITHUB_ENV"
           python3 - "$config_dir" <<'PY'
           import base64
+          import os
           import struct
           import sys
           import tomllib
@@ -1325,8 +1339,12 @@ jobs:
                               log_level=0, static={'google-doh': {'stamp': stamp}})
               assert tomllib.loads(config) == expected
               (out / f'{mode}.toml').write_text(config)
-          # RFC 8484 wire-format GET control; ID zero, connectivity.cloudflareclient.com A, RD=1.
-          packet = struct.pack('!6H', 0, 0x0100, 1, 0, 0, 0) + b'\x0cconnectivity\x10cloudflareclient\x03com\x00\x00\x01\x00\x01'
+          # RFC 8484 wire-format GET control; ID zero, business domain A, RD=1.
+          labels = os.environ['DNS_TEST_DOMAIN'].rstrip('.').lower().encode('ascii').split(b'.')
+          assert all(1 <= len(label) <= 63 for label in labels)
+          qname = b''.join(bytes([len(label)]) + label for label in labels) + b'\x00'
+          assert len(qname) <= 255
+          packet = struct.pack('!6H', 0, 0x0100, 1, 0, 0, 0) + qname + struct.pack('!HH', 1, 1)
           (out / 'wire.txt').write_text(base64.urlsafe_b64encode(packet).decode().rstrip('='))
           print('Prepared three isolated HTTP transport configurations')
           PY
@@ -1373,6 +1391,7 @@ jobs:
         run: |
           set -euo pipefail
           source "$config_dir/test-functions.sh"
+          result=0
           for mode in h2 h3-auto h3-probe; do
             case "$mode" in h2) port=15471;; h3-auto) port=15472;; h3-probe) port=15473;; esac
             name="dnscrypt-r7-$mode"
@@ -1404,7 +1423,7 @@ jobs:
             pid="$(docker inspect --format '{{.State.Pid}}' "$name")"
             sudo ss -Huanp | grep -F "pid=$pid," || true
             sudo ss -Htnp state established | grep -F "pid=$pid," || true
-            python3 - "$r7" "$mode" <<'PY'
+            python3 - "$r7" "$mode" <<'PY' || result=1
           import re
           import sys
           from pathlib import Path
@@ -1427,13 +1446,15 @@ jobs:
               print(f'Native {mode}: FALLBACK (HTTP/2 startup ALPN; H3 failure observed; DNS 4/4)')
           else:
               print(f'Native {mode}: INCONCLUSIVE (DNS 4/4, insufficient H3 evidence)')
+              raise SystemExit(1)
           PY
             echo '::endgroup::'
           done
+          test "$result" = 0
 
       - name: (R8.0) Prepare native DNS cache experiment
         id: dnscrypt-proxy_cache_prepare
-        if: ${{ !cancelled() && steps.dnscrypt-proxy_http_native.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_http_prepare.outcome == 'success' }}
         timeout-minutes: 2
         run: |
           set -euo pipefail
@@ -1499,7 +1520,7 @@ jobs:
           done
           docker logs --timestamps "$name"
           test "$ready" = 1
-          # Readiness uses connectivity.cloudflareclient.com; neither target name has been warmed locally.
+          # Readiness uses DNS_TEST_DOMAIN; neither target name has been warmed locally.
           positive=example.net.
           negative="r8-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.invalid."
           observe() {
@@ -1563,7 +1584,7 @@ jobs:
 
       - name: (R9-A) Google DoH cold start via Quad9 bootstrap
         id: dnscrypt-proxy_bootstrap_quad9_cold
-        if: ${{ !cancelled() && steps.dnscrypt-proxy_cache_native.outcome == 'success' && steps.dnscrypt-proxy_compose.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_compose.outputs.quad9_ready == 'true' }}
         timeout-minutes: 4
         run: |
           set -euo pipefail
@@ -1619,6 +1640,7 @@ jobs:
           cat "$r9/native.log" "$r9/business.log"
           test "$result" = 0
           python3 - "$r9" <<'PY'
+          import os
           import re
           import sys
           from pathlib import Path
@@ -1646,7 +1668,7 @@ jobs:
           assert bootstrap and cached and bootstrap.start() < cached.start(), 'Missing cold-start address evidence'
           assert 'Trying with the system resolver as a last resort' not in native, 'System DNS fallback observed'
           business = [e for e in entries((root / 'business.log').read_text())
-                      if e[2].rstrip('.').lower() == 'connectivity.cloudflareclient.com'
+                      if e[2].rstrip('.').lower() == os.environ['DNS_TEST_DOMAIN'].rstrip('.').lower()
                       and e[4] == 'PASS' and e[6] == 'google-doh']
           assert sum(e[3] == 'A' for e in business) >= 2, 'Missing successful Google A queries'
           assert sum(e[3] == 'AAAA' for e in business) >= 2, 'Missing successful Google AAAA queries'
@@ -1655,7 +1677,7 @@ jobs:
 
       - name: (R9-B) Google DoH bootstrap failover to Quad9
         id: dnscrypt-proxy_bootstrap_failover
-        if: ${{ !cancelled() && steps.dnscrypt-proxy_bootstrap_quad9_cold.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_compose.outputs.quad9_ready == 'true' }}
         timeout-minutes: 4
         run: |
           set -euo pipefail
@@ -1723,6 +1745,7 @@ jobs:
           cat "$r9/native.log" "$r9/business.log"
           test "$result" = 0
           python3 - "$r9" "$unavailable" <<'PY'
+          import os
           import re
           import sys
           from pathlib import Path
@@ -1758,7 +1781,7 @@ jobs:
           assert not re.search(r'Resolving server host \[dns\.google\] using bootstrap resolvers over tcp', native), 'Unexpected TCP fallback'
           assert 'Trying with the system resolver as a last resort' not in native, 'System DNS fallback observed'
           business = [e for e in entries((root / 'business.log').read_text())
-                      if e[2].rstrip('.').lower() == 'connectivity.cloudflareclient.com'
+                      if e[2].rstrip('.').lower() == os.environ['DNS_TEST_DOMAIN'].rstrip('.').lower()
                       and e[4] == 'PASS' and e[6] == 'google-doh']
           assert sum(e[3] == 'A' for e in business) >= 2, 'Missing successful Google A queries'
           assert sum(e[3] == 'AAAA' for e in business) >= 2, 'Missing successful Google AAAA queries'
@@ -1767,7 +1790,7 @@ jobs:
 
       - name: (R9-C) Native bootstrap resolver reordering
         id: dnscrypt-proxy_bootstrap_reorder
-        if: ${{ !cancelled() && steps.dnscrypt-proxy_bootstrap_failover.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_compose.outputs.quad9_ready == 'true' }}
         timeout-minutes: 4
         run: |
           set -euo pipefail
@@ -1850,6 +1873,7 @@ jobs:
           cat "$r9/native.log" "$r9/business.log"
           test "$result" = 0
           python3 - "$r9" "$unavailable" <<'PY'
+          import os
           import re
           import sys
           from pathlib import Path
@@ -1909,7 +1933,7 @@ jobs:
               assert 'dnscrypt-proxy service is not usable yet' in native[cold(host):event.start()], 'Internal resolver readiness not established'
           assert 'Trying with the system resolver as a last resort' not in native, 'System DNS fallback observed'
           business = [e for e in entries((root / 'business.log').read_text())
-                      if e[2].rstrip('.').lower() == 'connectivity.cloudflareclient.com'
+                      if e[2].rstrip('.').lower() == os.environ['DNS_TEST_DOMAIN'].rstrip('.').lower()
                       and e[4] == 'PASS' and e[6] == 'google-doh']
           assert sum(e[3] == 'A' for e in business) >= 2, 'Missing successful Google A queries'
           assert sum(e[3] == 'AAAA' for e in business) >= 2, 'Missing successful Google AAAA queries'
@@ -1918,13 +1942,20 @@ jobs:
 
       - name: (R10) Runner DNS via ECS
         id: dnscrypt-proxy_runner_dns_ecs
-        if: ${{ !cancelled() && steps.dnscrypt-proxy_bootstrap_reorder.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_config.outcome == 'success' && steps.dnscrypt-proxy_compose.outputs.ecs_ready == 'true' }}
         timeout-minutes: 3
         run: |
           set -euxo pipefail
           # Requirement: leave the hosted Runner using ECS.
           # Risk: competing per-link DNS routes.
           # Verification: native DNS status and ECS query log.
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          systemctl is-active --quiet systemd-resolved
+          test "$(readlink -f /etc/resolv.conf)" = /run/systemd/resolve/stub-resolv.conf
+          source "$config_dir/test-functions.sh"
+          query_dns A +notcp @127.0.0.1
+          query_dns AAAA +notcp @127.0.0.1
+          sudo install -d /run/systemd/resolved.conf.d
           sudo tee /run/systemd/resolved.conf.d/99-dnscrypt-test.conf >/dev/null <<'EOF'
           [Resolve]
           DNS=
@@ -1938,8 +1969,9 @@ jobs:
           sudo resolvectl flush-caches
           resolvectl status
           cat /etc/resolv.conf
-          getent ahosts connectivity.cloudflareclient.com
-          dig connectivity.cloudflareclient.com A +time=3 +tries=1
+          getent ahosts "$DNS_TEST_DOMAIN"
+          query_dns A +notcp
+          query_dns AAAA +notcp
           source "$config_dir/dns-client-functions.sh"
           name="$(probe_name runner-final)"
           python3 "$config_dir/dns-probe.py" "$name"
