@@ -1071,6 +1071,19 @@ jobs:
           trap cleanup EXIT
           docker compose -f "$compose_file" run --rm -T --no-deps adguardvpn_cli
           docker compose -f "$compose_file" run --rm -T --no-deps totp
+          # G3: credential-free help only; preserve the sealed F2/F7 tests.
+          help_all_start=$SECONDS
+          help_all_rc=0
+          timeout -k 3s 60s docker compose -f "$compose_file" run --rm -T --no-deps --interactive=false \
+            adguardvpn_cli /bin/sh -ec '
+              start=$(date +%s)
+              rc=0
+              adguardvpn-cli login --help-all || rc=$?
+              printf "R1.6-G3 login --help-all exit=%s elapsed_s=%s\n" "$rc" "$(($(date +%s) - start))"
+              exit "$rc"
+            ' </dev/null || help_all_rc=$?
+          printf 'R1.6-G3 compose exit=%s elapsed_s=%s\n' "$help_all_rc" "$((SECONDS - help_all_start))"
+          exit "$help_all_rc"
 
       - name: (R2) Create integration containers
         id: warp-cli_and_adguardvpn-cli_create
