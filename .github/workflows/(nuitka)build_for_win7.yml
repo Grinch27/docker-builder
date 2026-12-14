@@ -320,8 +320,19 @@ jobs:
               raise RuntimeError("Unexpected Nuitka 2.7.7 certifi Anti-Bloat rule")
           config.write_text(content.replace(old, old + condition, 1), encoding="utf-8")
           print("Nuitka certifi Anti-Bloat compatibility backport: applied")
+
+          # R9-B-F2: preserve empty argv entries in the Windows Onefile child.
+          # Evidence: Run 49237213644 exit 41; Nuitka 2.7.7 OnefileBootstrap.c.
+          bootstrap = Path(nuitka.__file__).resolve().parent / "build" / "static_src" / "OnefileBootstrap.c"
+          old = r'bool needs_quote = containsWStringAny(argv[i], L" \t\n\v\"");'
+          new = r'bool needs_quote = argv[i][0] == 0 || containsWStringAny(argv[i], L" \t\n\v\"");'
+          content = bootstrap.read_text(encoding="utf-8")
+          if content.count(old) != 1:
+              raise RuntimeError("Unexpected Nuitka 2.7.7 Onefile quote rule")
+          bootstrap.write_text(content.replace(old, new, 1), encoding="utf-8")
+          print("Nuitka Onefile empty argv fix: applied")
           '@ | python -
-          if ($LASTEXITCODE -ne 0) { throw 'Nuitka certifi compatibility backport failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'Nuitka compatibility patches failed' }
           @'
           from importlib.metadata import version
           for name in ('pip', 'setuptools', 'wheel', 'Nuitka', 'zstandard'):
@@ -636,7 +647,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           # Only selected public synthetic diagnostics; never dump the environment or raw logs.
-          $pattern = '^(Compiler: |(?:pip|setuptools|wheel|Nuitka|zstandard|cryptography): [0-9]|Native launcher: PASS|Native local modules: \d+|Distribution files: \d+|Source protection gate: PASS|Nuitka certifi Anti-Bloat compatibility backport: applied|Nuitka(?:-[A-Za-z]+)?: (?:FATAL|ERROR):|(?:FATAL|ERROR):|(?:[A-Za-z]+Error|RuntimeError|OSError):)|:\s*(?:fatal\s+)?error\s+(?:C|LNK|MSB)\d+|scons: \*\*\*'
+          $pattern = '^(Compiler: |(?:pip|setuptools|wheel|Nuitka|zstandard|cryptography): [0-9]|Native launcher: PASS|Native local modules: \d+|Distribution files: \d+|Source protection gate: PASS|Nuitka certifi Anti-Bloat compatibility backport: applied|Nuitka Onefile empty argv fix: applied|Nuitka(?:-[A-Za-z]+)?: (?:FATAL|ERROR):|(?:FATAL|ERROR):|(?:[A-Za-z]+Error|RuntimeError|OSError):)|:\s*(?:fatal\s+)?error\s+(?:C|LNK|MSB)\d+|scons: \*\*\*'
           foreach ($name in @('r7-tools.log', 'win7-private-build.log', 'r7-seal.log')) {
               $path = Join-Path $env:RUNNER_TEMP $name
               if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
