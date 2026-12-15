@@ -1,0 +1,158 @@
+# Requirements: one native MXU amd64 build, no real phones or gameplay, tested Artifact.
+# Unknowns: latest upstream compatibility, WebKit runtime and device behavior.
+# Future: local browser and phone acceptance; keep historical FGO untouched.
+# Risks/verification: disposable USB-free volumes, no registry or production data.
+name: "(fgo-mxu)test"
+'on':
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'application/.experimental/fgo-mxu/**'
+      - '!application/.experimental/fgo-mxu/README.md'
+      - '.github/workflows/(fgo-mxu)test.yml'
+run-name: FGO MXU - ${{ github.event_name }} - ${{ github.ref_name }}
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  TZ: Etc/UTC
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+  DOCKER_BUILDKIT: "1"
+jobs:
+  runner-image:
+    name: ubuntu-latest - runner-image
+    runs-on: ubuntu-latest
+    outputs:
+      RUNNER_IMAGE: ${{ steps.runner-image_resolve.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Resolve runner-image
+        id: runner-image_resolve
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+  test:
+    name: ${{ needs.runner-image.outputs.RUNNER_IMAGE }} - FGO Native MXU
+    needs: runner-image
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    env:
+      image: local/fgo-mxu:main
+      source: application/.experimental/fgo-mxu
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@main
+        with:
+          persist-credentials: false
+      - name: Validate Compose configuration
+        run: docker compose -f "$source/compose.yml" config --quiet
+      - name: Build native MXU runtime
+        run: |
+          docker buildx build --platform linux/amd64 --pull --no-cache --load \
+            --file "$source/main.Dockerfile" --tag "$image" "$source"
+          docker run --rm --network none --entrypoint cat "$image" /opt/maafgo/build-versions.txt
+      - name: Start native Web UI without physical USB
+        run: |
+          deploy="$RUNNER_TEMP/fgo-mxu-compose"
+          mkdir -p "$deploy/usb-empty"
+          cp "$source/compose.yml" "$deploy/compose.yml"
+          cat > "$deploy/ci.override.yml" <<'YAML'
+          services:
+            fgo:
+              device_cgroup_rules: !reset []
+              volumes:
+                - type: bind
+                  source: ./usb-empty
+                  target: /dev/bus/usb
+                  bind:
+                    create_host_path: false
+          YAML
+          dc=(docker compose -p "fgo-mxu-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" -f "$deploy/compose.yml" -f "$deploy/ci.override.yml")
+          "${dc[@]}" config --format json | python3 -c '
+          import json, sys
+          from pathlib import Path
+          model = json.load(sys.stdin)
+          assert set(model["services"]) == {"fgo"}
+          fgo = model["services"]["fgo"]
+          usb = [v for v in fgo["volumes"] if v["target"] == "/dev/bus/usb"]
+          assert len(usb) == 1 and usb[0]["type"] == "bind"
+          assert Path(usb[0]["source"]) == Path(sys.argv[1]) / "usb-empty"
+          assert not any(fgo.get(k) for k in ("device_cgroup_rules", "devices", "privileged", "build"))
+          ' "$deploy"
+          cleanup() {
+            local rc=$?
+            if (( rc != 0 )); then
+              "${dc[@]}" ps -a || true
+              "${dc[@]}" logs --tail=120 || true
+            fi
+            trap - EXIT
+            "${dc[@]}" down --volumes || rc=1
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          "${dc[@]}" up -d --no-build --pull never
+          for attempt in {1..60}; do
+            if curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:12701/api/interface >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:12701/ -o "$deploy/index.html"
+          test -s "$deploy/index.html"
+          curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:12701/api/interface | \
+            python3 -c 'import json, sys; d=json.load(sys.stdin); assert d["interface"]["name"] == "MaaFgo" and d["webServerPort"] == 12701; print("Native MaaFgo interface loaded")'
+          curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:12701/api/config/snapshot | \
+            python3 -c 'import json, sys; d=json.load(sys.stdin); assert d["config"]["instances"] == []; print("Fresh native configuration loaded")'
+          "${dc[@]}" exec -T fgo adb devices -l
+          "${dc[@]}" ps
+      - name: Test offline startup and native HTTP
+        run: |
+          name="fgo-mxu-offline-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup() {
+            local rc=$?
+            if (( rc != 0 )); then docker logs "$name" || true; fi
+            trap - EXIT
+            docker rm -f "$name" >/dev/null || rc=1
+            exit "$rc"
+          }
+          docker run --detach --init --network none --name "$name" "$image"
+          trap cleanup EXIT
+          for attempt in {1..60}; do
+            if docker exec "$name" python -c 'import json, urllib.request; d=json.load(urllib.request.urlopen("http://127.0.0.1:12701/api/interface", timeout=2)); assert d["interface"]["name"] == "MaaFgo"' >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec "$name" python -c 'import json, urllib.request; d=json.load(urllib.request.urlopen("http://127.0.0.1:12701/api/interface", timeout=5)); assert d["interface"]["name"] == "MaaFgo"; print("Native Web API started with network none")'
+      - name: Export tested image
+        run: |
+          command -v zstd >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zstd
+          }
+          output="$RUNNER_TEMP/fgo-mxu-export"
+          mkdir -p "$output"
+          docker image save "$image" | zstd -T0 -3 -c | \
+            split -b 1900M -d -a 3 - "$output/fgo-mxu-linux-amd64.tar.zst.part"
+          parts=("$output"/fgo-mxu-linux-amd64.tar.zst.part*)
+          if [[ ${#parts[@]} == 1 ]]; then
+            mv "${parts[0]}" "$output/fgo-mxu-linux-amd64.tar.zst"
+          fi
+          cp "$source/compose.yml" "$source/README.md" "$output/"
+          docker compose -f "$output/compose.yml" config --quiet
+          {
+            printf 'source_commit=%s\n' "$GITHUB_SHA"
+            docker image inspect --format 'image_id={{.Id}} platform={{.Os}}/{{.Architecture}}' "$image"
+            docker run --rm --network none --entrypoint cat "$image" /opt/maafgo/build-versions.txt
+          } > "$output/image-info.txt"
+          ls -lh "$output"
+      - name: Upload tested FGO MXU image
+        uses: actions/upload-artifact@main
+        with:
+          name: fgo-mxu-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fgo-mxu-export/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0

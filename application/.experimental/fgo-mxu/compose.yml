@@ -1,0 +1,28 @@
+# Native Linux Docker Engine. Separate MXU volumes; never overwrite historical FGO data.
+# Physical USB DAC/udev and Web UI/phone operation require local acceptance.
+# ADB and the unauthenticated Web API must not be exposed publicly.
+name: fgo-mxu
+services:
+  fgo:
+    image: local/fgo-mxu:main
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    privileged: false
+    device_cgroup_rules:
+      - 'c 189:* rw'
+    volumes:
+      - type: bind
+        source: /dev/bus/usb
+        target: /dev/bus/usb
+        bind:
+          create_host_path: false
+      - adb-keys:/root/.android
+      - fgo-config:/opt/maafgo/config
+      - fgo-debug:/opt/maafgo/debug
+    ports:
+      - '127.0.0.1:12701:12701'
+volumes:
+  adb-keys:
+  fgo-config:
+  fgo-debug:

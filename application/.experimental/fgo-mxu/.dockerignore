@@ -1,0 +1,3 @@
+# No host files, configuration, keys, logs or archives are needed in the build context.
+**
+!main.Dockerfile
