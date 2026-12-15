@@ -1,4 +1,4 @@
-# Win7 x64: push builds Keepalive; a manual run can select another tracked CLI.
+# Win7 x64: push builds Keepalive without delivery; manual runs retain encrypted CLI delivery.
 # Keep the private revision fixed. Never interpolate dispatch input into a shell.
 # Shared R5 compiler and source checks. Only Keepalive uses the R10-F timestamp.
 # Public inputs and downloaded artifacts can persist. Do not enter sensitive paths.
@@ -58,7 +58,7 @@ jobs:
         env:
           SOURCE_TOKEN: ${{ secrets.WRITEONLY }}
           SOURCE_REPO: ${{ secrets.HIDE }}
-          HAS_ARCHIVE_SECRET: ${{ secrets.R7_PASSWORDS != '' }}
+          HAS_ARCHIVE_SECRET: ${{ github.event_name != 'workflow_dispatch' || secrets.R7_PASSWORDS != '' }}
         shell: python -I -S -X utf8 {0}
         run: |
           import base64
@@ -76,7 +76,7 @@ jobs:
               raise SystemExit("WRITEONLY is missing or unavailable to this run")
           if not re.fullmatch(r"[A-Za-z0-9_.-]+", repo) or repo in (".", ".."):
               raise SystemExit("HIDE must contain the repository name only")
-          # Check presence before compiling. The password itself is only passed to packaging.
+          # Manual delivery requires a password; push builds only, with no public plaintext artifact.
           if os.environ["HAS_ARCHIVE_SECRET"].lower() != "true":
               raise SystemExit("R7_PASSWORDS is missing or unavailable to this run")
 
@@ -582,6 +582,7 @@ jobs:
               throw "build: FAILED at $phase; private diagnostic output not published"
           }
       - name: Encrypt verified executable with 7-Zip
+        if: ${{ github.event_name == 'workflow_dispatch' }}
         id: delivery
         env:
           R7_PASSWORDS: ${{ secrets.R7_PASSWORDS }}
@@ -654,6 +655,7 @@ jobs:
           except Exception:
               raise SystemExit("Encrypted delivery failed. Private diagnostics suppressed.") from None
       - name: Upload only the encrypted 7z
+        if: ${{ github.event_name == 'workflow_dispatch' }}
         uses: actions/upload-artifact@main
         with:
           path: ${{ runner.temp }}/win7-encrypted/${{ steps.delivery.outputs.archive }}
