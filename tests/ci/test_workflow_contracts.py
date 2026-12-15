@@ -23,7 +23,7 @@ WARP_WORKFLOW_NAME = "(warp-cli&adguardvpn-cli)test.yml"
 OPENWRT_WORKFLOW_NAME = "(openwrt)test.yml"
 COMPILER_WORKFLOW_NAME = "(compiler)test.yml"
 COMPILER_IMAGE_WORKFLOW_NAME = "(compiler-image)build.yml"
-WIN7_CLI_WORKFLOW_NAME = "build-win7-cli.yml"
+WIN7_CLI_WORKFLOW_NAME = "(nuitka)build_for_win7.yml"
 def job_blocks(text):
     body = text.split("\njobs:\n", 1)[1]
     matches = list(re.finditer(r"^  ([a-zA-Z0-9_-]+):\s*$", body, re.MULTILINE))

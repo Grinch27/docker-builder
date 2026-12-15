@@ -1,11 +1,19 @@
-# R10-F: authorized Keepalive build; compile-time UTC seconds, fixed 365 days.
-# Pending: real Win7 runtime acceptance; do not run business automation on CI.
-# Risk: public encrypted artifacts can be retained by downloaders; use a strong password.
-# Secrets are step-scoped; do not publish private source, diagnostics or plaintext EXEs.
+# Win7 x64: push builds Keepalive; a manual run can select another tracked CLI.
+# Keep the private revision fixed. Never interpolate dispatch input into a shell.
+# Shared R5 compiler and source checks. Only Keepalive uses the R10-F timestamp.
+# Public inputs and downloaded artifacts can persist. Do not enter sensitive paths.
+# Pending: qualify each CLI on Win7 SP1 and recheck v142 availability on newer runners.
+# Use an external WebDriver. CI must not execute the compiled application.
 name: Nuitka - build for Win7
 
 on:
   workflow_dispatch:
+    inputs:
+      entry_script:
+        description: 'Tracked .py path relative to the pinned source (blank = Keepalive). Treat input as public.'
+        type: string
+        required: false
+        default: ''
   push:
     branches: [main]
     paths:
@@ -46,6 +54,234 @@ jobs:
         with:
           python-version: "3.8.10"
           architecture: x64
+      - name: Fetch pinned private source
+        env:
+          SOURCE_TOKEN: ${{ secrets.WRITEONLY }}
+          SOURCE_REPO: ${{ secrets.HIDE }}
+          HAS_ARCHIVE_SECRET: ${{ secrets.R7_PASSWORDS != '' }}
+        shell: python -I -S -X utf8 {0}
+        run: |
+          import base64
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+
+          revision = "019574b27dece9b5482368129c0933a8618cb219"
+          root = Path(os.environ["RUNNER_TEMP"]) / "win7-private-source"
+          owner = os.environ["GITHUB_REPOSITORY_OWNER"]
+          repo = os.environ.pop("SOURCE_REPO", "").strip()
+          token = os.environ.pop("SOURCE_TOKEN", "").strip()
+          if not token:
+              raise SystemExit("WRITEONLY is missing or unavailable to this run")
+          if not re.fullmatch(r"[A-Za-z0-9_.-]+", repo) or repo in (".", ".."):
+              raise SystemExit("HIDE must contain the repository name only")
+          # Check presence before compiling. The password itself is only passed to packaging.
+          if os.environ["HAS_ARCHIVE_SECRET"].lower() != "true":
+              raise SystemExit("R7_PASSWORDS is missing or unavailable to this run")
+
+
+          def git(*args, env=None):
+              return subprocess.run(
+                  ["git", "-C", str(root), *args], check=True, env=env,
+                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+              ).stdout
+
+
+          try:
+              root.mkdir()
+              git("init", "--quiet")
+              # Only the fetch process receives the authorization header. No stored remote or PAT.
+              auth = base64.b64encode(("x-access-token:" + token).encode()).decode("ascii")
+              git("fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules",
+                  f"https://github.com/{owner}/{repo}.git", revision, env={
+                      **os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "1",
+                      "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+                      "GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic " + auth,
+                  })
+              git("checkout", "--quiet", "--detach", "FETCH_HEAD")
+              if git("rev-parse", "HEAD").decode("ascii").strip() != revision:
+                  raise SystemExit("Unexpected source revision")
+          except Exception:
+              raise SystemExit("Private checkout failed. Check HIDE, WRITEONLY read access and revision.") from None
+      - name: Stage tracked CLI sources
+        shell: python -I -S -X utf8 {0}
+        run: |
+          import ast
+          import json
+          import os
+          import shutil
+          import subprocess
+          import tokenize
+          from pathlib import Path, PureWindowsPath
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          root = (temp / "win7-private-source").resolve()
+          stage = temp / "win7-cli-src"
+          keepalive = PureWindowsPath("Browser/_dev-keepalive.py")
+
+
+          def select_entry(tracked):
+              # Read the event as data. Do not echo a private path in step env or outputs.
+              requested = keepalive
+              event = os.environ["GITHUB_EVENT_NAME"]
+              if event == "workflow_dispatch":
+                  payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+                  raw = (payload.get("inputs") or {}).get("entry_script", "")
+                  if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+                      raise SystemExit("Invalid control character in entry_script")
+                  if raw.strip():
+                      requested = PureWindowsPath(raw.strip())
+              elif event != "push":
+                  raise SystemExit("Unexpected event")
+              if (requested.anchor or ".." in requested.parts or ":" in str(requested)
+                      or requested.suffix.lower() != ".py" or requested.is_reserved()):
+                  raise SystemExit("Expected a repository-relative Python entry")
+              # Resolve casing and separators against Git before touching the requested file.
+              matches = [path for path in tracked if PureWindowsPath(path) == requested]
+              if len(matches) != 1:
+                  raise SystemExit("Expected one tracked Python entry at the pinned revision")
+              return matches[0]
+
+
+          def prepare():
+              names = subprocess.run(
+                  ["git", "ls-files", "-z", "--", "*.py"], cwd=root, check=True,
+                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+              ).stdout.decode("utf-8").split("\0")
+              tracked = [Path(name) for name in names if name]
+              relative_entry = select_entry(tracked)
+              entry = root / relative_entry
+              entry.resolve().relative_to(root)
+              if not entry.is_file() or entry.is_symlink():
+                  raise SystemExit("Entry must be a regular file")
+              stage.mkdir()
+              staged = set()
+              guard = 'if __package__ in (None, ""):'
+              guard_test = ast.dump(
+                  ast.parse('__package__ in (None, "")', mode="eval").body
+              )
+
+              for relative in tracked:
+                  source = root / relative
+                  source.resolve().relative_to(root)
+                  if not source.is_file():
+                      continue
+                  dest = stage / relative
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copyfile(source, dest)
+                  staged.add(relative)
+
+                  # Only adapt the known source-tree root lookup idiom,
+                  # not arbitrary package guards or business validation.
+                  if guard.encode("ascii") not in dest.read_bytes():
+                      continue
+                  with tokenize.open(str(dest)) as stream:
+                      code = stream.read()
+                      encoding = stream.encoding
+                  try:
+                      tree = ast.parse(code, filename=str(relative))
+                  except SyntaxError:
+                      if relative == relative_entry:
+                          raise
+                      continue
+                  lines = code.splitlines(keepends=True)
+                  changed = False
+                  for node in ast.walk(tree):
+                      if not isinstance(node, ast.If) or ast.dump(node.test) != guard_test:
+                          continue
+                      if lines[node.lineno - 1].strip() != guard:
+                          continue
+                      children = list(ast.walk(node))
+                      marker = any(
+                          isinstance(child, ast.Constant)
+                          and child.value == "ConfigManager.py"
+                          for child in children
+                      )
+                      lookup = any(
+                          isinstance(child, ast.Call)
+                          and isinstance(child.func, ast.Name)
+                          and child.func.id == "next"
+                          for child in children
+                      )
+                      exists = any(
+                          isinstance(child, ast.Call)
+                          and isinstance(child.func, ast.Attribute)
+                          and child.func.attr == "exists"
+                          for child in children
+                      )
+                      if marker and lookup and exists:
+                          lines[node.lineno - 1] = lines[node.lineno - 1].replace(
+                              guard,
+                              'if "__compiled__" not in globals() and __package__ in (None, ""):',
+                              1,
+                          )
+                          changed = True
+                  if changed:
+                      dest.write_text("".join(lines), encoding=encoding)
+
+              if relative_entry not in staged:
+                  raise ValueError("Entry must be a tracked Python file")
+              staged_entry = stage / relative_entry
+              with tokenize.open(str(staged_entry)) as stream:
+                  ast.parse(stream.read(), filename=str(relative_entry))
+
+              ancestors = [entry.parent]
+              while ancestors[-1] != root:
+                  ancestors.append(ancestors[-1].parent)
+
+              candidates = [entry.with_suffix(".requirements.txt")]
+              candidates.extend(d / "requirements-win7.txt" for d in ancestors)
+              candidates.extend(d / "requirements.txt" for d in ancestors)
+              requirements = next((p for p in candidates if p.is_file()), None)
+              if requirements is not None:
+                  requirements.resolve().relative_to(root)
+
+              stem = entry.stem
+              if stem.startswith("_dev-"):
+                  stem = stem[len("_dev-"):]
+                  # Disambiguate same-name development entries across directories.
+                  duplicates = [p for p in staged if p.stem.startswith("_dev-")
+                                and p.stem[len("_dev-"):].casefold() == stem.casefold()]
+                  if len(duplicates) > 1:
+                      prefix = "__".join(relative_entry.parent.parts) or "root"
+                      stem = prefix + "__" + stem
+              if not stem or PureWindowsPath(stem + ".exe").is_reserved():
+                  raise SystemExit("Invalid executable name")
+              output_name = stem + ".exe"
+              build_entry = relative_entry
+              build_name = output_name
+              # Win7 build compatibility: avoid MSVC v142 response-file encoding failures.
+              # Preserve the source directory and the original entry for requirements and provenance.
+              if not relative_entry.as_posix().isascii() or not output_name.isascii():
+                  if not relative_entry.parent.as_posix().isascii():
+                      raise SystemExit("MSVC v142 requires an ASCII entry directory")
+                  build_entry = relative_entry.with_name("win7_entry.py")
+                  build_name = "win7_entry.exe"
+                  if (stage / build_entry).exists():
+                      raise FileExistsError("ASCII build entry already exists")
+                  shutil.copyfile(staged_entry, stage / build_entry)
+              values = {
+                  "WIN7_PROFILE": "keepalive" if PureWindowsPath(relative_entry) == keepalive else "cli",
+                  "WIN7_ENTRY": relative_entry.as_posix(),
+                  "WIN7_BUILD_ENTRY": build_entry.as_posix(),
+                  "WIN7_BUILD_NAME": build_name,
+                  "WIN7_OUTPUT_NAME": output_name,
+                  "WIN7_SOURCE_PATH": os.pathsep.join(
+                      str(stage / d.relative_to(root)) for d in ancestors
+                  ),
+                  "WIN7_REQUIREMENTS": str(requirements) if requirements else "",
+              }
+              # Keep private path names out of the Actions command files.
+              if any("\n" in value or "\r" in value for value in values.values()):
+                  raise ValueError("Invalid newline in path")
+              (temp / "win7-private-state.json").write_text(json.dumps(values), encoding="utf-8")
+
+
+          try:
+              prepare()
+          except Exception:
+              raise SystemExit("Source preparation failed. Private diagnostics suppressed.") from None
       - name: Install MSVC v142 toolset
         run: |
           $ErrorActionPreference = 'Stop'
@@ -63,227 +299,28 @@ jobs:
             throw 'MSVC 14.29 toolset missing'
           }
           "WIN7_VS_PATH=$vs" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
-      - name: Prepare authorized Keepalive source
-        env:
-          ECID_READ_TOKEN: ${{ secrets.WRITEONLY }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $false
-          $root = Join-Path $env:RUNNER_TEMP 'win7-private-source'
-          $log = Join-Path $env:RUNNER_TEMP 'win7-private-checkout.log'
-          try {
-            if ([string]::IsNullOrWhiteSpace($env:ECID_READ_TOKEN)) { throw 'Missing read credential' }
-            New-Item -ItemType Directory -Path $root | Out-Null
-            & git -C $root init --quiet *> $log
-            if ($LASTEXITCODE -ne 0) { throw 'Repository initialization failed' }
-            $env:GIT_CONFIG_COUNT = '1'
-            $env:GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraheader'
-            $env:GIT_CONFIG_VALUE_0 = 'AUTHORIZATION: basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('x-access-token:' + $env:ECID_READ_TOKEN))
-            Remove-Item Env:ECID_READ_TOKEN
-            $env:GIT_TERMINAL_PROMPT = '0'
-            & git -C $root fetch --quiet --depth=1 --no-tags 'https://github.com/Grinch27/ECID.git' '019574b27dece9b5482368129c0933a8618cb219' *> $log
-            if ($LASTEXITCODE -ne 0) { throw 'Source fetch failed' }
-            foreach ($key in @('GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0')) {
-              Remove-Item "Env:$key" -ErrorAction SilentlyContinue
-            }
-            & git -C $root checkout --quiet --detach FETCH_HEAD *> $log
-            if ($LASTEXITCODE -ne 0) { throw 'Source checkout failed' }
-            $head = & git -C $root rev-parse HEAD
-            if ($LASTEXITCODE -ne 0 -or $head -ne '019574b27dece9b5482368129c0933a8618cb219') { throw 'Unexpected source revision' }
-            Write-Host 'Keepalive source: PASS'
-          } catch {
-            throw 'private source preparation failed; private diagnostics not published'
-          } finally {
-            foreach ($key in @('ECID_READ_TOKEN', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_TERMINAL_PROMPT')) {
-              Remove-Item "Env:$key" -ErrorAction SilentlyContinue
-            }
-          }
-      - name: Build and verify Keepalive CLI
-        env:
-          ENTRY_SCRIPT: Browser/_dev-keepalive.py
+      - name: Compile Win7 Onefile CLI and verify native modules
         run: |
           $ErrorActionPreference = 'Stop'
           $ProgressPreference = 'SilentlyContinue'
           $PSNativeCommandUseErrorActionPreference = $false
           $log = Join-Path $env:RUNNER_TEMP 'win7-private-build.log'
-          $phase = 'source staging'
+          $phase = 'load build state'
           try {
-          & {
+          . {
           # No PAT is mapped into this step. The build is trusted code, not a sandbox.
           # Do not use the runner's command files to export private names or diagnostics.
           foreach ($key in @('GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STEP_SUMMARY', 'ACTIONS_RUNTIME_TOKEN')) {
               Remove-Item "Env:$key" -ErrorAction SilentlyContinue
           }
           Set-Location -LiteralPath (Join-Path $env:RUNNER_TEMP 'win7-private-source')
-          @'
-          import ast
-          import os
-          import shutil
-          import subprocess
-          import tokenize
-          from pathlib import Path
-
-          root = Path.cwd().resolve()
-          requested = Path(os.environ["ENTRY_SCRIPT"])
-          if requested.is_absolute() or requested.drive or requested.suffix != ".py":
-              raise ValueError("Expected a repository-relative .py entry")
-          entry = (root / requested).resolve()
-          relative_entry = entry.relative_to(root)
-          if not entry.is_file():
-              raise FileNotFoundError("Entry script not found")
-
-          # Stage tracked Python sources, preserving layout. Staging does not
-          # force inclusion: Nuitka follows only the target's imports.
-          stage = Path(os.environ["RUNNER_TEMP"]) / "win7-cli-src"
-          stage.mkdir()
-          tracked = subprocess.run(
-              ["git", "ls-files", "-z", "--", "*.py"],
-              cwd=root, check=True, stdout=subprocess.PIPE,
-          ).stdout.decode("utf-8").split("\0")
-          staged = set()
-          adapted = []
-          guard = 'if __package__ in (None, ""):'
-          guard_test = ast.dump(
-              ast.parse('__package__ in (None, "")', mode="eval").body
-          )
-
-          for name in filter(None, tracked):
-              relative = Path(name)
-              source = root / relative
-              source.resolve().relative_to(root)
-              if not source.is_file():
-                  continue
-              dest = stage / relative
-              dest.parent.mkdir(parents=True, exist_ok=True)
-              shutil.copyfile(source, dest)
-              staged.add(relative)
-
-              # Only adapt the known source-tree root lookup idiom,
-              # not arbitrary package guards or business validation.
-              if guard.encode("ascii") not in dest.read_bytes():
-                  continue
-              with tokenize.open(str(dest)) as stream:
-                  code = stream.read()
-                  encoding = stream.encoding
-              try:
-                  tree = ast.parse(code, filename=str(relative))
-              except SyntaxError:
-                  if relative == relative_entry:
-                      raise
-                  continue
-              lines = code.splitlines(keepends=True)
-              changed = False
-              for node in ast.walk(tree):
-                  if not isinstance(node, ast.If) or ast.dump(node.test) != guard_test:
-                      continue
-                  if lines[node.lineno - 1].strip() != guard:
-                      continue
-                  children = list(ast.walk(node))
-                  marker = any(
-                      isinstance(child, ast.Constant)
-                      and child.value == "ConfigManager.py"
-                      for child in children
-                  )
-                  lookup = any(
-                      isinstance(child, ast.Call)
-                      and isinstance(child.func, ast.Name)
-                      and child.func.id == "next"
-                      for child in children
-                  )
-                  exists = any(
-                      isinstance(child, ast.Call)
-                      and isinstance(child.func, ast.Attribute)
-                      and child.func.attr == "exists"
-                      for child in children
-                  )
-                  if marker and lookup and exists:
-                      lines[node.lineno - 1] = lines[node.lineno - 1].replace(
-                          guard,
-                          'if "__compiled__" not in globals() and __package__ in (None, ""):',
-                          1,
-                      )
-                      changed = True
-              if changed:
-                  dest.write_text("".join(lines), encoding=encoding)
-                  adapted.append(relative.as_posix())
-
-          if relative_entry not in staged:
-              raise ValueError("Entry must be a tracked Python file")
-          staged_entry = stage / relative_entry
-          with tokenize.open(str(staged_entry)) as stream:
-              ast.parse(stream.read(), filename=str(relative_entry))
-
-          ancestors = [entry.parent]
-          while ancestors[-1] != root:
-              ancestors.append(ancestors[-1].parent)
-
-          candidates = [entry.with_suffix(".requirements.txt")]
-          candidates.extend(d / "requirements-win7.txt" for d in ancestors)
-          candidates.extend(d / "requirements.txt" for d in ancestors)
-          requirements = next((p for p in candidates if p.is_file()), None)
-          if requirements is not None:
-              requirements.resolve().relative_to(root)
-
-          stem = entry.stem
-          if stem.startswith("_dev-"):
-              stem = stem[len("_dev-"):]
-              # Disambiguate same-name development entries across directories.
-              duplicates = [p for p in staged if p.stem.startswith("_dev-")
-                            and p.stem[len("_dev-"):].casefold() == stem.casefold()]
-              if len(duplicates) > 1:
-                  prefix = "__".join(relative_entry.parent.parts) or "root"
-                  stem = prefix + "__" + stem
-          if not stem:
-              raise ValueError("Empty executable name")
-          output_name = stem + ".exe"
-          build_entry = relative_entry
-          build_name = output_name
-          # Win7 build compatibility: avoid MSVC v142 response-file encoding failures.
-          # Preserve the source directory and the original entry for requirements and provenance.
-          if not relative_entry.as_posix().isascii() or not output_name.isascii():
-              if not relative_entry.parent.as_posix().isascii():
-                  raise ValueError("Non-ASCII entry directory requires separate compatibility review")
-              build_entry = relative_entry.with_name("win7_entry.py")
-              build_name = "win7_entry.exe"
-              if (stage / build_entry).exists():
-                  raise FileExistsError("ASCII build entry already exists")
-              shutil.copyfile(staged_entry, stage / build_entry)
-          values = {
-              "WIN7_ENTRY": relative_entry.as_posix(),
-              "WIN7_BUILD_ENTRY": build_entry.as_posix(),
-              "WIN7_BUILD_NAME": build_name,
-              "WIN7_OUTPUT_NAME": output_name,
-              "WIN7_SOURCE_PATH": os.pathsep.join(
-                  str(stage / d.relative_to(root)) for d in ancestors
-              ),
-              "WIN7_REQUIREMENTS": str(requirements) if requirements else "",
-          }
-          # Private state stays on the runner; do not export to the Actions environment.
-          import json
-          for value in values.values():
-              if "\n" in value or "\r" in value:
-                  raise ValueError("Invalid newline in path")
-          (Path(os.environ["RUNNER_TEMP"]) / "win7-private-state.json").write_text(
-              json.dumps(values), encoding="utf-8"
-          )
-          print("Entry:", values["WIN7_ENTRY"])
-          print("Build entry:", values["WIN7_BUILD_ENTRY"])
-          print("Build executable:", values["WIN7_BUILD_NAME"])
-          print("Output:", values["WIN7_OUTPUT_NAME"])
-          print("Tracked Python sources staged:", len(staged))
-          print("Requirements:", requirements.relative_to(root) if requirements else "none")
-          print("Source-tree guards adapted:", ", ".join(adapted) or "none")
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { throw 'Source preparation failed' }
-
           $statePath = Join-Path $env:RUNNER_TEMP 'win7-private-state.json'
           $state = Get-Content -LiteralPath $statePath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
-          foreach ($key in @('WIN7_ENTRY', 'WIN7_BUILD_ENTRY', 'WIN7_BUILD_NAME', 'WIN7_OUTPUT_NAME', 'WIN7_SOURCE_PATH', 'WIN7_REQUIREMENTS')) {
+          foreach ($key in @('WIN7_PROFILE', 'WIN7_ENTRY', 'WIN7_BUILD_ENTRY', 'WIN7_BUILD_NAME', 'WIN7_OUTPUT_NAME', 'WIN7_SOURCE_PATH', 'WIN7_REQUIREMENTS')) {
               if (-not $state.ContainsKey($key)) { throw 'Private build state incomplete' }
               [Environment]::SetEnvironmentVariable($key, [string]$state[$key], 'Process')
           }
-          Remove-Item Env:ENTRY_SCRIPT -ErrorAction SilentlyContinue
-          $ErrorActionPreference = 'Stop'
+          if ($env:WIN7_PROFILE -cnotin @('keepalive', 'cli')) { throw 'Unknown CLI profile' }
           $phase = 'dependency installation'
           python -m pip install --upgrade pip setuptools wheel
           if ($LASTEXITCODE -ne 0) { throw 'pip bootstrap failed' }
@@ -327,7 +364,6 @@ jobs:
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'Build dependency version metadata failed' }
 
-          $ErrorActionPreference = 'Stop'
           $phase = 'MSVC initialization'
           $vcvars = Join-Path $env:WIN7_VS_PATH 'VC\Auxiliary\Build\vcvarsall.bat'
           $batch = Join-Path $env:RUNNER_TEMP 'win7-v142-env.cmd'
@@ -371,8 +407,9 @@ jobs:
             "--output-filename=$($env:WIN7_BUILD_NAME)"
             "--report=$output\compilation-report.xml"
           )
-          $phase = 'runtime time injection'
-          @'
+          if ($env:WIN7_PROFILE -ceq 'keepalive') {
+            $phase = 'RuntimeManager timestamp injection'
+            @'
           import ast
           import os
           import re
@@ -398,10 +435,11 @@ jobs:
           ast.parse(modified)
           for path in paths:
               path.write_bytes(modified)
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { throw 'RuntimeManager timestamp injection failed' }
+          '@ | python -I -S -X utf8 -
+            if ($LASTEXITCODE -ne 0) { throw 'RuntimeManager timestamp injection failed' }
+          }
           $phase = 'Nuitka compilation'
-          python -m nuitka @options $env:WIN7_BUILD_ENTRY
+          python -m nuitka @options "./$($env:WIN7_BUILD_ENTRY)"
           if ($LASTEXITCODE -ne 0) { throw 'Nuitka compilation failed' }
           if (-not (Test-Path -LiteralPath (Join-Path $output $env:WIN7_BUILD_NAME) -PathType Leaf)) {
             throw 'Expected executable missing'
@@ -492,7 +530,7 @@ jobs:
                   if (module.get("name") == "RuntimeManager"
                           and source in (stage / "RuntimeManager.py", stage / "Browser" / "RuntimeManager.py")):
                       found_runtime = True
-              if not found_runtime:
+              if os.environ["WIN7_PROFILE"] == "keepalive" and not found_runtime:
                   raise RuntimeError("Native RuntimeManager missing from compilation report")
               if not found_entry:
                   raise RuntimeError("Native entry missing from compilation report")
@@ -535,24 +573,20 @@ jobs:
               verify(temp / "win7-cli-src", temp / "win7-cli-dist",
                      temp / "win7-private-source", os.environ["WIN7_ENTRY"],
                      os.environ["WIN7_BUILD_ENTRY"], os.environ["WIN7_BUILD_NAME"])
-          '@ | python -
+          '@ | python -I -S -X utf8 -
           if ($LASTEXITCODE -ne 0) { throw 'Source protection verification failed' }
 
           } *> $log
-              Write-Host 'Keepalive build, timestamp injection and R5: PASS'
+              Write-Host 'Win7 Onefile compilation and R5 source checks: PASS'
           } catch {
               throw "build: FAILED at $phase; private diagnostic output not published"
           }
-      - name: Encrypt Keepalive archive
+      - name: Encrypt verified executable with 7-Zip
+        id: delivery
         env:
           R7_PASSWORDS: ${{ secrets.R7_PASSWORDS }}
+        shell: python -I -S -X utf8 {0}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $false
-          $log = Join-Path $env:RUNNER_TEMP 'win7-private-delivery.log'
-          try {
-          @'
-          # Standard 7z AES-256 archive; one password, no executable wrapper.
           import json
           import os
           import secrets
@@ -560,56 +594,76 @@ jobs:
           from pathlib import Path
 
           temp = Path(os.environ["RUNNER_TEMP"])
-          passwords = json.loads(os.environ.pop("R7_PASSWORDS"))
-          if not isinstance(passwords, list) or not passwords:
-              raise ValueError("Archive password array required")
-          password = passwords[0]
-          if (not isinstance(password, str) or len(password) < 16
-                  or any(ord(char) < 32 or ord(char) == 127 for char in password)):
-              raise ValueError("Archive requires a strong password of at least 16 characters")
-          state = json.loads((temp / "win7-private-state.json").read_text(encoding="utf-8"))
-          exe = temp / "win7-cli-dist" / state["WIN7_BUILD_NAME"]
+          dist = (temp / "win7-cli-dist").resolve()
           sevenzip = Path(os.environ["ProgramFiles"]) / "7-Zip" / "7z.exe"
-          if not exe.is_file() or not sevenzip.is_file():
-              raise RuntimeError("Build executable or 7-Zip missing")
-          destination = temp / "win7-encrypted"
-          destination.mkdir()
-          archive = destination / "keepalive-win7-x64.7z"
+          filenames = {"keepalive": "keepalive-win7-x64.7z", "cli": "cli-win7-x64.7z"}
 
-          def invoke(*args):
-              return subprocess.run(
-                  [str(sevenzip), *args], cwd=exe.parent,
-                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                  stderr=subprocess.DEVNULL,
-              ).returncode
 
-          if invoke("a", "-t7z", "-mx=0", "-mhe=on", "-p" + password,
-                    str(archive), exe.name) != 0 or not archive.is_file():
-              raise RuntimeError("Encrypted archive creation failed")
-          if invoke("t", "-p" + password, str(archive)) != 0:
-              raise RuntimeError("Encrypted archive integrity test failed")
-          if invoke("l", "-p" + secrets.token_hex(32), str(archive)) == 0:
-              raise RuntimeError("Archive header is not password protected")
-          '@ | python - *> $log
-              if ($LASTEXITCODE -ne 0) { throw 'Archive preparation failed' }
-              Write-Host 'AES-256 archive and password-protected header: PASS'
-          } catch {
-              throw 'encrypted archive preparation failed; private diagnostics not published'
-          } finally {
-              Remove-Item Env:R7_PASSWORDS -ErrorAction SilentlyContinue
-          }
-      - name: Upload encrypted Keepalive archive
+          def archive_password():
+              try:
+                  passwords = json.loads(os.environ.pop("R7_PASSWORDS", ""))
+              except ValueError:
+                  raise SystemExit("R7_PASSWORDS is unavailable or invalid JSON") from None
+              if not isinstance(passwords, list) or not passwords:
+                  raise SystemExit("R7_PASSWORDS must be a nonempty JSON array")
+              password = passwords[0]
+              if (not isinstance(password, str) or len(password) < 16
+                      or any(ord(c) < 32 or ord(c) == 127 for c in password)):
+                  raise SystemExit("Invalid first archive password in R7_PASSWORDS")
+              return password
+
+
+          def package(password):
+              state = json.loads((temp / "win7-private-state.json").read_text(encoding="utf-8"))
+              source = dist / state["WIN7_BUILD_NAME"]
+              exe = dist / state["WIN7_OUTPUT_NAME"]
+              for path in (source, exe):
+                  if path.resolve().parent != dist or path.suffix.lower() != ".exe" or path.is_symlink():
+                      raise ValueError("Invalid delivery path")
+              if not source.is_file() or not sevenzip.is_file():
+                  raise RuntimeError("Missing executable or 7-Zip")
+              # Restore a Unicode filename only after native verification, inside the encrypted header.
+              if source != exe:
+                  if exe.exists():
+                      raise FileExistsError("Delivery name collision")
+                  source.rename(exe)
+              destination = temp / "win7-encrypted"
+              destination.mkdir()
+              archive = destination / filenames[state["WIN7_PROFILE"]]
+
+              def invoke(*args):
+                  return subprocess.run(
+                      [str(sevenzip), *args], cwd=dist, stdin=subprocess.DEVNULL,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                  ).returncode
+
+              if invoke("a", "-t7z", "-mx=0", "-mhe=on", "-p" + password,
+                        str(archive), str(exe)) != 0 or not archive.is_file():
+                  raise RuntimeError("Encrypted archive creation failed")
+              if invoke("t", "-p" + password, str(archive)) != 0:
+                  raise RuntimeError("Encrypted archive integrity test failed")
+              if invoke("l", "-p" + secrets.token_hex(32), str(archive)) == 0:
+                  raise RuntimeError("Unprotected archive header")
+              # Only the public archive basename is exported. No source or executable path.
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write(f"archive={archive.name}\n")
+
+
+          try:
+              package(archive_password())
+          except Exception:
+              raise SystemExit("Encrypted delivery failed. Private diagnostics suppressed.") from None
+      - name: Upload only the encrypted 7z
         uses: actions/upload-artifact@main
         with:
-          name: keepalive-win7-x64
-          path: ${{ runner.temp }}/win7-encrypted/keepalive-win7-x64.7z
+          path: ${{ runner.temp }}/win7-encrypted/${{ steps.delivery.outputs.archive }}
+          archive: false
           retention-days: 1
-          compression-level: 0
           if-no-files-found: error
       - name: Remove private runner temporary files
         if: ${{ always() }}
         run: |
           # Best effort within this disposable runner; no external deletion.
-          foreach ($name in @('win7-private-source', 'win7-cli-src', 'win7-cli-dist', 'win7-private-state.json', 'win7-private-checkout.log', 'win7-private-build.log', 'win7-private-delivery.log', 'win7-v142-env.cmd', 'win7-encrypted')) {
+          foreach ($name in @('win7-private-source', 'win7-cli-src', 'win7-cli-dist', 'win7-private-state.json', 'win7-private-build.log', 'win7-v142-env.cmd', 'win7-encrypted')) {
             Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP $name) -Recurse -Force -ErrorAction SilentlyContinue
           }
