@@ -83,15 +83,28 @@ test "$(stable_tag /tmp/maafw-release.json)" = "v$maafw_version"
 printf 'MaaFgo=%s MXU=%s MaaFramework=%s\n' "$maafgo_tag" "$mxu_tag" "$maafw_version"
 extract "$(asset /tmp/maafw-release.json '^MAA-linux-x86_64.*\.(zip|tar\.gz|tgz)$')" /tmp/framework
 extract "$(asset /tmp/mxu-release.json '^MXU-linux-x86_64.*\.(zip|tar\.gz|tgz)$')" /tmp/mxu
-if [[ -d /tmp/framework/bin && -d /tmp/framework/share/MaaAgentBinary ]]; then
-    mv /tmp/framework deps
-else
+# MaaFgo already tracks deps/tools; merge the archive contents, not its root directory.
+framework_root=/tmp/framework
+if [[ ! -d "$framework_root/bin" || ! -d "$framework_root/share/MaaAgentBinary" ]]; then
     mapfile -t roots < <(find /tmp/framework -mindepth 1 -maxdepth 1 -type d)
-    test "${#roots[@]}" -eq 1
-    mv "${roots[0]}" deps
+    if [[ "${#roots[@]}" -ne 1 ]]; then
+        printf 'Unexpected MaaFramework archive layout\n' >&2
+        find /tmp/framework -mindepth 1 -maxdepth 2 -type d >&2
+        exit 1
+    fi
+    framework_root=${roots[0]}
 fi
+for required in bin share/MaaAgentBinary; do
+    if [[ ! -d "$framework_root/$required" ]]; then
+        printf 'Missing MaaFramework archive directory: %s/%s\n' "$framework_root" "$required" >&2
+        exit 1
+    fi
+done
+mkdir -p deps
+cp -a "$framework_root"/. deps/
 test -d deps/bin
 test -d deps/share/MaaAgentBinary
+printf 'MaaFramework archive merged into deps\n'
 python -m pip install --no-cache-dir -r requirements.txt
 npm --prefix web/battle-editor ci
 npm --prefix web/battle-editor run build
