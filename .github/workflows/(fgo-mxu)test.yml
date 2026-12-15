@@ -1,6 +1,7 @@
 # Requirements: one native MXU amd64 build, no real phones or gameplay, tested Artifact.
 # Unknowns: latest upstream compatibility, WebKit runtime and device behavior.
-# Future: local browser and phone acceptance; keep historical FGO untouched.
+# Future: local browser and phone acceptance; no real device or gameplay in CI.
+# R3-R5.1 are new CI candidates; historical FGO probe is mounted only for tests.
 # Risks/verification: disposable USB-free volumes, no registry or production data.
 name: "(fgo-mxu)test"
 'on':
@@ -43,12 +44,17 @@ jobs:
       source: application/.experimental/fgo-mxu
     steps:
       - name: Checkout source
+        id: source_checkout
         uses: actions/checkout@main
         with:
           persist-credentials: false
-      - name: Validate Compose configuration
+      - name: (R0) Validate Compose configuration
+        id: compose_config
+        if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
         run: docker compose -f "$source/compose.yml" config --quiet
-      - name: Build native MXU runtime
+      - name: (R0) Build native MXU runtime
+        id: fgo_build
+        if: ${{ !cancelled() && steps.compose_config.outcome == 'success' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -56,7 +62,9 @@ jobs:
             --secret id=github_token,env=GITHUB_TOKEN \
             --file "$source/main.Dockerfile" --tag "$image" "$source"
           docker run --rm --network none --entrypoint cat "$image" /opt/maafgo/build-versions.txt
-      - name: Start native Web UI without physical USB
+      - name: (R1) Start native Web UI without physical USB
+        id: mxu_web
+        if: ${{ !cancelled() && steps.fgo_build.outcome == 'success' }}
         run: |
           deploy="$RUNNER_TEMP/fgo-mxu-compose"
           mkdir -p "$deploy/usb-empty"
@@ -110,7 +118,9 @@ jobs:
             python3 -c 'import json, sys; d=json.load(sys.stdin); assert d["config"]["instances"] == []; print("Fresh native configuration loaded")'
           "${dc[@]}" exec -T fgo adb devices -l
           "${dc[@]}" ps
-      - name: Test offline startup and native HTTP
+      - name: (R2) Test offline startup and native HTTP
+        id: mxu_offline
+        if: ${{ !cancelled() && steps.fgo_build.outcome == 'success' }}
         run: |
           name="fgo-mxu-offline-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           cleanup() {
@@ -129,7 +139,247 @@ jobs:
             sleep 1
           done
           docker exec "$name" python -c 'import json, urllib.request; d=json.load(urllib.request.urlopen("http://127.0.0.1:12701/api/interface", timeout=5)); assert d["interface"]["name"] == "MaaFgo"; print("Native Web API started with network none")'
-      - name: Export tested image
+      - name: (R3) Test native config revision and persistence
+        id: mxu_persistence
+        if: ${{ !cancelled() && steps.mxu_offline.outcome == 'success' }}
+        run: |
+          name="fgo-mxu-persist-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          config="${name}-config"
+          keys="${name}-keys"
+          cleanup() {
+            local rc=$?
+            trap - EXIT
+            if docker container inspect "$name" >/dev/null 2>&1; then
+              if (( rc != 0 )); then docker logs --tail=120 "$name" || true; fi
+              docker rm -f "$name" >/dev/null || rc=1
+            fi
+            docker volume rm "$config" "$keys" >/dev/null || rc=1
+            exit "$rc"
+          }
+          docker volume create "$config" >/dev/null
+          docker volume create "$keys" >/dev/null
+          trap cleanup EXIT
+          start() {
+            docker run --detach --init --network none --name "$name" \
+              --mount "type=volume,source=$config,target=/opt/maafgo/config" \
+              --mount "type=volume,source=$keys,target=/root/.android" "$image"
+            for attempt in {1..60}; do
+              if docker exec "$name" python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:12701/api/config/snapshot", timeout=2).close()' >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 1
+            done
+            echo 'Native config endpoint not ready' >&2
+            return 1
+          }
+          start
+          # Only an empty disposable configuration; never create or start a task instance.
+          expected=$(docker exec -i "$name" python - <<'PY'
+          import json
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          base = "http://127.0.0.1:12701/api/"
+
+          def request(path, payload=None):
+              req = Request(base + path, method="PUT" if payload else "GET",
+                            data=json.dumps(payload).encode() if payload else None,
+                            headers={"Content-Type": "application/json"})
+              with urlopen(req, timeout=5) as response:
+                  return json.load(response)
+
+          snapshot = request("config/snapshot")
+          config = snapshot["config"]
+          assert config["instances"] == []
+          config["settings"]["theme"] = "light" if config["settings"].get("theme") == "dark" else "dark"
+          payload = {"config": config, "revision": snapshot["revision"], "client_id": "ci-r3"}
+          saved = request("config", payload)
+          assert saved["config"] == config and saved["revision"] != snapshot["revision"]
+          try:
+              request("config", payload)
+          except HTTPError as exc:
+              assert exc.code == 409
+          else:
+              raise RuntimeError("Stale revision unexpectedly accepted")
+          assert request("config/snapshot") == saved
+          print(json.dumps(saved, separators=(",", ":")))
+          PY
+          )
+          docker exec "$name" adb start-server
+          # Compare only the generated public key, never display key contents or private material.
+          public_key=$(docker exec "$name" sha256sum /root/.android/adbkey.pub)
+          test -n "$public_key"
+          docker rm -f "$name" >/dev/null
+          start
+          docker exec -i "$name" python - "$expected" <<'PY'
+          import json
+          import sys
+          from urllib.request import urlopen
+
+          with urlopen("http://127.0.0.1:12701/api/config/snapshot", timeout=5) as response:
+              actual = json.load(response)
+          assert actual == json.loads(sys.argv[1])
+          assert actual["config"]["instances"] == []
+          print("R3 PASS: native save, stale revision rejection and config recreation")
+          PY
+          docker exec "$name" adb start-server
+          test "$(docker exec "$name" sha256sum /root/.android/adbkey.pub)" = "$public_key"
+          echo 'R3 PASS: generated ADB public key persists; phone RSA authorization not tested'
+      - name: (R4) Load native MaaFramework resource bundles
+        id: mxu_resources
+        if: ${{ !cancelled() && steps.fgo_build.outcome == 'success' }}
+        run: |
+          # Reuse the accepted historical probe read-only, against the MXU native layout.
+          docker run --rm --init --network none \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/application/.experimental/fgo/r3_probe.py,target=/probe/r3_probe.py,readonly" \
+            --env MAAFW_BINARY_PATH=/opt/maafgo/maafw \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            --entrypoint timeout "$image" 180s python /probe/r3_probe.py resources
+      - name: (R4.1) Test native MaaFgo Agent IPC
+        id: mxu_agent
+        if: ${{ !cancelled() && steps.fgo_build.outcome == 'success' }}
+        run: |
+          # The historical IPC probe uses an older flat binary layout for reverse OCR.
+          # This adapter uses native MXU maafw/ and the original recognition test unchanged.
+          cat > "$RUNNER_TEMP/fgo-mxu-native-ipc.py" <<'PY'
+          # Requirements: actual native Agent IPC with optional memory-only OCR.
+          # Unknowns: future native library and registration compatibility.
+          # Risks: never connect an ADB device or execute gameplay; bound subprocess lifetime.
+          import json
+          import os
+          from pathlib import Path
+          import signal
+          import subprocess
+          import sys
+
+          from maa.agent_client import AgentClient
+          from maa.library import Library
+          from maa.resource import Resource
+          from maa.toolkit import Toolkit
+
+          from r3_probe import test_native_recognition
+
+          root = Path("/opt/maafgo")
+          native = root / "maafw"
+          Toolkit.init_option(root)
+          resource = Resource()
+          fixture = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+          assert Path(Library.framework_libpath).resolve() == (native / "libMaaFramework.so").resolve()
+          assert Path(Library.agent_client_libpath).resolve() == (native / "libMaaAgentClient.so").resolve()
+          if fixture is not None:
+              assert resource.use_cpu()
+              for region in ("base", "jp"):
+                  assert resource.post_bundle(root / "resource" / region).wait().succeeded, region
+          client = AgentClient()
+          assert client.identifier and client.bind(resource)
+          assert client.set_timeout(30000)
+          agent = json.loads((root / "interface.json").read_text(encoding="utf-8"))["agent"]
+          command = [agent["child_exec"], *agent["child_args"], client.identifier]
+          environment = os.environ.copy()
+          environment.pop("MAAFW_BINARY_PATH", None)
+          terminated = False
+          with subprocess.Popen(command, stdin=subprocess.PIPE, cwd=root, env=environment) as child:
+              try:
+                  assert client.connect() and client.connected
+                  actions = client.custom_action_list
+                  recognitions = client.custom_recognition_list
+                  assert {"auto_battle", "auto_battle_repeat"}.issubset(actions)
+                  assert "formation_restriction_enabled" in recognitions
+                  print("Agent registrations:", len(actions), len(recognitions))
+                  if fixture is not None:
+                      assert "free_quest_badge" in recognitions
+                      test_native_recognition(resource, fixture)
+                  assert client.connected
+              finally:
+                  disconnected = None
+                  try:
+                      if client.connected:
+                          disconnected = client.disconnect()
+                  finally:
+                      child.stdin.close()
+                      try:
+                          child.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          child.terminate()
+                          terminated = True
+                          try:
+                              child.wait(timeout=10)
+                          except subprocess.TimeoutExpired:
+                              child.kill()
+                              child.wait()
+                              raise
+                  assert disconnected is not False
+              assert child.returncode == 0 or (terminated and child.returncode == -signal.SIGTERM)
+          print("Native MXU Agent IPC PASS")
+          PY
+          docker run --rm --init --network none \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/application/.experimental/fgo/r3_probe.py,target=/probe/r3_probe.py,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/fgo-mxu-native-ipc.py,target=/probe/mxu_probe.py,readonly" \
+            --env MAAFW_BINARY_PATH=/opt/maafgo/maafw \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            --entrypoint timeout "$image" 180s python /probe/mxu_probe.py
+      - name: (R5) Fetch matching upstream offline fixtures
+        id: mxu_fixtures
+        if: ${{ !cancelled() && steps.fgo_build.outcome == 'success' }}
+        run: |
+          # Match the image's actual upstream commit, not a separately resolved latest tag.
+          commit=$(docker run --rm --network none --entrypoint cat "$image" /opt/maafgo/build-versions.txt | sed -n 's/^maafgo_commit=//p')
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          checkout="$RUNNER_TEMP/fgo-mxu-fixtures"
+          git init "$checkout"
+          git -C "$checkout" remote add origin https://github.com/xlxyvergil/MaaFgo.git
+          git -C "$checkout" sparse-checkout set --no-cone \
+            '/tests/component/test_4399_popup.py' \
+            '/tests/component/test_free_quest_framework.py' \
+            '/tests/component/test_main_story_framework.py' \
+            '/tests/component/test_chaldea_gate_selection.py' \
+            '/tests/fixtures/4399/' \
+            '/tests/fixtures/free_quest_badge_1.png' \
+            '/tests/fixtures/chaldea_gate/'
+          git -C "$checkout" fetch --depth=1 --filter=blob:none origin "$commit"
+          git -C "$checkout" checkout --detach FETCH_HEAD
+          test "$(git -C "$checkout" rev-parse HEAD)" = "$commit"
+          git -C "$checkout" lfs pull --include='tests/fixtures/**'
+      - name: (R5) Test offline template matching, OCR and Pipeline
+        id: mxu_recognition
+        if: ${{ !cancelled() && steps.mxu_fixtures.outcome == 'success' }}
+        run: |
+          docker run --rm --init --network none \
+            --mount "type=bind,source=$RUNNER_TEMP/fgo-mxu-fixtures/tests,target=/offline/tests,readonly" \
+            --env MAAFW_BINARY_PATH=/opt/maafgo/maafw \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            --env PYTHONPATH=/offline/tests/component:/offline/tests \
+            --entrypoint timeout "$image" 600s bash -ec '
+              mkdir -p /offline/assets
+              ln -s /opt/maafgo/agent /offline/agent
+              ln -s /opt/maafgo/resource /offline/assets/resource
+              ln -s /opt/maafgo/options /offline/assets/options
+              cd /offline
+              python -m unittest -v \
+                test_4399_popup.PopupReplayTests \
+                test_free_quest_framework.FreeQuestFrameworkTests.test_real_badge_digit_is_not_mistaken_for_outer_ring_zero \
+                test_chaldea_gate_selection.ChaldeaGateSelectionTests
+            '
+      - name: (R5.1) Test native Agent reverse IPC OCR
+        id: mxu_reverse_ipc
+        if: ${{ !cancelled() && steps.mxu_agent.outcome == 'success' && steps.mxu_fixtures.outcome == 'success' }}
+        run: |
+          docker run --rm --init --network none \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/application/.experimental/fgo/r3_probe.py,target=/probe/r3_probe.py,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/fgo-mxu-native-ipc.py,target=/probe/mxu_probe.py,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/fgo-mxu-fixtures/tests,target=/offline/tests,readonly" \
+            --env MAAFW_BINARY_PATH=/opt/maafgo/maafw \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            --entrypoint timeout "$image" 180s python /probe/mxu_probe.py \
+            /offline/tests/fixtures/free_quest_badge_1.png
+      - name: (R6) Export tested image
+        id: fgo_export
+        if: >-
+          ${{ !cancelled() && steps.fgo_build.outcome == 'success' &&
+          steps.mxu_web.outcome == 'success' && steps.mxu_offline.outcome == 'success' &&
+          steps.mxu_persistence.outcome == 'success' && steps.mxu_resources.outcome == 'success' &&
+          steps.mxu_agent.outcome == 'success' && steps.mxu_recognition.outcome == 'success' &&
+          steps.mxu_reverse_ipc.outcome == 'success' }}
         run: |
           command -v zstd >/dev/null || {
             sudo apt-get update
@@ -151,7 +401,8 @@ jobs:
             docker run --rm --network none --entrypoint cat "$image" /opt/maafgo/build-versions.txt
           } > "$output/image-info.txt"
           ls -lh "$output"
-      - name: Upload tested FGO MXU image
+      - name: (R6) Upload tested FGO MXU image
+        if: ${{ !cancelled() && steps.fgo_export.outcome == 'success' }}
         uses: actions/upload-artifact@main
         with:
           name: fgo-mxu-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
