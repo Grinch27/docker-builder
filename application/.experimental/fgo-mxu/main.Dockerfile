@@ -13,8 +13,24 @@ RUN apt-get update \
 WORKDIR /build
 # Resolve releases in this build. Framework follows MaaFgo's own dependency declaration.
 RUN <<'BASH'
+cat > /tmp/release-functions.sh <<'SH'
 release() {
-    curl -fsSL --retry 3 "https://api.github.com/repos/$1/releases/$2"
+    local repo="$1" ref="$2" headers status
+    local -a auth=()
+    if [[ -s /run/secrets/github_token ]]; then
+        auth=(-H "Authorization: Bearer $(cat /run/secrets/github_token)")
+    fi
+    headers=$(mktemp)
+    printf 'Resolve release: %s/%s\n' "$repo" "$ref" >&2
+    if curl -fsSL --retry 3 -D "$headers" -H 'Accept: application/vnd.github+json' \
+        "${auth[@]}" "https://api.github.com/repos/$repo/releases/$ref"; then
+        status=0
+    else
+        status=$?
+        grep -Ei '^(HTTP/|x-ratelimit-(limit|remaining|reset):|retry-after:)' "$headers" >&2 || true
+    fi
+    rm -f "$headers"
+    return "$status"
 }
 stable_tag() {
     jq -er 'select(.draft == false and .prerelease == false) | .tag_name | select(test("^v?[0-9]+(\\.[0-9]+)+$"))' "$1"
@@ -33,16 +49,36 @@ extract() {
     esac
     rm "$archive"
 }
+SH
+BASH
+RUN --mount=type=secret,id=github_token <<'BASH'
+source /tmp/release-functions.sh
 release xlxyvergil/MaaFgo latest > /tmp/maafgo-release.json
 release xlxyvergil/MXU-scan_select- latest > /tmp/mxu-release.json
 maafgo_tag=$(stable_tag /tmp/maafgo-release.json)
 mxu_tag=$(stable_tag /tmp/mxu-release.json)
+BASH
+RUN <<'BASH'
+source /tmp/release-functions.sh
+maafgo_tag=$(stable_tag /tmp/maafgo-release.json)
 git clone --depth 1 --branch "$maafgo_tag" --recurse-submodules --shallow-submodules \
     https://github.com/xlxyvergil/MaaFgo.git /build/maafgo
 cd /build/maafgo
 git lfs pull
 maafw_version=$(python -c 'import re; from pathlib import Path; m = re.fullmatch(r"maafw==([0-9]+\.[0-9]+\.[0-9]+)", Path("requirements-maafw.txt").read_text().strip()); assert m, "Unsupported upstream MaaFramework declaration"; print(m[1])')
+printf '%s\n' "$maafw_version" > /tmp/maafw-version
+BASH
+RUN --mount=type=secret,id=github_token <<'BASH'
+source /tmp/release-functions.sh
+maafw_version=$(cat /tmp/maafw-version)
 release MaaXYZ/MaaFramework "tags/v$maafw_version" > /tmp/maafw-release.json
+BASH
+RUN <<'BASH'
+source /tmp/release-functions.sh
+cd /build/maafgo
+maafgo_tag=$(stable_tag /tmp/maafgo-release.json)
+mxu_tag=$(stable_tag /tmp/mxu-release.json)
+maafw_version=$(cat /tmp/maafw-version)
 test "$(stable_tag /tmp/maafw-release.json)" = "v$maafw_version"
 printf 'MaaFgo=%s MXU=%s MaaFramework=%s\n' "$maafgo_tag" "$mxu_tag" "$maafw_version"
 extract "$(asset /tmp/maafw-release.json '^MAA-linux-x86_64.*\.(zip|tar\.gz|tgz)$')" /tmp/framework

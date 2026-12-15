@@ -49,8 +49,11 @@ jobs:
       - name: Validate Compose configuration
         run: docker compose -f "$source/compose.yml" config --quiet
       - name: Build native MXU runtime
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           docker buildx build --platform linux/amd64 --pull --no-cache --load \
+            --secret id=github_token,env=GITHUB_TOKEN \
             --file "$source/main.Dockerfile" --tag "$image" "$source"
           docker run --rm --network none --entrypoint cat "$image" /opt/maafgo/build-versions.txt
       - name: Start native Web UI without physical USB
