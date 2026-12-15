@@ -97,6 +97,79 @@ jobs:
             --tag "$image" \
             application/.experimental/fgo
 
+      - name: Validate bundled Web UI with disposable config
+        id: panel_test
+        if: ${{ !cancelled() && env.test_mode != 'offline' && steps.fgo_build.outcome == 'success' }}
+        run: |
+          docker run --rm --init --network none --read-only --cap-drop ALL \
+            --pull never --security-opt no-new-privileges:true -e TERM=dumb -e HOME=/tmp \
+            --tmpfs /tmp --tmpfs /live --tmpfs /opt/maafgo/config --tmpfs /opt/maafgo/debug \
+            --entrypoint timeout "$image" 180s python -B /panel/verify.py
+
+      - name: Start bundled Compose without physical USB
+        id: panel_compose
+        if: ${{ !cancelled() && env.test_mode != 'offline' && steps.fgo_build.outcome == 'success' }}
+        run: |
+          # Use only the deliverable Compose and the already-built image. Never mount runner USB.
+          deploy="$RUNNER_TEMP/fgo-compose-test"
+          mkdir -p "$deploy/usb-empty"
+          cp application/.experimental/fgo/compose.yml "$deploy/compose.yml"
+          cat > "$deploy/ci.override.yml" <<'YAML'
+          services:
+            fgo:
+              device_cgroup_rules: !reset []
+              volumes:
+                - type: bind
+                  source: ./usb-empty
+                  target: /dev/bus/usb
+                  bind:
+                    create_host_path: false
+          YAML
+          dc=(docker compose -p "fgo-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" -f "$deploy/compose.yml" -f "$deploy/ci.override.yml")
+          # Reject an unexpected merge before starting the device role.
+          "${dc[@]}" config --format json | python3 -c '
+          import json, sys
+          from pathlib import Path
+          model = json.load(sys.stdin)
+          services = model["services"]
+          fgo = services["fgo"]
+          usb = [v for v in fgo["volumes"] if v["target"] == "/dev/bus/usb"]
+          if (len(usb) != 1 or usb[0]["type"] != "bind"
+              or Path(usb[0]["source"]) != Path(sys.argv[1]) / "usb-empty"
+              or fgo.get("device_cgroup_rules") or fgo.get("devices")
+              or any(s.get("build") or s.get("privileged") for s in services.values())):
+              raise SystemExit("Unsafe or unexpected CI Compose model")
+          ' "$deploy"
+          cleanup() {
+            local rc=$?
+            if (( rc != 0 )); then
+              "${dc[@]}" ps -a || true
+              "${dc[@]}" logs --tail=80 || true
+            fi
+            # Only the uniquely named disposable CI project, never a real deployment.
+            trap - EXIT
+            "${dc[@]}" down --volumes || rc=1
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          "${dc[@]}" up -d --no-build --pull never
+          for attempt in {1..30}; do
+            if curl --noproxy '*' -fs --max-time 2 http://127.0.0.1:18766/health >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:18766/health | \
+            python3 -c 'import json, sys; assert json.load(sys.stdin)["state"] == "unconfigured"'
+          for asset in / /app.js /style.css /icon.svg; do
+            curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:18766$asset" -o /dev/null
+          done
+          "${dc[@]}" exec -T -e PYTHONPATH=/panel panel timeout 20s bash -ec '
+            until python -B -c "from server import device_rows; assert device_rows() == []"; do sleep 1; done
+          '
+          "${dc[@]}" ps
+          echo "Bundled Compose, empty-volume HTTP and shared ADB transport passed"
+
       - name: Start ADB runtime
         id: adb_start
         if: ${{ !cancelled() && env.test_mode != 'offline' && steps.fgo_build.outcome == 'success' }}
@@ -218,7 +291,7 @@ jobs:
 
       - name: Export tested FGO image
         id: fgo_export
-        if: ${{ success() && env.export_image == 'true' && env.test_mode == 'both' }}
+        if: ${{ success() && env.export_image == 'true' && env.test_mode == 'both' && steps.panel_test.outcome == 'success' && steps.panel_compose.outcome == 'success' }}
         run: |
           command -v zstd >/dev/null || {
             sudo apt-get update
@@ -233,6 +306,7 @@ jobs:
             mv "${parts[0]}" "$output/fgo-linux-amd64.tar.zst"
           fi
           cp application/.experimental/fgo/compose.yml "$output/"
+          docker compose -f "$output/compose.yml" config --quiet
           {
             printf 'source_commit=%s\n' "$GITHUB_SHA"
             docker image inspect --format 'image_id={{.Id}} platform={{.Os}}/{{.Architecture}}' "$image"

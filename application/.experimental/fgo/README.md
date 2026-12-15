@@ -2,13 +2,59 @@
 
 R1/R2 and R3-A/F headless tests passed; R3-F integrates the unified runtime.
 R3-G passed all 11 upstream offline tests (Run 49062926152, 69.325 seconds).
-Physical USB and actual task execution remain unverified. This dot-prefixed
+R4 physical USB, screenshot, hotplug and persistence passed on the original Run #11 image.
+This Web UI integration is a new candidate; its image and real device path are not yet verified.
+Actual task execution remains unverified. This dot-prefixed
 experimental subtree is deliberately outside the production Catalog.
 No game tasks are executed in CI and no image is published.
 
 Research and implementation use ChatGPT Chat and the GitHub plugin; only public
 repositories may run GitHub Actions. Private cross-repository execution requires
 explicit user approval and an independently configured PAT if needed.
+
+## Browser-first deployment
+
+The default Compose is runtime-only (no build section, pull_policy: never) and uses one image in two roles: the existing USB/ADB service
+and the bundled management panel. No host Python, desktop, Webtop, MXU or
+frontend source bind mount is needed. The panel only manages configuration and
+consented previews; it never runs tasks or sends input.
+
+Extract the new tested-image Artifact into an empty directory. Import its image
+with `docker load -i fgo-linux-amd64.tar.zst` (or concatenate ordered `.partNNN`
+files through `zstd -dc | docker load`). Verify the existing `local/fgo:main`
+label does not conflict before loading. From the extracted directory:
+
+```sh
+docker compose -p fgo-r4 up -d --no-build --pull never
+docker compose -p fgo-r4 exec -T panel cat /tmp/panel-pairing-code
+```
+
+Visit http://127.0.0.1:18766/ and enter the local pairing code. The code is
+created in a private tmpfs at panel startup; do not share it. Restart the panel
+to invalidate all paired browser sessions. Only the browser tab keeps a session
+token and role. For read-only status, tasks and sanitized logs, use the separate
+code at `/tmp/panel-view-code`. The server rejects edits and screenshot access
+for viewer sessions. This is local capability-based access, not named-account
+authentication, a multi-user tenancy model or a remote-access system. Logout
+clears the browser token; panel restart revokes both server capabilities.
+Do not bind the port to external interfaces or expose ADB port 5037. Every API
+except the minimal health endpoint/static assets requires pairing and request
+origin validation; sensitive writes and previews additionally require consent.
+
+On an empty configuration volume, connect and authorize exactly the intended USB
+phone, refresh, select the device explicitly, and complete the native menu for
+resource and initial task. Save only after reviewing the draft. No task starts.
+Health reports unconfigured separately from configuration/runtime errors. Existing
+configuration is not rewritten on startup. CN/JP changes that leave incompatible
+resource options are refused; cross-region migration is not yet validated.
+
+For an existing R4 deployment, use the original Compose project name and volumes.
+Do not load a different image ID over an existing tag or recreate an in-use
+service without approval. Keep the old override file as a local reference, but
+use `-f compose.yml` explicitly so it is not applied to the bundled panel. Never
+mount `panel-web` over `/panel` in the delivered image. Do not run a second
+configuration writer (including native CLI) while a web draft is open. The native
+config lock and byte comparison reject concurrent changes at save time.
 
 ## Linux host
 
@@ -19,7 +65,8 @@ The USB cgroup rule permits all major-189 nodes; use an isolated host where appr
 
 ```sh
 cd application/.experimental/fgo
-docker compose up -d --build
+docker compose build fgo
+docker compose up -d --no-build --pull never
 docker compose exec fgo adb devices -l
 ```
 
@@ -88,3 +135,17 @@ Both offline probes run without network or device mounts. These checks do not
 establish MaaPiCli task execution, USB access, RSA persistence or hotplug; R4
 remains a separate physical-device acceptance stage. R3-H requires runtime
 acceptance before it can be considered verified.
+
+## Web UI acceptance
+
+CI runs `/panel/verify.py` in a no-network, no-USB, read-only disposable container
+with independent tmpfs paths for `/live`, `/opt/maafgo/config`, debug and `/tmp`.
+It uses synthetic USB discovery for onboarding, but the original MaaPiCli generates
+the draft and the real HTTP server and publication code are exercised. Existing
+headless/offline/both tests remain unchanged. Export is allowed only when both
+old tests, the new panel test and the bundled Compose startup test succeed. The latter copies only the runtime Compose into a disposable directory, substitutes an empty USB directory, removes USB cgroup permissions, and starts both roles without build or pull. It checks the published loopback HTTP endpoint, unconfigured state, bundled assets and actual shared ADB connection with no devices. It does not test physical USB or browser rendering. Real browser/USB validation of the new
+image is a separate acceptance step; do not run verify.py against production volumes.
+
+MXU v2.13.0 with Xvfb and D-Bus remains an independent research candidate. It is
+not part of this default image, and its task/click routes must not be exposed to
+real devices before explicit approval and access-control validation.

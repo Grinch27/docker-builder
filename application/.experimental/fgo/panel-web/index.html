@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="token" content="__TOKEN__">
+<title>MaaFgo · 本机管理</title><link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body>
+<header><div class="bar"><div class="brand"><svg viewBox="0 0 40 40" width="38" height="38" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#204a42"/><path d="M9 28V12L20 24L31 12V28M16 12L20 16L24 12" fill="none" stroke="#c5f5cf" stroke-width="3" stroke-linejoin="round"/></svg>MaaFgo</div><nav><button data-tab="home" class="active">设备与配置</button><button data-tab="tasks">任务目录</button><button data-tab="live">实时预览</button><button data-tab="logs">日志</button></nav><span class="local">127.0.0.1 · R4</span></div></header>
+<main>
+<div class="heading"><div><div class="eyebrow" id="version">MAAFGO / R4</div><h1 id="title">设备与配置</h1></div><div class="actions"><button id="reload">刷新状态</button><button id="logout" hidden>退出配对</button><button id="open" class="primary">编辑配置</button></div></div>
+<p id="message" role="status">正在读取本机容器…</p>
+<section id="pairbox" hidden><article><h2>本机配对</h2><p>首次部署后，在宿主机运行 <code>docker compose -p fgo-r4 exec -T panel cat /tmp/panel-pairing-code</code>，输入操作员配对码。只读访问可使用 <code>/tmp/panel-view-code</code> 对应的独立配对码。不要泄漏操作员配对码。面板重启后需重新配对。</p><label for="paircode">配对码</label><input id="paircode" type="password" autocomplete="off"><button id="pair" class="primary">配对</button><p id="pairnotice" role="status"></p></article></section>
+<section id="home" hidden>
+<article id="setup" hidden><h2>首次配置</h2><p>连接一部测试手机，开启 USB 调试，接受 RSA 授权并刷新状态。明确选择设备，再通过原生菜单选择地区及初始任务；保存不会运行任务。</p><label for="devicechoice">USB 设备</label><select id="devicechoice"><option value="">请选择</option></select></article>
+<div class="grid"><article class="device">
+<div class="line"><h2>USB 连接</h2><span id="online" class="tag"></span></div>
+<div class="phonearea"><svg width="70" height="112" viewBox="0 0 70 112" aria-hidden="true"><rect x="7" y="3" rx="11" width="56" height="106" fill="#33675a" stroke="#91ccb0" stroke-width="2"/><path d="M27 10H43 M29 102H41" stroke="#b2e4c5" stroke-width="3" stroke-linecap="round"/><path d="M25 55L32 62L46 47" id="check" stroke="#bbffca" stroke-width="4" fill="none" stroke-linecap="round"/></svg><div><h3 id="phone"></h3><div id="usb"></div><div id="size"></div></div></div>
+<div class="foot" id="adb"></div></article>
+<article><div class="line"><h2>原生配置</h2><span class="tag" id="region"></span></div><dl id="config"></dl></article>
+<article class="wide"><div class="line"><h2>当前任务队列 <small id="qty"></small></h2><button class="link" data-tab="tasks">浏览任务目录 →</button></div><div id="queue"></div><div class="tools"><button data-shortcut="3">＋ 添加任务</button><button data-shortcut="4">调整顺序</button><button data-shortcut="5">移除任务</button><button data-shortcut="7">使用预设</button></div><div class="note">队列来自 MaaPiCli 配置。此管理页不运行任务，也不向手机发送点击或滑动。</div></article>
+</div>
+<aside><strong>画面比例</strong><span>R4 实测截图为 1600 × 720，MaaFgo 推荐 1280 × 720。20:9 画面可能导致部分识别失败。</span></aside>
+</section>
+<section id="tasks" hidden><article><div class="line filters"><select id="group" aria-label="任务分组"><option value="">全部分组</option></select><input id="search" type="search" placeholder="查找任务或选项" aria-label="搜索任务"><span id="total"></span></div><div id="list"></div></article></section>
+<section id="live" hidden><article>
+<div class="line"><h2>USB 屏幕</h2><span class="tag" id="running">已停止</span></div>
+<div id="viewer"><canvas id="photo" hidden></canvas><div id="empty"><strong>预览已关闭</strong><br>画面不落盘，不提供远程触控</div></div>
+<div class="tools"><button id="begin" class="primary">开始预览</button><button id="stop" disabled>停止并清屏</button>
+<select id="rate" aria-label="刷新间隔"><option value="1000">最短间隔 1 秒</option><option value="2000" selected>最短间隔 2 秒</option><option value="5000">最短间隔 5 秒</option></select>
+<label><input id="guide" type="checkbox"> 16:9 参考框</label></div>
+<p class="note" id="metrics" role="status"></p>
+<p class="note">USB 截图按顺序采集，实测约 6 秒一帧，单次最多 2 分钟。切换页面自动停止。参考框仅标示居中区域，不会调整手机显示。</p>
+</article></section>
+<section id="logs" hidden><article><div class="line filters">
+<select id="source" aria-label="来源"><option value="">全部来源</option><option>管理页</option><option>USB</option><option>MaaFramework</option></select>
+<select id="level" aria-label="级别"><option value="">全部级别</option><option>INFO</option><option>DEBUG</option><option>WARN</option><option>ERROR</option></select>
+<button id="readlog">刷新日志</button><label><input id="auto" type="checkbox"> 每 5 秒刷新</label></div>
+<p class="note" id="loginfo" role="status"></p>
+<div id="lines"></div>
+<p class="note">仅显示面板和本容器 MaaPiCli 的脱敏事件。时间按浏览器时区显示，重启面板后清空。未接入宿主机系统日志。</p>
+</article></section>
+<footer><span id="updated"></span><span>Compose · 仅限本机</span></footer>
+</main>
+<dialog id="menu" aria-labelledby="subtitle">
+<div class="line"><div><div class="eyebrow">MaaPiCli · 原生菜单</div><h2 id="subtitle">编辑配置</h2></div><button id="exit">关闭</button></div>
+<div id="preview"></div>
+<div class="line" id="filterbox" hidden><input type="search" id="filter" aria-label="筛选选项" placeholder="筛选选项"></div>
+<div id="native"></div><p id="notice" role="status"></p>
+<div class="line" id="buttons"><button id="back">返回菜单</button><button id="choose" class="primary">确认选择</button><button id="apply" class="primary">预览保存</button></div>
+<p class="note">草稿只在本次会话内有效，空闲 10 分钟后释放。确认保存后写入原配置，不运行任务。</p>
+</dialog>
+</body></html>

@@ -1,0 +1,14 @@
+# Runtime build inputs only; keep local configs, archives and logs out of the context.
+**
+!main.Dockerfile
+!probe.py
+!r3_probe.py
+!panel-web/
+panel-web/**
+!panel-web/server.py
+!panel-web/features.py
+!panel-web/app.js
+!panel-web/index.html
+!panel-web/style.css
+!panel-web/icon.svg
+!panel-web/verify.py

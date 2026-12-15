@@ -1,6 +1,6 @@
 # Requirements: Linux headless ADB and MaaFramework, no game startup.
 # Unknowns: physical USB permissions and Linux task execution compatibility.
-# Future: physical device acceptance, offline replay, scrcpy and Web UI.
+# Future: physical device acceptance, offline replay and clean-volume Web UI onboarding.
 # Risks/verification: persistent ADB keys; verify native imports and real USB separately.
 ARG base_image=ubuntu:devel
 FROM ${base_image}
@@ -37,5 +37,7 @@ RUN mkdir -p /tmp/maapicli \
     && mkdir -p /opt/maafgo/config \
     && rm -rf /tmp/maapicli /tmp/maapicli.zip /opt/maafgo/.git /opt/maafgo/tools
 
+COPY panel-web/server.py panel-web/features.py panel-web/app.js panel-web/index.html \
+    panel-web/style.css panel-web/icon.svg panel-web/verify.py /panel/
 WORKDIR /opt/maafgo
 CMD ["adb", "server", "nodaemon"]

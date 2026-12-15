@@ -1,12 +1,11 @@
 # Requires native Linux Docker Engine; USB DAC/udev policy remains on the host.
 # Unknowns: hotplug and vendor-specific USB permissions require real device tests.
 # Do not publish ADB port 5037 or share ADB private keys.
+name: fgo-r4
 services:
   fgo:
     image: local/fgo:main
-    build:
-      context: .
-      dockerfile: main.Dockerfile
+    pull_policy: never
     init: true
     restart: unless-stopped
     privileged: false
@@ -21,6 +20,38 @@ services:
       - adb-keys:/root/.android
       - fgo-config:/opt/maafgo/config
     command: [adb, server, nodaemon]
+    ports:
+      - "127.0.0.1:18766:18766"
+  panel:
+    image: local/fgo:main
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    depends_on:
+      fgo:
+        condition: service_started
+        restart: true
+    network_mode: service:fgo
+    working_dir: /opt/maafgo
+    command: ["/opt/venv/bin/python", "-B", "/panel/server.py"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      TERM: dumb
+      HOME: /tmp
+    volumes:
+      - fgo-config:/live
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+      - /opt/maafgo/debug:rw,noexec,nosuid,nodev,size=32m
+      - /opt/maafgo/config:rw,noexec,nosuid,nodev,size=16m,mode=0700
+    healthcheck:
+      test: ["CMD", "/opt/venv/bin/python", "-B", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18766/health', timeout=2).close()"]
+      interval: 45s
+      start_period: 5s
+      timeout: 4s
+      retries: 3
 volumes:
   adb-keys:
   fgo-config:
