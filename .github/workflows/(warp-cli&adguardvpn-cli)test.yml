@@ -1253,6 +1253,391 @@ jobs:
           stop_adguard
           echo "$(date --utc --iso-8601=ns) === SHARED NETNS WINDOW COMPLETE ==="
 
+      - name: (R4-N6) Dual-stack Bridge and IPv6 Overlay
+        id: warp_dualstack_ipv6_test
+        if: ${{ !cancelled() && steps.ecs_ready.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          # Requirements: isolated N0-N3, IPv4-only underlay, external dual-stack bridge.
+          # Unknowns: actual Runner IPv6, effective WARP policy, connected UDP socket visibility.
+          # Risk: Docker creates native firewall rules; WARP changes only its own netns.
+          # Verify: fixed DNS targets, HTTPS/TLS, tunnel/outer packet metadata, PMTUD, recovery.
+          # Keep R4-B1, AdGuard, DNSCrypt, host routing, MTU and Monitor unchanged.
+          # Public log: omit public IP response bodies, MDM, raw sockets and packet metadata.
+          network=warp-dualstack
+          name=warp-cli-n6
+          network_id=''
+          container_id=''
+          observation_dir=''
+          inner_pid=''
+          outer_pid=''
+          cleanup() {
+            local rc=$? cleanup_rc=0 pid
+            trap - EXIT
+            set +e
+            for pid in "$inner_pid" "$outer_pid"; do
+              if [[ -n "$pid" ]]; then
+                kill "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+              fi
+            done
+            if [[ -n "$container_id" ]]; then
+              timeout -k 1s 10s docker exec "$container_id" warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+              timeout -k 1s 15s docker rm --force --volumes "$container_id" >/dev/null || cleanup_rc=1
+            fi
+            if [[ -n "$network_id" ]]; then
+              timeout -k 1s 15s docker network rm "$network_id" >/dev/null || cleanup_rc=1
+            fi
+            if [[ -n "$observation_dir" ]]; then
+              rm -f -- "$observation_dir"/{inner,outer}.{out,err}
+              rmdir -- "$observation_dir" || cleanup_rc=1
+            fi
+            if (( cleanup_rc != 0 )); then
+              echo '::error::R4-N6 cleanup failed'
+              (( rc != 0 )) || rc=1
+            elif [[ -n "$container_id" || -n "$network_id" ]]; then
+              echo 'R4-N6 owned resources cleanup=PASS'
+            fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          for tool in curl ip ss nsenter tcpdump python3 timeout; do
+            command -v "$tool" >/dev/null
+          done
+          test -s "$RUNNER_TEMP/mdm.xml" || sudo test -s "$RUNNER_TEMP/mdm.xml"
+          docker image inspect local/cloudflare-warp:latest >/dev/null
+          : "${MAC_CONTAINER:?Missing existing fixed MAC}"
+
+          # R2 owns warp-cli; do not start another WARP instance if cleanup failed.
+          r2_warp_id="$(docker container ls -aq --filter 'name=^/warp-cli$')"
+          if [[ -n "$r2_warp_id" ]]; then
+            echo '::error::R4-N6 blocked by R2 residual warp-cli container; left untouched'
+            exit 1
+          fi
+
+          hosts=(www.cloudflare.com api64.ipify.org)
+          paths=(/cdn-cgi/trace /)
+          ipv4=()
+          ipv6=()
+          resolve() {
+            timeout 10s python3 - "$1" "$2" <<'PY'
+          import socket
+          import sys
+
+          family = socket.AF_INET if sys.argv[2] == '4' else socket.AF_INET6
+          print(socket.getaddrinfo(sys.argv[1], 443, family, socket.SOCK_STREAM)[0][4][0])
+          PY
+          }
+          for host in "${hosts[@]}"; do
+            ipv4+=("$(resolve "$host" 4)")
+            ipv6+=("$(resolve "$host" 6)")
+          done
+          for address in "${ipv4[@]}" "${ipv6[@]}"; do
+            test -n "$address"
+          done
+
+          ns() {
+            sudo nsenter -t "$warp_pid" -n -- "$@"
+          }
+          warp() {
+            timeout -k 1s 8s docker exec "$container_id" warp-cli --accept-tos "$@"
+          }
+          wait_state() {
+            local target="$1" status deadline=$((SECONDS + 45))
+            while (( SECONDS < deadline )); do
+              if status="$(warp status 2>/dev/null)" && grep -q "^Status update: $target$" <<< "$status"; then
+                printf 'WARP status=%s\n' "$target"
+                return 0
+              fi
+              sleep 1
+            done
+            echo "::error::WARP did not reach $target"
+            return 1
+          }
+          probe() {
+            local phase="$1" family="$2" index="$3" address result rc=0
+            shift 3
+            if [[ "$family" == 4 ]]; then
+              address="${ipv4[index]}"
+            else
+              address="[${ipv6[index]}]"
+            fi
+            result="$("$@" curl "-$family" --http1.1 --noproxy '*' \
+              --resolve "${hosts[index]}:443:$address" \
+              --fail --silent --show-error --output /dev/null \
+              --connect-timeout 3 --max-time 7 \
+              --write-out 'http=%{http_code} tls=%{ssl_verify_result} total=%{time_total}' \
+              "https://${hosts[index]}${paths[index]}" 2>/dev/null)" || rc=$?
+            printf '%s IPv%s target=%s exit=%s %s\n' "$phase" "$family" "${hosts[index]}" "$rc" "$result"
+            (( rc == 0 )) && [[ "$result" == 'http=200 tls=0 '* ]]
+          }
+          observe() {
+            local phase="$1" family index
+            shift
+            passed4=0
+            passed6=0
+            for family in 4 6; do
+              for index in 0 1; do
+                if probe "$phase" "$family" "$index" "$@"; then
+                  if [[ "$family" == 4 ]]; then
+                    passed4=$((passed4 + 1))
+                  else
+                    passed6=$((passed6 + 1))
+                  fi
+                fi
+              done
+            done
+            printf '%s IPv4=%s/2 IPv6=%s/2\n' "$phase" "$passed4" "$passed6"
+          }
+          mtu() {
+            ns ip -o link show dev "$1" | awk '{for (i=1; i<NF; i++) if ($i=="mtu") {print $(i+1); exit}}'
+          }
+          route_unreachable() {
+            local address output
+            for address in "${ipv6[@]}"; do
+              if output="$(LC_ALL=C ip -6 route get "$address" 2>&1)"; then
+                return 1
+              fi
+              [[ "$output" == *'Network is unreachable'* ]] || return 1
+            done
+          }
+
+          echo '::group::R4-N6 N0 Runner baseline'
+          observe N0
+          (( passed4 == 2 )) || { echo '::error::N0 IPv4 baseline failed'; exit 1; }
+          n0_v6=$passed6
+          if (( n0_v6 == 0 )) && route_unreachable; then
+            underlay=ipv4-only
+          elif (( n0_v6 == 2 )); then
+            underlay=dual-stack
+          else
+            underlay=inconclusive
+          fi
+          echo "N0 underlay=$underlay"
+          echo '::endgroup::'
+          if [[ "$underlay" == inconclusive ]]; then
+            echo '::error::N0 IPv6 failure is not sufficient to establish IPv4-only underlay'
+            exit 1
+          fi
+
+          # Never remove, recreate, or attach to pre-existing resources owned by another task.
+          if docker network inspect "$network" >/dev/null 2>&1 || docker container inspect "$name" >/dev/null 2>&1; then
+            echo '::error::R4-N6 resource name collision; existing resources left untouched'
+            exit 1
+          fi
+          network_id="$(docker network create --ipv6 "$network")"
+          network_config="$(docker network inspect --format '{{.Driver}} {{.EnableIPv6}} {{.Internal}}' "$network_id")"
+          [[ "$network_config" == 'bridge true false' ]]
+          for family in 4 6; do
+            mode="$(docker network inspect --format "{{index .Options \"com.docker.network.bridge.gateway_mode_ipv${family}\"}}" "$network_id")"
+            [[ "${mode:-nat}" == nat ]] || { echo "::error::Unexpected IPv${family} gateway mode=$mode"; exit 1; }
+          done
+          container_id="$(docker create \
+            --name "$name" \
+            --platform linux/amd64 \
+            --network "$network_id" \
+            --mac-address "$MAC_CONTAINER" \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --device /dev/net/tun:/dev/net/tun \
+            --cap-add NET_ADMIN --cap-add NET_RAW \
+            --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+            --sysctl net.ipv6.conf.default.disable_ipv6=0 \
+            --volume "$RUNNER_TEMP/mdm.xml:/tmp/mdm.xml:ro" \
+            --entrypoint /bin/sh \
+            local/cloudflare-warp:latest -euc '
+              umask 077
+              mkdir -p /var/lib/cloudflare-warp
+              chmod 700 /var/lib/cloudflare-warp
+              cp /tmp/mdm.xml /var/lib/cloudflare-warp/mdm.xml
+              chmod 600 /var/lib/cloudflare-warp/mdm.xml
+              exec /bin/warp-svc
+            ')"
+          docker start "$container_id" >/dev/null
+          warp_pid="$(docker inspect --format '{{.State.Pid}}' "$container_id")"
+          [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]]
+          deadline=$((SECONDS + 30))
+          until warp status >/dev/null 2>&1; do
+            (( SECONDS < deadline )) || { echo '::error::WARP daemon not ready'; exit 1; }
+            sleep 1
+          done
+          warp disconnect >/dev/null
+          wait_state Disconnected
+
+          echo '::group::R4-N6 N1 Bridge WARP OFF'
+          ns ip -o -4 addr show dev eth0 scope global | grep -q ' inet '
+          ns ip -o -6 addr show dev eth0 scope global | grep -Ei ' inet6 f[cd][0-9a-f]{2}:' >/dev/null
+          bridge_mtu="$(mtu eth0)"
+          [[ "$bridge_mtu" == 1500 ]] || { echo "::error::Unexpected bridge MTU=$bridge_mtu; not changing it"; exit 1; }
+          echo "N1 bridge dual-stack=PASS MTU=$bridge_mtu"
+          observe N1 ns
+          n1_v4=$passed4
+          n1_v6=$passed6
+          failed=0
+          if (( n1_v4 != 2 )); then failed=1; fi
+          if [[ "$underlay" == ipv4-only ]]; then
+            echo 'N1 NAT66=SKIP (native IPv6 unavailable)'
+            if (( n1_v6 != 0 )); then failed=1; fi
+          elif (( n1_v6 == 2 )); then
+            echo 'N1 native IPv6 HTTPS=PASS (NAT66 candidate)'
+          else
+            echo '::error::N1 native IPv6 HTTPS failed'
+            failed=1
+          fi
+          echo '::endgroup::'
+          if (( failed != 0 )); then exit 1; fi
+          if [[ "$underlay" == dual-stack ]]; then
+            echo '::notice::R4-N6 IPv4-only Underlay -> IPv6 Overlay=SKIP (native IPv6 available); N1 dual-stack reachability PASS'
+            exit 0
+          fi
+
+          # Native WARP MASQUE handshake log provides the actual outer 4-tuple.
+          # Run #149 L3438 confirms this format; require live socket corroboration.
+          outer_filter() {
+            local tuple local_ip local_port edge_ip edge_port
+            tuple="$(timeout -k 1s 8s docker logs --since "$n2_since" "$container_id" 2>&1 | python3 -c '
+          import ipaddress
+          import re
+          import sys
+
+          pattern = r"warp_edge::h3_tun: Established QUIC connection with ([0-9.]+):([0-9]+) ---> ([0-9.]+):([0-9]+)"
+          text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", sys.stdin.read())
+          matches = re.findall(pattern, text)
+          if not matches:
+              sys.exit(1)
+          local, lport, edge, eport = matches[-1]
+          try:
+              local = str(ipaddress.IPv4Address(local))
+              edge = str(ipaddress.IPv4Address(edge))
+              lport, eport = int(lport), int(eport)
+              if not (0 < lport <= 65535 and 0 < eport <= 65535):
+                  sys.exit(1)
+          except ValueError:
+              sys.exit(1)
+          print(local, lport, edge, eport)
+          ')" || return 1
+            read -r local_ip local_port edge_ip edge_port <<< "$tuple"
+            ns ip -o -4 addr show dev eth0 | awk '{print $4}' | cut -d / -f 1 | grep -Fx "$local_ip" >/dev/null || return 1
+            ns ss -H -uapn | awk -v port="$local_port" '
+              $4 ~ (":" port "$") && /"warp-svc"/ { found=1 }
+              END { exit !found }
+            ' || return 1
+            printf 'ip and udp and ((src host %s and src port %s and dst host %s and dst port %s) or (src host %s and src port %s and dst host %s and dst port %s))\n' \
+              "$local_ip" "$local_port" "$edge_ip" "$edge_port" \
+              "$edge_ip" "$edge_port" "$local_ip" "$local_port"
+          }
+          # Packet metadata only; count packets within the actual HTTPS probe window.
+          start_capture() {
+            local label="$1" interface="$2" filter="$3"
+            timeout -s INT -k 1s 12s sudo nsenter -t "$warp_pid" -n -- tcpdump \
+              -tt -nn -q -l -s 96 -i "$interface" "$filter" \
+              > "$observation_dir/$label.out" 2> "$observation_dir/$label.err" &
+            capture_pid=$!
+          }
+          window_has_packets() {
+            awk -v start="$probe_start" -v end="$probe_end" '
+              $1 ~ /^[0-9]+\.[0-9]+$/ && $1 >= start && $1 <= end { found=1 }
+              END { exit !found }
+            ' "$observation_dir/$1.out"
+          }
+          capture_ready() {
+            local deadline=$((SECONDS + 3))
+            until grep -q 'listening on' "$observation_dir/inner.err" && \
+                  grep -q 'listening on' "$observation_dir/outer.err"; do
+              kill -0 "$inner_pid" "$outer_pid" 2>/dev/null || return 1
+              (( SECONDS < deadline )) || return 1
+              sleep 0.1
+            done
+          }
+
+          echo '::group::R4-N6 N2 WARP ON'
+          n2_since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+          warp connect >/dev/null
+          wait_state Connected
+          settings="$(warp settings)"
+          if grep -qiE 'PMTUD enabled:[[:space:]]*true' <<< "$settings"; then
+            echo 'N2 PMTUD enabled=true'
+          else
+            echo '::error::N2 PMTUD enabled=true not confirmed'
+            failed=1
+          fi
+          unset settings
+          tunnel_mtu="$(mtu CloudflareWARP)" || tunnel_mtu=''
+          if [[ "$tunnel_mtu" =~ ^[0-9]+$ ]] && (( tunnel_mtu >= 1280 )); then
+            echo "N2 tunnel MTU=$tunnel_mtu"
+          else
+            echo '::error::N2 IPv6-capable tunnel MTU not confirmed'
+            failed=1
+          fi
+          [[ "$(mtu eth0)" == "$bridge_mtu" ]] || failed=1
+
+          passed4=0
+          passed6=0
+          for index in 0 1; do
+            if probe N2 4 "$index" ns; then passed4=$((passed4 + 1)); fi
+          done
+          outer_evidence=0
+          inner_evidence=0
+          if filter="$(outer_filter)" && ns ip link show dev CloudflareWARP >/dev/null 2>&1; then
+            umask 077
+            observation_dir="$(mktemp -d "$RUNNER_TEMP/r4-n6.XXXXXX")"
+            start_capture inner CloudflareWARP "ip6 and tcp and host ${ipv6[0]} and port 443"
+            inner_pid=$capture_pid
+            start_capture outer eth0 "$filter"
+            outer_pid=$capture_pid
+            if capture_ready; then
+              probe_start="$(date +%s.%N)"
+              if probe N2 6 0 ns; then passed6=$((passed6 + 1)); fi
+              probe_end="$(date +%s.%N)"
+              wait "$inner_pid" || true
+              inner_pid=''
+              wait "$outer_pid" || true
+              outer_pid=''
+              if window_has_packets inner; then inner_evidence=1; fi
+              if window_has_packets outer; then outer_evidence=1; fi
+            else
+              echo '::warning::N2 capture not ready; cannot confirm path'
+              for pid in "$inner_pid" "$outer_pid"; do
+                kill "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+              done
+              inner_pid=''
+              outer_pid=''
+              if probe N2 6 0 ns; then passed6=$((passed6 + 1)); fi
+            fi
+          else
+            echo '::warning::N2 native MASQUE IPv4 tuple or warp-svc socket not confirmed'
+            if probe N2 6 0 ns; then passed6=$((passed6 + 1)); fi
+          fi
+          if probe N2 6 1 ns; then passed6=$((passed6 + 1)); fi
+          echo "N2 IPv4=$passed4/2 IPv6=$passed6/2 inner_ipv6=$inner_evidence outer_ipv4_udp=$outer_evidence"
+          if (( passed4 != 2 || passed6 != 2 || inner_evidence != 1 || outer_evidence != 1 )); then
+            failed=1
+          fi
+          wait_state Connected || failed=1
+          echo '::endgroup::'
+
+          echo '::group::R4-N6 N3 WARP OFF and recovery'
+          warp disconnect >/dev/null
+          wait_state Disconnected
+          observe N3 ns
+          if (( passed4 != n1_v4 || passed6 != n1_v6 )); then failed=1; fi
+          [[ "$(mtu eth0)" == "$bridge_mtu" ]] || failed=1
+          observe N3-Runner
+          if (( passed4 != 2 || passed6 != n0_v6 )); then failed=1; fi
+          echo '::endgroup::'
+
+          if (( failed != 0 )); then
+            echo '::error::R4-N6 network or evidence criteria not satisfied'
+            exit 1
+          fi
+          echo 'R4-N6 IPv4-only Underlay -> IPv6 Overlay network criteria=PASS (cleanup pending)'
+
       - name: (R3) Create isolated WARP gateway
         id: warp_gateway_create
         if: ${{ !cancelled() && steps.warp-cli_test.outcome == 'success' && steps.adguardvpn-cli_test.outcome == 'success' }}
