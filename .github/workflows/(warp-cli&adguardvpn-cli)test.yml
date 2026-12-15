@@ -1638,15 +1638,16 @@ jobs:
           fi
           echo 'R4-N6 IPv4-only Underlay -> IPv6 Overlay network criteria=PASS (cleanup pending)'
 
-      - name: (R4-B1) Dual-stack Native Bound static comparison
+      - name: (R4-B1-F1) CloudflareWARP Native Bound path diagnosis
         id: warp_adguard_dualstack_bound_test
         if: ${{ !cancelled() && steps.ecs_ready.outcome == 'success' && steps.warp-cli_test.outcome == 'success' && steps.adguardvpn-cli_test.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 8
         run: |
           set -euo pipefail
-          # Requirements: WARP ON; three fresh QUIC/Dallas AdGuard processes; nine SOCKS queries.
-          # Unknowns: CLI v1.8.3 native family choice, binding/fallback and socket visibility.
+          # Requirements: WARP ON; one fresh QUIC/Dallas AdGuard process; three SOCKS queries.
+          # Run #151 R4-B1 remains FAIL; F1 only diagnoses the successful CloudflareWARP mode.
+          # Unknowns: native family choice and the exact H3_PATH_UNCONFIRMED branch.
           # Risk: isolated real VPN sessions only; no host routes, MTU, DNS or policy changes.
           # Verify: config, business HTTP/TLS, H3 tunnel logs, owned UDP tuple and interface.
           # Limits: correlated metadata is not a direct fd-to-H3 mapping; ambiguous => PARTIAL.
@@ -1671,7 +1672,7 @@ jobs:
           }
           stop_adguard() {
             if [[ -n "$adguard_id" ]]; then
-              timeout -k 1s 10s docker exec "$adguard_id" adguardvpn-cli logout >/dev/null 2>&1 || echo 'R4-B1 logout not confirmed'
+              timeout -k 1s 10s docker exec "$adguard_id" adguardvpn-cli logout >/dev/null 2>&1 || echo 'R4-B1-F1 logout not confirmed'
               timeout -k 1s 15s docker rm --force --volumes "$adguard_id" >/dev/null || return 1
               adguard_id=''
             fi
@@ -1694,10 +1695,10 @@ jobs:
               rm -rf -- "$work_dir" || cleanup_rc=1
             fi
             if (( cleanup_rc )); then
-              echo '::error::R4-B1 owned resources cleanup=FAIL'
+              echo '::error::R4-B1-F1 owned resources cleanup=FAIL'
               (( rc != 0 )) || rc=1
             elif (( owned )); then
-              echo 'R4-B1 owned resources cleanup=PASS'
+              echo 'R4-B1-F1 owned resources cleanup=PASS'
             fi
             exit "$rc"
           }
@@ -1718,12 +1719,12 @@ jobs:
           for name in warp-cli adguardvpn-cli warp-cli-n6 warp-gateway "$warp_name" "$adguard_name"; do
             existing_id="$(docker container ls -aq --filter "name=^/$name$")"
             [[ -z "$existing_id" ]] || {
-              echo '::error::R4-B1 blocked by existing VPN container; left untouched'
+              echo '::error::R4-B1-F1 blocked by existing VPN container; left untouched'
               exit 1
             }
           done
           if docker network inspect "$network" >/dev/null 2>&1; then
-            echo '::error::R4-B1 network already exists; left untouched'
+            echo '::error::R4-B1-F1 network already exists; left untouched'
             exit 1
           fi
           umask 077
@@ -1759,12 +1760,12 @@ jobs:
             local target="$1" deadline=$((SECONDS + 45)) status
             while (( SECONDS < deadline )); do
               if status="$(warp status 2>/dev/null)" && grep -q "^Status update: $target$" <<< "$status"; then
-                echo "R4-B1 WARP status=$target"
+                echo "R4-B1-F1 WARP status=$target"
                 return 0
               fi
               sleep 1
             done
-            echo "::error::R4-B1 WARP did not reach $target"
+            echo "::error::R4-B1-F1 WARP did not reach $target"
             return 1
           }
           deadline=$((SECONDS + 30))
@@ -1785,7 +1786,7 @@ jobs:
           settings="$(warp settings)"
           grep -qiE 'PMTUD enabled:[[:space:]]*true' <<< "$settings"
           unset settings
-          echo "R4-B1 bridge MTU=$bridge_mtu tunnel MTU=$tunnel_mtu PMTUD=true"
+          echo "R4-B1-F1 bridge MTU=$bridge_mtu tunnel MTU=$tunnel_mtu PMTUD=true"
 
           start_adguard() {
             local binding="$1" config expected
@@ -1806,18 +1807,24 @@ jobs:
             config="$(timeout -k 1s 10s docker exec "$adguard_id" adguardvpn-cli config set-bound-if-override "$binding" 2>&1)"
             expected="Outbound interface override: ${binding:-not set}"
             if ! sed -E 's/^[[:space:]]+//;s/[[:space:]]+$//' <<< "$config" | grep -Fx "$expected" >/dev/null; then
-              echo '::error::R4-B1 native Bound configuration not confirmed'
+              echo '::error::R4-B1-F1 native Bound configuration not confirmed'
               return 1
             fi
             unset config
-            echo "R4-B1 binding=${binding:-Auto} config=PASS"
+            echo "R4-B1-F1 binding=${binding:-Auto} config=PASS"
             timeout -k 1s 10s docker exec --detach "$adguard_id" /bin/sh -euc '
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
             '
           }
           snapshot() {
-            local file="$1"
-            { ns ss -H -4 -uapn && ns ss -H -6 -uapn; } > "$file" 2>/dev/null || : > "$file"
+            local file="$1" family rc
+            : > "$file"
+            : > "$file.rc"
+            for family in 4 6; do
+              rc=0
+              ns ss -H "-$family" -uapn >> "$file" 2>/dev/null || rc=$?
+              printf '%s %s\n' "$family" "$rc" >> "$file.rc"
+            done
           }
           start_captures() {
             local dir="$1" interface deadline=$((SECONDS + 3))
@@ -1895,15 +1902,16 @@ jobs:
 
           def packets(interface):
               result = []
+              lines = (root / f'{interface}.out').read_text().splitlines()
               pattern = re.compile(r'^(\d+\.\d+) IP6? (\S+) > (\S+): UDP, length \d+')
-              for line in (root / f'{interface}.out').read_text().splitlines():
+              for line in lines:
                   match = pattern.match(line)
                   if match:
                       try:
                           result.append((float(match[1]), endpoint(match[2], '.'), endpoint(match[3], '.')))
                       except ValueError:
                           continue
-              return result
+              return len(lines), result
 
 
           logs = []
@@ -1928,6 +1936,18 @@ jobs:
               result = 'INCONCLUSIVE'
               family = '-'
               interface = '-'
+              reason = 'BUSINESS_FAILED' if not business else 'H3_EVIDENCE_INCOMPLETE'
+              before = sockets(root / f'{sample}.before')
+              after = sockets(root / f'{sample}.after')
+              snapshot_rc = [int(line.split()[1]) for phase in ('before', 'after')
+                             for line in (root / f'{sample}.{phase}.rc').read_text().splitlines()]
+              assert len(snapshot_rc) == 4
+              owned = before & after
+              peer_count = 0
+              peer_family = '-'
+              peer_owned = set()
+              matches = []
+              directions = {}
               if business and len(tunnels) == 1 and re.search(r'SOCKS5_LISTENER socks5_listener_complete_connect_request:.*Connection succeeded', window):
                   _, remote = next(iter(tunnels))
                   h3_ids = set(re.findall(r'H3_UPSTREAM close_tcp_connection: \[(\d+)\] \[R:' + remote + r'\] Closing', window))
@@ -1935,6 +1955,7 @@ jobs:
                   if h2 and not h3_ids:
                       counts['h2'] += 1
                       result = 'H2_OBSERVED'
+                      reason = 'H2_OBSERVED'
                   elif len(h3_ids) == 1 and not h2:
                       h3 = next(iter(h3_ids))
                       handshake = f'H3_UPSTREAM on_handshake_completed: [{h3}] Handshake completed'
@@ -1948,91 +1969,114 @@ jobs:
                       if handshake in previous and connect in window:
                           counts['h3'] += 1
                           result = 'H3_PATH_UNCONFIRMED'
-                          if len(peers) == 1 and capture_ok:
+                          peer_count = len(peers)
+                          if peer_count == 1:
                               peer = next(iter(peers))
-                              owned = sockets(root / f'{sample}.before') & sockets(root / f'{sample}.after')
-                              owned = {pair for pair in owned if pair[1] == peer}
-                              matches = []
-                              for iface, records in traffic.items():
+                              peer_family = str(peer[0].version)
+                              peer_owned = {pair for pair in owned if pair[1] == peer}
+                              for iface, (_, records) in traffic.items():
                                   flows = {(src, dst) for t, src, dst in records if start <= t <= end}
-                                  for local, remote_peer in owned:
+                                  tx = sum((local, remote_peer) in flows for local, remote_peer in peer_owned)
+                                  rx = sum((remote_peer, local) in flows for local, remote_peer in peer_owned)
+                                  directions[iface] = (tx, rx)
+                                  for local, remote_peer in peer_owned:
                                       if (local, remote_peer) in flows or (remote_peer, local) in flows:
                                           matches.append((iface, local, remote_peer, (local, remote_peer) in flows and (remote_peer, local) in flows))
-                              if len(matches) == 1 and matches[0][3]:
-                                  interface, _, remote_peer, _ = matches[0]
-                                  family = str(remote_peer[0].version)
-                                  counts['correlated'] += 1
-                                  counts['ipv6'] += family == '6'
-                                  mismatch = bool(binding and interface != binding)
-                                  counts['mismatch'] += mismatch
-                                  result = 'BOUND_MISMATCH' if mismatch else 'CORRELATED'
-                              elif len(matches) > 1:
-                                  result = 'AMBIGUOUS'
-              print(f'R4-B1-{binding or "Auto"} sample={sample} business={int(business)} protocol_path={result} family={family} interface={interface}')
+                          if peer_count != 1:
+                              reason = 'NO_ENDPOINT' if peer_count == 0 else 'MULTIPLE_ENDPOINTS'
+                          elif not capture_ok:
+                              reason = 'CAPTURE_UNAVAILABLE'
+                          elif any(snapshot_rc):
+                              # Preserve successful family data, but do not claim a unique path
+                              # when either family snapshot is incomplete.
+                              reason = 'SOCKET_SNAPSHOT_INCOMPLETE'
+                          elif not peer_owned:
+                              reason = 'NO_OWNED_TUPLE'
+                          elif not matches:
+                              reason = 'NO_MATCHED_PACKETS'
+                          elif len(matches) == 1 and not matches[0][3]:
+                              reason = 'ONE_WAY_PACKETS'
+                          elif len(matches) == 1 and matches[0][3]:
+                              interface, _, remote_peer, _ = matches[0]
+                              family = str(remote_peer[0].version)
+                              counts['correlated'] += 1
+                              counts['ipv6'] += family == '6'
+                              mismatch = bool(binding and interface != binding)
+                              counts['mismatch'] += mismatch
+                              result = 'BOUND_MISMATCH' if mismatch else 'CORRELATED'
+                              reason = result
+                          elif len(matches) > 1:
+                              result = 'AMBIGUOUS'
+                              reason = result
+              print(f'R4-B1-F1-{binding} sample={sample} business={int(business)} protocol_path={result} family={family} interface={interface} reason={reason}')
+              print(f'R4-B1-F1 sample={sample} peer_count={peer_count} peer_family={peer_family} capture_ok={int(capture_ok)} '
+                    f'ss_before_v4_rc={snapshot_rc[0]} ss_before_v6_rc={snapshot_rc[1]} '
+                    f'ss_after_v4_rc={snapshot_rc[2]} ss_after_v6_rc={snapshot_rc[3]} '
+                    f'socket_before={len(before)} socket_after={len(after)} owned_intersection={len(owned)} '
+                    f'peer_owned={len(peer_owned)} matched_tuples={len(matches)} '
+                    f'bidirectional_tuples={sum(match[3] for match in matches)}')
+              for iface, (raw, records) in traffic.items():
+                  tx, rx = directions.get(iface, (0, 0))
+                  print(f'R4-B1-F1 sample={sample} capture_interface={iface} raw_lines={raw} '
+                        f'parsed_packets={len(records)} window_packets={sum(start <= t <= end for t, _, _ in records)} '
+                        f'matched_tx_tuples={tx} matched_rx_tuples={rx}')
 
           print(' '.join(f'{key}={value}' for key, value in counts.items()))
           PY
           }
 
-          business_total=0
-          h3_total=0
-          correlated_total=0
-          mismatch_total=0
-          h2_total=0
-          ipv6_total=0
-          for binding in '' CloudflareWARP eth0; do
-            label="R4-B1-${binding:-Auto}"
-            dir="$work_dir/${binding:-Auto}"
-            mkdir "$dir"
-            echo "::group::$label protocol=quic warp=ON location=Dallas"
-            wait_state Connected
-            start_adguard "$binding"
-            sleep 5
-            capture_ok=1
-            if ! start_captures "$dir"; then
-              capture_ok=0
-              stop_captures
-              echo '::warning::R4-B1 capture not ready; business probes continue'
-            fi
-            observe "$dir" "$label"
-            for pid in "${capture_pids[@]}"; do
-              kill -0 "$pid" 2>/dev/null || capture_ok=0
-            done
+          binding=CloudflareWARP
+          label="R4-B1-F1-$binding"
+          dir="$work_dir/$binding"
+          mkdir "$dir"
+          echo "::group::$label protocol=quic warp=ON location=Dallas"
+          wait_state Connected
+          start_adguard "$binding"
+          sleep 5
+          capture_ok=1
+          if ! start_captures "$dir"; then
+            capture_ok=0
             stop_captures
-            if ! timeout -k 1s 10s docker logs --timestamps "$adguard_id" > "$dir/adguard.log" 2>&1; then
-              capture_ok=0
-              : > "$dir/adguard.log"
-            fi
-            summary="$(analyze "$dir" "$binding" "$capture_ok")"
-            printf '%s\n' "$summary"
-            read -r business h3 correlated mismatch h2 ipv6 <<< "${summary##*$'\n'}"
-            business_total=$((business_total + ${business#*=}))
-            h3_total=$((h3_total + ${h3#*=}))
-            correlated_total=$((correlated_total + ${correlated#*=}))
-            mismatch_total=$((mismatch_total + ${mismatch#*=}))
-            h2_total=$((h2_total + ${h2#*=}))
-            ipv6_total=$((ipv6_total + ${ipv6#*=}))
-            stop_adguard
-            wait_state Connected
-            echo '::endgroup::'
+            echo '::warning::R4-B1-F1 capture not ready; business probes continue'
+          fi
+          observe "$dir" "$label"
+          for pid in "${capture_pids[@]}"; do
+            kill -0 "$pid" 2>/dev/null || capture_ok=0
           done
-          printf 'R4-B1 business=%s/9 H3=%s/9 correlated=%s/9 mismatch=%s H2=%s IPv6_correlated=%s\n' \
+          stop_captures
+          if ! timeout -k 1s 10s docker logs --timestamps "$adguard_id" > "$dir/adguard.log" 2>&1; then
+            capture_ok=0
+            : > "$dir/adguard.log"
+          fi
+          summary="$(analyze "$dir" "$binding" "$capture_ok")"
+          printf '%s\n' "$summary"
+          read -r business h3 correlated mismatch h2 ipv6 <<< "${summary##*$'\n'}"
+          business_total=${business#*=}
+          h3_total=${h3#*=}
+          correlated_total=${correlated#*=}
+          mismatch_total=${mismatch#*=}
+          h2_total=${h2#*=}
+          ipv6_total=${ipv6#*=}
+          stop_adguard
+          wait_state Connected
+          echo '::endgroup::'
+          printf 'R4-B1-F1 business=%s/3 H3=%s/3 correlated=%s/3 mismatch=%s H2=%s IPv6_correlated=%s\n' \
             "$business_total" "$h3_total" "$correlated_total" "$mismatch_total" "$h2_total" "$ipv6_total"
           if (( ipv6_total > 0 )); then
-            echo 'R4-B1 IPv6 QUIC=OBSERVED (correlated metadata)'
-          elif (( correlated_total == 9 )); then
-            echo 'R4-B1 IPv6 QUIC=NOT_SELECTED in these samples'
+            echo 'R4-B1-F1 IPv6 QUIC=OBSERVED (correlated metadata)'
+          elif (( correlated_total == 3 )); then
+            echo 'R4-B1-F1 IPv6 QUIC=NOT_SELECTED in these samples'
           else
-            echo 'R4-B1 IPv6 QUIC=INCONCLUSIVE'
+            echo 'R4-B1-F1 IPv6 QUIC=INCONCLUSIVE'
           fi
-          if (( business_total != 9 || mismatch_total > 0 )); then
-            echo '::error::R4-B1 result=FAIL (business or observed binding mismatch)'
+          if (( business_total != 3 || mismatch_total > 0 )); then
+            echo '::error::R4-B1-F1 result=FAIL (business or observed binding mismatch)'
             exit 1
-          elif (( h3_total != 9 || correlated_total != 9 )); then
-            echo '::warning::R4-B1 result=PARTIAL (protocol or path not fully confirmed)'
+          elif (( h3_total != 3 || correlated_total != 3 )); then
+            echo '::warning::R4-B1-F1 result=PARTIAL (protocol or path not fully confirmed)'
             exit 1
           fi
-          echo 'R4-B1 result=PASS (correlated static binding evidence; cleanup pending)'
+          echo 'R4-B1-F1 result=PASS (correlated static binding evidence; cleanup pending)'
 
       - name: (R3) Create isolated WARP gateway
         id: warp_gateway_create
