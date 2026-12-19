@@ -44,15 +44,21 @@ jobs:
       IMAGE: local/bbc-webtop:3.62
       ARCHIVE: bbc-webtop-linux-amd64.tar.zst
     steps:
+      - name: Download original ZIP from the private BBC Release
+        id: download
+        env:
+          GH_TOKEN: ${{ secrets.WRITEONLY }}
+        run: |
+          set -euo pipefail
+          gh release download artifact-17316590056 --repo Grinch27/BBC \
+            --pattern download.zip --dir "$RUNNER_TEMP"
+
       - name: Extract only the artifact and the self-extracting ZIP
         id: prepare
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bbc-context" "$RUNNER_TEMP/bbc-export"
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' \
-            https://github.com/Grinch27/BBC/releases/download/artifact-17316590056/download.zip \
-            -o download.zip
           7z x -y download.zip download
           rm download.zip
           7z x -y -obbc-context download
