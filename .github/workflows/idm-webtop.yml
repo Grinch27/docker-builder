@@ -1,6 +1,6 @@
-# 目标：KDE Wayland + Wine，按用户操作安装指定的 IDM 6.43 Build 20。
-# 范围：一次构建，导出 linux/amd64 镜像和部署模板，不打包 EXE、许可或用户数据。
-# 风险：Wine 与浏览器集成需实机确认。构建不启动桌面、Wine 或 Windows 安装包。
+# 目标：在 GitHub Actions 构建阶段用原版安装包完成 IDM 安装，生成可持久化的 Wine 前缀。
+# 交付：单次 Buildx，公开 Artifact 不包含用户数据、注册码或激活配置。
+# 风险：KDE 实机、下载和浏览器集成待用户验收，安装失败时停止导出。
 # https://docs.github.com/zh/actions/reference/workflows-and-actions/workflow-syntax
 name: "(idm-webtop)build"
 
@@ -11,7 +11,7 @@ name: "(idm-webtop)build"
       - '.github/workflows/idm-webtop.yml'
   workflow_dispatch:
 
-run-name: IDM 6.43 Build 20 · KDE Wayland · linux/amd64 · ${{ github.ref_name }}
+run-name: IDM 6.43 Build 20 · Preinstalled · KDE Wayland · linux/amd64 · ${{ github.ref_name }}
 
 permissions:
   contents: read
@@ -42,76 +42,104 @@ jobs:
     needs: runner-image
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     env:
-      IMAGE: local/idm-webtop:6.43.20
+      IMAGE: local/idm-webtop:6.43.20-preinstalled
       ARCHIVE: idm-webtop-linux-amd64.tar.zst
     steps:
-      - name: Prepare Webtop, Wine and the on-demand IDM launcher
-        id: prepare
+      - name: Download the original IDM 6.43 Build 20 installer
+        id: download
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/idm-context" "$RUNNER_TEMP/idm-export"
           cd "$RUNNER_TEMP/idm-context"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 20 --max-time 300 --retry 2 -o idman643build20.exe \
+            https://download.internetdownloadmanager.com/idman643build20.exe
+
+      - name: Prepare Wine installation, direct launcher and KDE desktop integration
+        id: prepare
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/idm-context"
+
+          cat > idm-path.sh <<'PATH_SCRIPT'
+          # Match both Wine program directories without changing a user's installation.
+          idm_path() {
+            local app
+            shopt -s nocaseglob nullglob
+            for app in "$WINEPREFIX/drive_c/Program Files (x86)/Internet Download Manager"/[Ii]DMan.exe \
+                       "$WINEPREFIX/drive_c/Program Files/Internet Download Manager"/[Ii]DMan.exe; do
+              if [[ -f "$app" && -s "$app" ]]; then
+                printf '%s\n' "$app"
+                return 0
+              fi
+            done
+            return 1
+          }
+          PATH_SCRIPT
+
+          cat > install-idm <<'INSTALL_IDM'
+          #!/bin/bash
+          # Build only. No activation, personal profiles or desktop sessions.
+          set -euo pipefail
+          source /usr/local/lib/idm-path.sh
+          export WINEPREFIX=/config/.wine-idm
+          export WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree,mshtml="
+          export WINEDEBUG=fixme-all
+          export XDG_RUNTIME_DIR=/tmp/idm-runtime
+          mkdir -m 0700 "$XDG_RUNTIME_DIR"
+          trap 'wineserver -k >/dev/null 2>&1 || true' EXIT
+          echo '[IDM] Initializing Wine as abc'
+          timeout -k 10s 90s wineboot -i
+          timeout -k 10s 60s wineserver -w
+          echo '[IDM] Installing the original package with /skipdlgs'
+          timeout -k 10s 150s wine /tmp/idman643build20.exe /skipdlgs
+          # A successful extractor can hand installation to a child process.
+          for ((i=0; i<90; ++i)); do
+            if app=$(idm_path); then
+              break
+            fi
+            sleep 1
+          done
+          if ! app=$(idm_path); then
+            echo '[IDM] Installation did not produce IDMan.exe' >&2
+            exit 1
+          fi
+          # Ask Wine to close any resident tray application and flush this build-only prefix.
+          timeout -k 10s 60s wineboot -e
+          timeout -k 10s 60s wineserver -w
+          app=$(idm_path)
+          echo "[IDM] Installed executable: $app"
+          INSTALL_IDM
 
           cat > idm-webtop <<'LAUNCHER'
           #!/bin/bash
-          # Only the logged-in desktop user starts Wine and the original IDM installer.
           set -euo pipefail
           umask 077
           export WINEPREFIX=/config/.wine-idm
           export WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree,mshtml="
-          exe=idman643build20.exe
-          offline="/opt/idm-installer/$exe"
-          url=https://download.internetdownloadmanager.com/idman643build20.exe
-          title='Internet Download Manager'
-
-          fail() {
-            kdialog --title "$title" --error "$1"
+          source /usr/local/lib/idm-path.sh
+          if ! app=$(idm_path); then
+            kdialog --title "Internet Download Manager" --error "IDM 尚未完成安装，请查看容器启动日志。"
             exit 1
-          }
-
-          exec 9> /config/.idm-install.lock
-          if ! flock -n 9; then
-            kdialog --title "$title" --passivepopup "IDM 安装程序正在运行。" 5
-            exit 0
           fi
-
-          # Only launch from the two standard Windows program directories.
-          shopt -s nocaseglob nullglob
-          for app in "$WINEPREFIX/drive_c/Program Files (x86)/Internet Download Manager"/[Ii]DMan.exe \
-                     "$WINEPREFIX/drive_c/Program Files/Internet Download Manager"/[Ii]DMan.exe; do
-            if [[ -f "$app" ]]; then
-              exec 9>&-
-              cd "$(dirname "$app")"
-              exec wine "$app" "$@"
-            fi
-          done
-
-          if [[ -e "$offline" ]]; then
-            [[ -f "$offline" && -r "$offline" && -s "$offline" ]] ||
-              fail "无法读取 $offline。请检查挂载文件。"
-            setup="$offline"
-          else
-            tmp=$(mktemp -d)
-            trap 'rm -f -- "$tmp/$exe"; rmdir -- "$tmp"' EXIT
-            setup="$tmp/$exe"
-            kdialog --title "$title" --passivepopup "正在下载官方安装包 $exe …" 6 9>&-
-            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-              --connect-timeout 20 --max-time 300 --retry 2 --output "$setup" "$url" 9>&- ||
-              fail "下载失败。可将原版 $exe 放入宿主机的 installer 目录后重试。"
-          fi
-
-          if [[ ! -f "$WINEPREFIX/system.reg" ]]; then
-            wineboot -i 9>&- || fail "Wine 初始化失败。请检查配置卷的写入权限。"
-          fi
-          drive="$WINEPREFIX/dosdevices/d:"
-          if [[ ! -e "$drive" && ! -L "$drive" ]]; then
-            ln -s /downloads "$drive"
-          fi
-          # Retain the original interactive license and installation dialogs.
-          wine "$setup" 9>&- || fail "安装未完成。请检查安装向导提示及 Wine 兼容性。"
+          cd "$(dirname "$app")"
+          exec wine "$app" "$@"
           LAUNCHER
 
           cat > idm-webtop.desktop <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Internet Download Manager
+          Comment=Launch Internet Download Manager
+          Comment[zh_CN]=启动 Internet Download Manager
+          Exec=/usr/local/bin/idm-webtop
+          Icon=folder-download
+          Terminal=false
+          StartupNotify=false
+          Categories=Network;FileTransfer;
+          DESKTOP
+
+          cat > previous.desktop <<'PREVIOUS'
           [Desktop Entry]
           Type=Application
           Name=Internet Download Manager
@@ -122,46 +150,108 @@ jobs:
           Terminal=false
           StartupNotify=false
           Categories=Network;FileTransfer;
-          DESKTOP
+          PREVIOUS
 
           cat > 40-idm-desktop.sh <<'INIT_SCRIPT'
           #!/usr/bin/with-contenv bash
           set -euo pipefail
-          # PUID and PGID are already mapped by the LinuxServer init service.
           if [[ -d /config/.cache && ! -L /config/.cache ]]; then
             find /config/.cache -maxdepth 0 -type d -user root -empty -exec chown -h "$(id -u abc):$(id -g abc)" {} +
           fi
           exec s6-setuidgid abc env HOME=/config USER=abc XDG_CONFIG_HOME=/config/.config /bin/bash -eu <<'USER_INIT'
+          set -o pipefail
           umask 077
+          source /usr/local/lib/idm-path.sh
+          export WINEPREFIX=/config/.wine-idm
+          if [[ ! -e "$WINEPREFIX" && ! -L "$WINEPREFIX" ]]; then
+            stage=$(mktemp -d /config/.idm-seed.XXXXXXXX)
+            trap 'rm -rf -- "$stage"' EXIT
+            cp -a --no-preserve=ownership /opt/idm/prefix/. "$stage/"
+            mv -T -- "$stage" "$WINEPREFIX"
+            trap - EXIT
+            echo '[IDM] Initialized the persistent preinstalled prefix'
+          fi
+          if ! app=$(idm_path); then
+            echo '[IDM] Existing Wine prefix has no IDM. It was preserved. See INSTALL.md.' >&2
+            exit 1
+          fi
+          drive="$WINEPREFIX/dosdevices/d:"
+          if [[ -d "$WINEPREFIX/dosdevices" && ! -e "$drive" && ! -L "$drive" ]]; then
+            ln -s /downloads "$drive"
+          fi
           if [[ ! -f "$HOME/.config/user-dirs.dirs" ]]; then
             xdg-user-dirs-update
           fi
           desktop=$(xdg-user-dir DESKTOP)
           case "$desktop" in
             /config/*) ;;
-            *) exit 0 ;;
+            *) echo "[IDM] XDG desktop disabled or outside /config. Use the application menu."; exit 0 ;;
           esac
           mkdir -p -- "$desktop"
           link="$desktop/IDM.desktop"
-          if [[ ! -e "$link" && ! -L "$link" ]]; then
-            install -m 0755 /usr/share/applications/idm-webtop.desktop "$link"
+          # Only migrate a shortcut that is byte-identical to the old packaged launcher.
+          if [[ -L "$link" ]]; then
+            exit 0
           fi
+          if [[ -e "$link" ]] && ! cmp -s /usr/local/share/idm/previous.desktop "$link"; then
+            exit 0
+          fi
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          cp /usr/share/applications/idm-webtop.desktop "$tmp/IDM.desktop"
+          # Keep a working KDE icon if the application's icon format is not supported.
+          if wrestool -x -t 14 -o "$tmp" "$app" 2>/dev/null; then
+            for ico in "$tmp"/*.ico; do
+              [[ -f "$ico" ]] || continue
+              if icotool -x -o "$tmp" "$ico" 2>/dev/null; then
+                png=$(find "$tmp" -type f -name '*.png' -printf '%s %p\n' | sort -nr | sed -n '1s/^[0-9]* //p')
+                if [[ -n "$png" ]]; then
+                  install -D -m 0644 "$png" /config/.local/share/icons/idm-webtop.png
+                  sed -i 's|^Icon=.*|Icon=/config/.local/share/icons/idm-webtop.png|' "$tmp/IDM.desktop"
+                  break
+                fi
+              fi
+            done
+          fi
+          install -m 0755 "$tmp/IDM.desktop" "$link"
+          echo "[IDM] Desktop shortcut ready: $link"
           USER_INIT
           INIT_SCRIPT
 
           cat > Dockerfile <<'DOCKERFILE'
           # syntax=docker/dockerfile:1
-          FROM lscr.io/linuxserver/webtop:ubuntu-kde
+          FROM lscr.io/linuxserver/webtop:ubuntu-kde AS base
           ARG DEBIAN_FRONTEND=noninteractive
           RUN dpkg --add-architecture i386 \
               && apt-get update \
               && apt-get install -y --no-install-recommends \
-                   ca-certificates curl kdialog xdg-user-dirs util-linux \
+                   ca-certificates curl kdialog xdg-user-dirs util-linux icoutils \
                    wine wine64 wine32:i386 fonts-wine fonts-noto-cjk \
                    libgl1:i386 libgnutls30t64:i386 \
               && rm -rf /var/lib/apt/lists/*
+          COPY --chmod=0644 idm-path.sh /usr/local/lib/idm-path.sh
+
+          FROM base AS installed
+          ARG DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update && apt-get install -y --no-install-recommends xvfb xauth \
+              && rm -rf /var/lib/apt/lists/* \
+              && install -d -o abc -g abc /config
+          COPY --chmod=0644 idman643build20.exe /tmp/idman643build20.exe
+          COPY --chmod=0755 install-idm /usr/local/bin/install-idm
+          ENV HOME=/config USER=abc LOGNAME=abc
+          USER abc
+          WORKDIR /config
+          RUN --network=none xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" /usr/local/bin/install-idm
+          USER root
+          # The template must remain readable after abc is remapped to the deployment PUID.
+          RUN mkdir -p /opt/idm && cp -a /config/.wine-idm /opt/idm/prefix \
+              && chmod -R a+rX /opt/idm/prefix
+
+          FROM base
+          COPY --from=installed --chown=0:0 /opt/idm/prefix/ /opt/idm/prefix/
           COPY --chmod=0755 idm-webtop /usr/local/bin/idm-webtop
           COPY --chmod=0644 idm-webtop.desktop /usr/share/applications/idm-webtop.desktop
+          COPY --chmod=0644 previous.desktop /usr/local/share/idm/previous.desktop
           COPY --chown=0:0 --chmod=0755 40-idm-desktop.sh /custom-cont-init.d/40-idm-desktop.sh
           ENV TITLE="IDM Webtop" BROWSER=xdg-open PIXELFLUX_WAYLAND=true \
               CUSTOM_PORT=3106 CUSTOM_HTTPS_PORT=3116 SELKIES_ADDR=127.0.0.1
@@ -178,7 +268,7 @@ jobs:
 
           services:
             idm:
-              image: local/idm-webtop:6.43.20
+              image: local/idm-webtop:6.43.20-preinstalled
               platform: linux/amd64
               pull_policy: never
               container_name: idm_webtop
@@ -194,7 +284,6 @@ jobs:
               volumes:
                 - config:/config
                 - ./downloads:/downloads
-                - ./installer:/opt/idm-installer:ro
               logging:
                 driver: local
                 options:
@@ -273,21 +362,22 @@ jobs:
           COMPOSE
 
           cat > INSTALL.md <<'INSTRUCTIONS'
-          # IDM 6.43 Build 20 · Kubuntu / Docker Compose
+          # IDM 6.43 Build 20 · Wine 预装版 · Kubuntu / Docker Compose
 
-          该 Artifact 含 Linux amd64 Webtop + Wine 镜像、启动器和部署模板。IDM 安装包与用户许可证不随镜像分发。无需在宿主机安装 Wine。将 Artifact ZIP 解压到本项目独立新目录，用普通用户在该目录中操作。仅在获准部署时运行以下命令。
+          本成品包含已安装的 IDM，不附带注册码或激活信息。只在有权使用 IDM 的环境中部署。首次启动容器时，镜像将预装的 Wine 环境复制到独立卷中的 /config/.wine-idm，并在 KDE 桌面生成 IDM.desktop。双击直接启动，无需下载或运行安装向导。
 
-          ## 导入并启动
+          ## 全新部署
+
+          在空目录解压本次 Artifact ZIP，使用普通桌面用户执行。
 
           ```bash
           set -euo pipefail
           umask 077
-          mkdir -p downloads installer
+          mkdir -p downloads
           if [[ ! -e .env && ! -L .env ]]; then
-            {
-              printf 'PUID=%s\nPGID=%s\nIDM_USER=user\n' "$(id -u)" "$(id -g)"
-              printf 'IDM_PASSWORD=%s\n' "$(openssl rand -hex 24)"
-            } > .env
+            password=$(openssl rand -hex 24)
+            printf 'PUID=%s\nPGID=%s\nIDM_USER=user\nIDM_PASSWORD=%s\n' "$(id -u)" "$(id -g)" "$password" > .env
+            unset password
           fi
           archive=idm-webtop-linux-amd64.tar.zst
           if [[ -f "$archive" ]]; then
@@ -298,15 +388,18 @@ jobs:
           docker compose -f compose.yml up -d --no-build --pull never idm
           ```
 
-          ## 首次启动
+          ## 升级旧版
 
-          - 浏览器打开 https://127.0.0.1:3116/ ，登录凭据仅在本机 .env 中。默认使用自签名证书。HTTP 端口 3106，8206 和 8306 为兼容设置。Host 模式仅配置回环监听，无端口映射。
-          - 在线安装时，双击 KDE 桌面 IDM 图标，启动器从 https://download.internetdownloadmanager.com/idman643build20.exe 获取指定安装包。
-          - 离线安装时，先将可信的原版文件放入 ./installer/idman643build20.exe 。该目录以只读方式映射到 /opt/idm-installer，启动器优先使用本地文件。首次双击启动原版安装向导。离线仅指无需下载 IDM 安装包。
-          - 阅读许可并自行决定是否接受，保持默认安装目录。安装完成后用同一图标打开应用。应用菜单也提供 Internet Download Manager。Wine 环境持久化在 idm_webtop_config 卷下的 /config/.wine-idm。
-          - 宿主 ./downloads 映射到 /downloads。请在 IDM 设置中把各分类的保存路径指向 D:\ 或 Z:\downloads（Wine 既有 D: 盘不会被覆盖）。不要将整个宿主家目录挂入容器。
-          - 模板沿用 AMD /dev/dri、默认 renderD128 和现场 DNS 127.0.0.151、::ffff:127.0.0.151。非该环境请先按实际配置调整。Webtop 启动与 Wine 下的 IDM 兼容性、下载、浏览器集成、授权、VAAPI 需要分别验收。
-          - 保留 .env、配置卷及下载目录。停止服务可用 docker compose -f compose.yml stop idm。不要删除卷或复用其他 Webtop 项目的 .env。
+          将新包解压到独立目录，按上面的 archive 段导入新镜像。先关闭 IDM，获准停机后，在原部署目录备份 compose.yml、.env 和配置卷。只替换 compose.yml，保留原 .env、downloads、installer 和 idm_webtop_config 卷。在原部署目录执行 docker compose -f compose.yml up -d --no-build --pull never idm。新版本不需要 installer 挂载。
+
+          已有默认目录的 IDM 安装和用户配置继续沿用，不强制降级。若旧 .wine-idm 已创建却没有 IDM，初始化会保留它并报错。获准后可在容器中以 abc 用户将其改名为未使用的备份名称，再重启本服务初始化。仅替换旧版原样生成的快捷方式，不覆盖用户自定义文件。不要删除数据卷，不使用 down -v 或 prune。回退时恢复旧 Compose 与原镜像，必要时单独恢复已备份的 Wine 目录。
+
+          ## 使用
+
+          - 浏览器打开 https://127.0.0.1:3116/，凭据在本机 .env。默认使用自签名证书。HTTP 3106，兼容变量 8206 和 8306。保持 Host 回环监听、AMD /dev/dri 和原 DNS 设置。
+          - KDE 桌面和应用菜单均可启动 Internet Download Manager。若用户关闭了 XDG 桌面，请使用应用菜单。容器不会自动打开 IDM。
+          - 请在 IDM 里将分类保存路径设为 D:\ 或 Z:\downloads，映射到宿主 ./downloads。若 D: 已被占用，使用 Z:\downloads。
+          - GitHub Actions 只负责在独立 Wine 环境安装与打包。实际下载、许可证状态、宿主浏览器集成、KDE 显示和硬件加速仍须单独确认。
           INSTRUCTIONS
 
       - name: Build once and export the Docker image
@@ -329,11 +422,11 @@ jobs:
             mv "${parts[0]}" "$ARCHIVE"
           fi
 
-      - name: Upload Webtop + Wine image and Compose bundle
+      - name: Upload preinstalled IDM image and Compose bundle
         id: upload
         uses: actions/upload-artifact@main
         with:
-          name: idm-webtop-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
+          name: idm-webtop-preinstalled-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/idm-export/
           if-no-files-found: error
           retention-days: 3
