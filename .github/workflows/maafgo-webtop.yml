@@ -1,10 +1,14 @@
 # 目标：仅构建 MaaFgo KDE Wayland 的 linux/amd64 离线镜像。
-# 范围：独立手动入口，不修改 Catalog，不启动桌面、ADB 或业务任务。
+# 范围：本文件变更或手动触发，不修改 Catalog，不启动桌面、ADB 或业务任务。
 # 交付：一次构建，流式压缩导出。运行兼容性需在部署环境另行确认。
 # https://docs.github.com/zh/actions/reference/workflows-and-actions/workflow-syntax
 name: "(maafgo-webtop)build"
 
 'on':
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/maafgo-webtop.yml'
   workflow_dispatch:
 
 run-name: MaaFgo v2.0.56 · KDE Wayland · linux/amd64 · ${{ github.ref_name }}
