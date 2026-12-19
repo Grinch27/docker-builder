@@ -1,0 +1,185 @@
+# 目标：从固定上游源码构建 DaVinci KDE Wayland 的 linux/amd64 离线镜像。
+# 范围：本文件变更或手动触发，不修改 Catalog，不启动桌面、ADB 或业务任务。
+# 交付：一次构建，流式压缩导出。运行兼容性需在部署环境另行确认。
+# https://docs.github.com/zh/actions/reference/workflows-and-actions/workflow-syntax
+name: "(davinci-webtop)build"
+
+'on':
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/davinci-webtop.yml'
+  workflow_dispatch:
+
+run-name: DaVinci v0.39.4 · KDE Wayland · linux/amd64 · ${{ github.ref_name }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TZ: Etc/UTC
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+
+jobs:
+  runner-image:
+    name: ubuntu-latest - runner-image
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    outputs:
+      RUNNER_IMAGE: ${{ steps.resolve.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Resolve runner-image
+        id: resolve
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+
+  build:
+    name: ${{ needs.runner-image.outputs.RUNNER_IMAGE }} - DaVinci KDE Wayland
+    needs: runner-image
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    env:
+      REVISION: a4a276204f34ba8f6f135553585b01d8974ad157
+      IMAGE: local/davinci-webtop:v0.39.4
+      ARCHIVE: davinci-webtop-linux-amd64.tar.zst
+    steps:
+      - name: Prepare DaVinci source and Linux build context
+        id: prepare
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/davinci-context" "$RUNNER_TEMP/davinci-export"
+          cd "$RUNNER_TEMP/davinci-context"
+          curl -fsSL --retry 3 "https://codeload.github.com/leonzhou19940810/fgo-davinci-workshop/tar.gz/$REVISION" \
+            | tar -xz --strip-components=1
+          cat > Dockerfile <<'DOCKERFILE'
+          # syntax=docker/dockerfile:1
+          FROM python:3.12-slim-bookworm AS cv
+          RUN apt-get update && apt-get install -y --no-install-recommends binutils libgomp1 \
+              && pip install --no-cache-dir poetry==2.2.1
+          WORKDIR /src/sidecar/cv-runtime
+          COPY sidecar/cv-runtime/pyproject.toml sidecar/cv-runtime/poetry.lock ./
+          RUN poetry install --no-root --no-interaction --no-ansi
+          COPY sidecar/cv-runtime/ ./
+          COPY versions.toml /src/
+          ENV MASH_CV_RUNTIME_VERSION=0.2.0-linux.1
+          RUN poetry run python build_runtime.py && mkdir /out && cp dist/*.zip /out/runtime.zip
+
+          FROM node:22-bookworm-slim AS node
+          FROM rust:1-bookworm AS desktop
+          SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+              libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
+              libssl-dev cmake clang python3 file patchelf && rm -rf /var/lib/apt/lists/*
+          COPY --from=node /usr/local/ /usr/local/
+          WORKDIR /src
+          COPY . .
+          RUN npm install -g "$(node -p "require('./package.json').packageManager.split('+')[0]")" \
+              && pnpm install --frozen-lockfile && pnpm exec vite build
+          COPY --from=cv /out/runtime.zip /opt/davinci/runtime.zip
+          # Use the generated archive digest as required input for DaVinci's native installer.
+          RUN python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          root = Path("src-tauri")
+          archive = Path("/opt/davinci/runtime.zip")
+          with archive.open("rb") as stream:
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          manifest = root / "resources/runtime-manifest.json"
+          data = json.loads(manifest.read_text())
+          data["platforms"]["linux-x86_64"] = {
+              "runtimeVersion": "0.2.0-linux.1",
+              "runtimeUrl": archive.as_uri(),
+              "runtimeSha256": digest,
+          }
+          manifest.write_text(json.dumps(data, indent=2) + "\n")
+
+          # Route Linux installs and repairs through the original verified ZIP importer.
+          download = root / "src/commands/runtime/download.rs"
+          src = download.read_text()
+          marker = '    let downloads_dir = runtime_downloads_dir(&runtime_root);'
+          if src.count(marker) != 1:
+              raise SystemExit("Runtime installer changed")
+          download.write_text(src.replace(marker, '''
+              if platform == "linux-x86_64" {
+                  let mut installed = Vec::new();
+                  if force || !status.runtime_installed {
+                      ensure_download_not_cancelled(&cancel.runtime)?;
+                      let result = import_runtime_bundle_from_zip_path(
+                          Path::new("/opt/davinci/runtime.zip"), &manifest, &runtime_root, &platform,
+                      )?;
+                      result.trust.save(&default)?;
+                      installed.push(result);
+                  }
+                  return Ok(RuntimeDownloadInstallResult { installed });
+              }
+          ''' + marker))
+          PY
+          ENV CARGO_BUILD_JOBS=3 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          RUN --mount=type=cache,target=/src/src-tauri/target \
+              pnpm tauri build --bundles deb --config '{"build":{"beforeBuildCommand":"true"},"bundle":{"createUpdaterArtifacts":false}}' \
+              && mkdir -p /out && dpkg-deb -x src-tauri/target/release/bundle/deb/*.deb /out \
+              && cp -a /opt /out/
+
+          FROM lscr.io/linuxserver/webtop:ubuntu-kde
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              ca-certificates fonts-noto-cjk libwebkit2gtk-4.1-0 libayatana-appindicator3-1 \
+              librsvg2-2 libgl1 libgomp1 libatomic1 libstdc++6 libxdo3 adb python3 unzip \
+              && rm -rf /var/lib/apt/lists/*
+          COPY --from=desktop /out/ /
+          ENV PIXELFLUX_WAYLAND=true CUSTOM_PORT=3100 CUSTOM_HTTPS_PORT=3101 SELKIES_ADDR=127.0.0.1
+          # Verify the actual packaged CV entry point without a desktop, ADB session or game.
+          RUN <<'SH'
+          set -eu
+          code=$(find /usr/lib -type d -name mash-cv-code -print -quit)
+          test -f "$code/mash_cv/__init__.py"
+          test -s "$code/../scrcpy/scrcpy-server.jar"
+          unzip -q /opt/davinci/runtime.zip -d /tmp
+          MASH_CV_CODE_DIR="$code" python3 - <<'PY'
+          import json
+          import subprocess
+
+          p = subprocess.run(["/tmp/mash-cv-runtime/mash-cv"], input='{"id":1,"cmd":"ping"}\n',
+                             stdout=subprocess.PIPE, text=True, check=True, timeout=90)
+          print(p.stdout)
+          replies = [json.loads(line) for line in p.stdout.splitlines() if line.startswith("{")]
+          if not any(r.get("id") == 1 and r.get("ok") is True for r in replies):
+              raise SystemExit("CV ping failed")
+          PY
+          rm -rf /tmp/mash-cv-runtime
+          SH
+          DOCKERFILE
+
+      - name: Build once and export the Docker image
+        id: build_export
+        run: |
+          set -euo pipefail
+          if ! command -v zstd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zstd
+          fi
+          cd "$RUNNER_TEMP/davinci-export"
+          builder="davinci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker buildx create --name "$builder" --driver docker-container
+          docker buildx build --builder "$builder" --platform linux/amd64 \
+            --pull --progress=plain --tag "$IMAGE" \
+            --output type=docker,dest=- "$RUNNER_TEMP/davinci-context" \
+            | zstd -T0 -3 -c | split -b 1900M -d -a 3 - "$ARCHIVE.part"
+          parts=("$ARCHIVE".part*)
+          if (( ${#parts[@]} == 1 )); then
+            mv "${parts[0]}" "$ARCHIVE"
+          fi
+
+      - name: Upload offline Docker image
+        id: upload
+        uses: actions/upload-artifact@main
+        with:
+          name: davinci-webtop-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/davinci-export/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
