@@ -1,0 +1,340 @@
+# 目标：KDE Wayland + Wine，按用户操作安装指定的 IDM 6.43 Build 20。
+# 范围：一次构建，导出 linux/amd64 镜像和部署模板，不打包 EXE、许可或用户数据。
+# 风险：Wine 与浏览器集成需实机确认。构建不启动桌面、Wine 或 Windows 安装包。
+# https://docs.github.com/zh/actions/reference/workflows-and-actions/workflow-syntax
+name: "(idm-webtop)build"
+
+'on':
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/idm-webtop.yml'
+  workflow_dispatch:
+
+run-name: IDM 6.43 Build 20 · KDE Wayland · linux/amd64 · ${{ github.ref_name }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TZ: Etc/UTC
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+
+jobs:
+  runner-image:
+    name: ubuntu-latest - runner-image
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    outputs:
+      RUNNER_IMAGE: ${{ steps.resolve.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Resolve runner-image
+        id: resolve
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+
+  build:
+    name: ${{ needs.runner-image.outputs.RUNNER_IMAGE }} - IDM KDE Wayland
+    needs: runner-image
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    env:
+      IMAGE: local/idm-webtop:6.43.20
+      ARCHIVE: idm-webtop-linux-amd64.tar.zst
+    steps:
+      - name: Prepare Webtop, Wine and the on-demand IDM launcher
+        id: prepare
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/idm-context" "$RUNNER_TEMP/idm-export"
+          cd "$RUNNER_TEMP/idm-context"
+
+          cat > idm-webtop <<'LAUNCHER'
+          #!/bin/bash
+          # Only the logged-in desktop user starts Wine and the original IDM installer.
+          set -euo pipefail
+          umask 077
+          export WINEPREFIX=/config/.wine-idm
+          export WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree,mshtml="
+          exe=idman643build20.exe
+          offline="/opt/idm-installer/$exe"
+          url=https://download.internetdownloadmanager.com/idman643build20.exe
+          title='Internet Download Manager'
+
+          fail() {
+            kdialog --title "$title" --error "$1"
+            exit 1
+          }
+
+          exec 9> /config/.idm-install.lock
+          if ! flock -n 9; then
+            kdialog --title "$title" --passivepopup "IDM 安装程序正在运行。" 5
+            exit 0
+          fi
+
+          # Only launch from the two standard Windows program directories.
+          shopt -s nocaseglob nullglob
+          for app in "$WINEPREFIX/drive_c/Program Files (x86)/Internet Download Manager"/[Ii]DMan.exe \
+                     "$WINEPREFIX/drive_c/Program Files/Internet Download Manager"/[Ii]DMan.exe; do
+            if [[ -f "$app" ]]; then
+              exec 9>&-
+              cd "$(dirname "$app")"
+              exec wine "$app" "$@"
+            fi
+          done
+
+          if [[ -e "$offline" ]]; then
+            [[ -f "$offline" && -r "$offline" && -s "$offline" ]] ||
+              fail "无法读取 $offline。请检查挂载文件。"
+            setup="$offline"
+          else
+            tmp=$(mktemp -d)
+            trap 'rm -f -- "$tmp/$exe"; rmdir -- "$tmp"' EXIT
+            setup="$tmp/$exe"
+            kdialog --title "$title" --passivepopup "正在下载官方安装包 $exe …" 6 9>&-
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --connect-timeout 20 --max-time 300 --retry 2 --output "$setup" "$url" 9>&- ||
+              fail "下载失败。可将原版 $exe 放入宿主机的 installer 目录后重试。"
+          fi
+
+          if [[ ! -f "$WINEPREFIX/system.reg" ]]; then
+            wineboot -i 9>&- || fail "Wine 初始化失败。请检查配置卷的写入权限。"
+          fi
+          drive="$WINEPREFIX/dosdevices/d:"
+          if [[ ! -e "$drive" && ! -L "$drive" ]]; then
+            ln -s /downloads "$drive"
+          fi
+          # Retain the original interactive license and installation dialogs.
+          wine "$setup" 9>&- || fail "安装未完成。请检查安装向导提示及 Wine 兼容性。"
+          LAUNCHER
+
+          cat > idm-webtop.desktop <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Internet Download Manager
+          Comment=Install or launch IDM with Wine
+          Comment[zh_CN]=安装或启动 Internet Download Manager
+          Exec=/usr/local/bin/idm-webtop
+          Icon=folder-download
+          Terminal=false
+          StartupNotify=false
+          Categories=Network;FileTransfer;
+          DESKTOP
+
+          cat > 40-idm-desktop.sh <<'INIT_SCRIPT'
+          #!/usr/bin/with-contenv bash
+          set -euo pipefail
+          # PUID and PGID are already mapped by the LinuxServer init service.
+          if [[ -d /config/.cache && ! -L /config/.cache ]]; then
+            find /config/.cache -maxdepth 0 -type d -user root -empty -exec chown -h "$(id -u abc):$(id -g abc)" {} +
+          fi
+          exec s6-setuidgid abc env HOME=/config USER=abc XDG_CONFIG_HOME=/config/.config /bin/bash -eu <<'USER_INIT'
+          umask 077
+          if [[ ! -f "$HOME/.config/user-dirs.dirs" ]]; then
+            xdg-user-dirs-update
+          fi
+          desktop=$(xdg-user-dir DESKTOP)
+          case "$desktop" in
+            /config/*) ;;
+            *) exit 0 ;;
+          esac
+          mkdir -p -- "$desktop"
+          link="$desktop/IDM.desktop"
+          if [[ ! -e "$link" && ! -L "$link" ]]; then
+            install -m 0755 /usr/share/applications/idm-webtop.desktop "$link"
+          fi
+          USER_INIT
+          INIT_SCRIPT
+
+          cat > Dockerfile <<'DOCKERFILE'
+          # syntax=docker/dockerfile:1
+          FROM lscr.io/linuxserver/webtop:ubuntu-kde
+          ARG DEBIAN_FRONTEND=noninteractive
+          RUN dpkg --add-architecture i386 \
+              && apt-get update \
+              && apt-get install -y --no-install-recommends \
+                   ca-certificates curl kdialog xdg-user-dirs util-linux \
+                   wine wine64 wine32:i386 fonts-wine fonts-noto-cjk \
+                   libgl1:i386 libgnutls30t64:i386 \
+              && rm -rf /var/lib/apt/lists/*
+          COPY --chmod=0755 idm-webtop /usr/local/bin/idm-webtop
+          COPY --chmod=0644 idm-webtop.desktop /usr/share/applications/idm-webtop.desktop
+          COPY --chown=0:0 --chmod=0755 40-idm-desktop.sh /custom-cont-init.d/40-idm-desktop.sh
+          ENV TITLE="IDM Webtop" BROWSER=xdg-open PIXELFLUX_WAYLAND=true \
+              CUSTOM_PORT=3106 CUSTOM_HTTPS_PORT=3116 SELKIES_ADDR=127.0.0.1
+          DOCKERFILE
+
+      - name: Prepare host network Compose and installation instructions
+        id: deployment
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/idm-export"
+          cat > compose.yml <<'COMPOSE'
+          # IDM 6.43 Build 20 · Wine · KDE Wayland · linux/amd64
+          name: idm-webtop
+
+          services:
+            idm:
+              image: local/idm-webtop:6.43.20
+              platform: linux/amd64
+              pull_policy: never
+              container_name: idm_webtop
+              restart: unless-stopped
+              network_mode: host
+              privileged: false
+              shm_size: 1gb
+              dns:
+                - "127.0.0.151"
+                - "::ffff:127.0.0.151"
+              devices:
+                - /dev/dri:/dev/dri
+              volumes:
+                - config:/config
+                - ./downloads:/downloads
+                - ./installer:/opt/idm-installer:ro
+              logging:
+                driver: local
+                options:
+                  max-size: 256k
+                  max-file: "2"
+
+              environment:
+                PUID: "${PUID:-1000}"
+                PGID: "${PGID:-1000}"
+                TZ: Asia/Shanghai
+                BROWSER: xdg-open
+                LC_ALL: zh_CN.UTF-8
+                PIXELFLUX_WAYLAND: "true"
+                DRINODE: "${WEBTOP_RENDER_NODE:-/dev/dri/renderD128}"
+                DRI_NODE: "${WEBTOP_RENDER_NODE:-/dev/dri/renderD128}"
+                CUSTOM_USER: "${IDM_USER:-user}"
+                PASSWORD: "${IDM_PASSWORD:?Set IDM_PASSWORD in .env}"
+                SELKIES_ADDR: "127.0.0.1"
+                CUSTOM_PORT: "3106"
+                CUSTOM_HTTPS_PORT: "3116"
+                CUSTOM_WS_PORT: "8206"
+                SELKIES_CONTROL_PORT: "8306"
+                SELKIES_MANUAL_WIDTH: "1920"
+                SELKIES_MANUAL_HEIGHT: "1080"
+                SELKIES_SCALING_DPI: "96"
+                SELKIES_FRAMERATE: 60-60
+                SELKIES_AUDIO_ENABLED: false|locked
+                SELKIES_MICROPHONE_ENABLED: false|locked
+                SELKIES_GAMEPAD_ENABLED: false|locked
+                NO_GAMEPAD: "true"
+                SELKIES_ENABLE_SHARING: false|locked
+                SELKIES_ENABLE_COLLAB: false|locked
+                SELKIES_ENABLE_SHARED: false|locked
+                SELKIES_ENABLE_PLAYER2: false|locked
+                SELKIES_ENABLE_PLAYER3: false|locked
+                SELKIES_ENABLE_PLAYER4: false|locked
+                SELKIES_SECOND_SCREEN: false|locked
+                SELKIES_COMMAND_ENABLED: true|locked
+                SELKIES_FILE_TRANSFERS: upload,download
+                SELKIES_CLIPBOARD_ENABLED: true|locked
+                SELKIES_CLIPBOARD_IN_ENABLED: true|locked
+                SELKIES_CLIPBOARD_OUT_ENABLED: true|locked
+                SELKIES_ENABLE_BINARY_CLIPBOARD: false|locked
+                SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS: false|locked
+                SELKIES_UI_SIDEBAR_SHOW_SHARING: false|locked
+                SELKIES_UI_SIDEBAR_SHOW_GAMEPADS: false|locked
+                SELKIES_USE_CPU: false|locked
+                SELKIES_ENCODER: h264enc,jpeg
+                SELKIES_VIDEO_FULLCOLOR: false|locked
+                SELKIES_VIDEO_STREAMING_MODE: false|locked
+                SELKIES_USE_CSS_SCALING: false|locked
+                SELKIES_USE_PAINT_OVER_QUALITY: true|locked
+                SELKIES_DEBUG: false|locked
+
+              # Host 网络下为本容器单独选择 XWayland DISPLAY，然后交回 Webtop 的 /init。
+              entrypoint: []
+              command:
+                - /bin/bash
+                - -euc
+                - |
+                  ulimit -c 0
+                  start=/defaults/startwm_wayland.sh
+                  if [[ -f "$$start" ]] && grep -qE '^export DISPLAY=:[0-9]+$$' "$$start"; then
+                    export DISPLAY=:$$((1000 + RANDOM % 9000))
+                    while grep -qE "[[:space:]]@/tmp/\\.X11-unix/X$${DISPLAY#:}$$" /proc/net/unix; do
+                      export DISPLAY=:$$((1000 + RANDOM % 9000))
+                    done
+                    sed -i -E "s/^export DISPLAY=:[0-9]+$$/export DISPLAY=$$DISPLAY/" "$$start"
+                    printf '%s\n' "$$DISPLAY" > /run/webtop-display
+                  fi
+                  exec /init
+
+          volumes:
+            config:
+              name: idm_webtop_config
+          COMPOSE
+
+          cat > INSTALL.md <<'INSTRUCTIONS'
+          # IDM 6.43 Build 20 · Kubuntu / Docker Compose
+
+          该 Artifact 含 Linux amd64 Webtop + Wine 镜像、启动器和部署模板。IDM 安装包与用户许可证不随镜像分发。无需在宿主机安装 Wine。将 Artifact ZIP 解压到本项目独立新目录，用普通用户在该目录中操作。仅在获准部署时运行以下命令。
+
+          ## 导入并启动
+
+          ```bash
+          set -euo pipefail
+          umask 077
+          mkdir -p downloads installer
+          if [[ ! -e .env && ! -L .env ]]; then
+            {
+              printf 'PUID=%s\nPGID=%s\nIDM_USER=user\n' "$(id -u)" "$(id -g)"
+              printf 'IDM_PASSWORD=%s\n' "$(openssl rand -hex 24)"
+            } > .env
+          fi
+          archive=idm-webtop-linux-amd64.tar.zst
+          if [[ -f "$archive" ]]; then
+            zstd -dc "$archive" | docker image load
+          else
+            cat "$archive".part[0-9][0-9][0-9] | zstd -dc | docker image load
+          fi
+          docker compose -f compose.yml up -d --no-build --pull never idm
+          ```
+
+          ## 首次启动
+
+          - 浏览器打开 https://127.0.0.1:3116/ ，登录凭据仅在本机 .env 中。默认使用自签名证书。HTTP 端口 3106，8206 和 8306 为兼容设置。Host 模式仅配置回环监听，无端口映射。
+          - 在线安装时，双击 KDE 桌面 IDM 图标，启动器从 https://download.internetdownloadmanager.com/idman643build20.exe 获取指定安装包。
+          - 离线安装时，先将可信的原版文件放入 ./installer/idman643build20.exe 。该目录以只读方式映射到 /opt/idm-installer，启动器优先使用本地文件。首次双击启动原版安装向导。离线仅指无需下载 IDM 安装包。
+          - 阅读许可并自行决定是否接受，保持默认安装目录。安装完成后用同一图标打开应用。应用菜单也提供 Internet Download Manager。Wine 环境持久化在 idm_webtop_config 卷下的 /config/.wine-idm。
+          - 宿主 ./downloads 映射到 /downloads。请在 IDM 设置中把各分类的保存路径指向 D:\ 或 Z:\downloads（Wine 既有 D: 盘不会被覆盖）。不要将整个宿主家目录挂入容器。
+          - 模板沿用 AMD /dev/dri、默认 renderD128 和现场 DNS 127.0.0.151、::ffff:127.0.0.151。非该环境请先按实际配置调整。Webtop 启动与 Wine 下的 IDM 兼容性、下载、浏览器集成、授权、VAAPI 需要分别验收。
+          - 保留 .env、配置卷及下载目录。停止服务可用 docker compose -f compose.yml stop idm。不要删除卷或复用其他 Webtop 项目的 .env。
+          INSTRUCTIONS
+
+      - name: Build once and export the Docker image
+        id: build_export
+        run: |
+          set -euo pipefail
+          if ! command -v zstd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zstd
+          fi
+          cd "$RUNNER_TEMP/idm-export"
+          builder="idm-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker buildx create --name "$builder" --driver docker-container
+          docker buildx build --builder "$builder" --platform linux/amd64 \
+            --pull --progress=plain --tag "$IMAGE" \
+            --output type=docker,dest=- "$RUNNER_TEMP/idm-context" \
+            | zstd -T0 -3 -c | split -b 1900M -d -a 3 - "$ARCHIVE.part"
+          parts=("$ARCHIVE".part*)
+          if (( ${#parts[@]} == 1 )); then
+            mv "${parts[0]}" "$ARCHIVE"
+          fi
+
+      - name: Upload Webtop + Wine image and Compose bundle
+        id: upload
+        uses: actions/upload-artifact@main
+        with:
+          name: idm-webtop-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/idm-export/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
