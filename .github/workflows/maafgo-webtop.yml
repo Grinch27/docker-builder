@@ -1,0 +1,274 @@
+# 目标：仅构建 MaaFgo KDE Wayland 的 linux/amd64 离线镜像。
+# 范围：独立手动入口，不修改 Catalog，不启动桌面、ADB 或业务任务。
+# 交付：一次构建，流式压缩导出。运行兼容性需在部署环境另行确认。
+# https://docs.github.com/zh/actions/reference/workflows-and-actions/workflow-syntax
+name: "(maafgo-webtop)build"
+
+'on':
+  workflow_dispatch:
+
+run-name: MaaFgo v2.0.56 · KDE Wayland · linux/amd64 · ${{ github.ref_name }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TZ: Etc/UTC
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+
+jobs:
+  runner-image:
+    name: ubuntu-latest - runner-image
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    outputs:
+      RUNNER_IMAGE: ${{ steps.resolve.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Resolve runner-image
+        id: resolve
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+
+  build:
+    name: ${{ needs.runner-image.outputs.RUNNER_IMAGE }} - MaaFgo KDE Wayland
+    needs: runner-image
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    env:
+      IMAGE: local/maafgo-webtop:v2.0.56
+      ARCHIVE: maafgo-webtop-linux-amd64.tar.zst
+    steps:
+      - name: Prepare Linux MXU build context
+        id: prepare
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/maafgo-context" "$RUNNER_TEMP/maafgo-export"
+          cd "$RUNNER_TEMP/maafgo-context"
+
+          cat > Dockerfile <<'DOCKERFILE'
+          # syntax=docker/dockerfile:1
+          FROM debian:bookworm-slim AS assemble
+          COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+          SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+              ca-certificates curl unzip && rm -rf /var/lib/apt/lists/*
+          WORKDIR /build
+
+          # Keep the Agent's interpreter independent of Webtop's system Python.
+          ENV UV_PYTHON_INSTALL_DIR=/opt/cpython UV_NO_CACHE=1
+          RUN uv venv --managed-python --python 3.12 /opt/maafgo-env
+          ARG FGO=v2.0.56
+          RUN <<'SH'
+          base="https://raw.githubusercontent.com/xlxyvergil/MaaFgo/${FGO}"
+          for file in requirements.txt requirements-maafw.txt; do
+              curl -fsSL --retry 3 "$base/$file" -o "$file"
+          done
+          uv pip install --python /opt/maafgo-env/bin/python -r requirements.txt
+          SH
+
+          # Use MaaFgo's own MXU fork. Keep Linux native libraries and device helpers together.
+          ARG MXU=v1.13.9
+          RUN <<'SH'
+          fw="v$(sed -n 's/^maafw==//p' requirements-maafw.txt | tr -d '\r')"
+          curl -fsSL --retry 3 "https://github.com/MaaXYZ/MaaFramework/releases/download/$fw/MAA-linux-x86_64-$fw.zip" -o framework.zip
+          unzip -q framework.zip -d framework
+          helpers=$(find framework -type d -path '*/share/MaaAgentBinary' -print -quit)
+          root=${helpers%/share/MaaAgentBinary}
+          mkdir -p /opt/maafgo/maafw
+          cp -a "$root/bin/." /opt/maafgo/maafw/
+          cp -a "$helpers" /opt/maafgo/maafw/
+          curl -fsSL --retry 3 "https://github.com/xlxyvergil/MXU-scan_select-/releases/download/$MXU/MXU-linux-x86_64-$MXU.tar.gz" -o mxu.tar.gz
+          mkdir client
+          tar -xzf mxu.tar.gz -C client
+          install -m 0755 "$(find client -type f -name mxu -print -quit)" /opt/maafgo/mxu
+          install -m 0644 "$(find client -type f -iname 'license*' -print -quit)" /opt/maafgo/LICENSE-MXU
+          printf 'MaaFgo=%s\nMXU=%s\nMaaFramework=%s\n' "$FGO" "$MXU" "$fw" > /opt/maafgo/versions.txt
+          SH
+
+          # Reuse the release's prebuilt editor, model files and original task definitions.
+          RUN curl -fsSL --retry 3 \
+              "https://github.com/xlxyvergil/MaaFgo/releases/download/${FGO}/MaaFgo-win-x86_64-${FGO}-MXU.zip" \
+              -o /build/maafgo.zip
+          RUN /opt/maafgo-env/bin/python - <<'PY'
+          import json
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          app = Path("/opt/maafgo")
+          folders = ("agent/", "resource/", "tasks/", "options/", "i18n/", "web/", "docs/")
+          files = {"interface.json", "Announcement.md", "README.md", "LICENSE"}
+          with ZipFile("maafgo.zip", metadata_encoding="utf-8") as archive:
+              for entry in archive.infolist():
+                  if entry.filename.startswith(folders) or entry.filename in files:
+                      archive.extract(entry, app)
+
+          interface = app / "interface.json"
+          project = json.loads(interface.read_text(encoding="utf-8-sig"))
+          project["agent"]["child_exec"] = "/opt/maafgo-env/bin/python"
+          project["agent"]["child_args"] = ["-u", "./agent/main.py"]
+          interface.write_text(json.dumps(project, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+          RUN curl -fsSL --retry 3 https://dl.google.com/android/repository/platform-tools-latest-linux.zip \
+              -o adb.zip && unzip -q adb.zip -d /opt
+
+          FROM lscr.io/linuxserver/webtop:ubuntu-kde
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              ca-certificates fonts-noto-cjk libwebkit2gtk-4.1-0 libayatana-appindicator3-1 \
+              librsvg2-2 libgl1 libgomp1 libatomic1 libstdc++6 libpipewire-0.3-0 libusb-1.0-0 \
+              && rm -rf /var/lib/apt/lists/*
+          COPY --from=assemble /opt/cpython/ /opt/cpython/
+          COPY --from=assemble /opt/maafgo-env/ /opt/maafgo-env/
+          COPY --from=assemble /opt/maafgo/ /opt/maafgo/
+          COPY --from=assemble /opt/platform-tools/ /opt/platform-tools/
+          RUN ln -s /opt/platform-tools/adb /usr/local/bin/adb \
+              && ln -s /config/MaaFgo/config /opt/maafgo/config \
+              && ln -s /config/MaaFgo/debug /opt/maafgo/debug
+          COPY --chmod=0755 maafgo /usr/local/bin/maafgo
+          COPY maafgo.desktop maafgo-editor.desktop /usr/share/applications/
+          # Preserve Webtop's /init and the KDE session. Launch via the application menu.
+          DOCKERFILE
+
+          cat > maafgo <<'LAUNCHER'
+          #!/bin/bash
+          set -euo pipefail
+
+          cd /opt/maafgo
+          mkdir -p /config/MaaFgo/{config,debug}
+          export PATH="/opt/maafgo-env/bin:/opt/platform-tools:$PATH"
+          export MAAFW_BINARY_PATH=/opt/maafgo/maafw
+          export PYTHONDONTWRITEBYTECODE=1
+          unset PYTHONHOME PYTHONPATH
+
+          if [[ ${1:-} == editor ]]; then
+              exec /opt/maafgo-env/bin/python agent/battle_editor/launcher.py --project-root "$PWD"
+          fi
+          exec ./mxu "$@"
+          LAUNCHER
+
+          cat > maafgo.desktop <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=MaaFgo
+          Comment=Linux MXU
+          Exec=/usr/local/bin/maafgo
+          Icon=/opt/maafgo/resource/icon.png
+          Terminal=false
+          Categories=Utility;
+          DESKTOP
+
+          cat > maafgo-editor.desktop <<'EDITOR'
+          [Desktop Entry]
+          Type=Application
+          Name=MaaFgo Battle Editor
+          Name[zh_CN]=MaaFgo 编队编辑器
+          Exec=/usr/local/bin/maafgo editor
+          Icon=/opt/maafgo/resource/icon.png
+          Terminal=false
+          Categories=Utility;
+          EDITOR
+
+      - name: Build once and export the Docker image
+        id: build_export
+        run: |
+          set -euo pipefail
+          if ! command -v zstd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zstd
+          fi
+          cd "$RUNNER_TEMP/maafgo-export"
+          builder="maafgo-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker buildx create --name "$builder" --driver docker-container
+          docker buildx build --builder "$builder" --platform linux/amd64 \
+            --pull --progress=plain --tag "$IMAGE" \
+            --output type=docker,dest=- "$RUNNER_TEMP/maafgo-context" \
+            | zstd -T0 -3 -c | split -b 1900M -d -a 3 - "$ARCHIVE.part"
+          parts=("$ARCHIVE".part*)
+          if (( ${#parts[@]} == 1 )); then
+            mv "${parts[0]}" "$ARCHIVE"
+          fi
+
+      - name: Prepare offline Compose and deployment notes
+        id: deployment
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/maafgo-export"
+          printf 'name: maafgo-webtop\nservices:\n  webtop:\n    image: %s\n' "$IMAGE" > compose.yml
+          cat >> compose.yml <<'COMPOSE'
+            platform: linux/amd64
+            pull_policy: never
+            environment:
+              PUID: "${PUID:-1000}"
+              PGID: "${PGID:-1000}"
+              TZ: Asia/Shanghai
+              LC_ALL: zh_CN.UTF-8
+              PIXELFLUX_WAYLAND: "true"
+              CUSTOM_USER: "${WEBTOP_USER:-maafgo}"
+              PASSWORD: "${WEBTOP_PASSWORD:?Set WEBTOP_PASSWORD in .env}"
+            ports:
+              - "127.0.0.1:${WEBTOP_PORT:-3001}:3001"
+            volumes:
+              - desktop:/config
+            shm_size: 1gb
+            restart: unless-stopped
+
+          volumes:
+            desktop:
+          COMPOSE
+
+          cat > README.md <<'NOTES'
+          # MaaFgo v2.0.56 · KDE Plasma Wayland · Linux amd64
+
+          解压整个 Artifact，进入 compose.yml 所在目录。在 Kubuntu 上使用 Bash、Docker Engine、
+          Docker Compose、zstd 和 OpenSSL。每次下载使用单独的目录，避免混合不同批次的分卷。
+
+          ## 导入镜像与启动
+
+          ```bash
+          set -o pipefail
+          cat maafgo-webtop-linux-amd64.tar.zst* | zstd -dc | docker image load
+          if [[ ! -e .env ]]; then
+            (umask 077 && printf 'WEBTOP_PASSWORD=%s\n' "$(openssl rand -hex 24)" > .env)
+          fi
+          docker compose up -d --no-build --pull never
+          ```
+
+          单文件和分卷使用相同命令。用户名默认为 maafgo，密码保存在本机 .env。
+          已有 .env 时请在其中设置 WEBTOP_PASSWORD。不要公开该文件。
+
+          ## 打开桌面
+
+          浏览器打开 https://127.0.0.1:3001/ ，Webtop 默认使用自签名证书。
+          如果 Docker 在远端，可从客户端通过 SSH 转发，再打开 https://127.0.0.1:13001/ 。
+
+          ```bash
+          ssh -N -L 127.0.0.1:13001:127.0.0.1:3001 user@kubuntu-host
+          ```
+
+          在 KDE 菜单启动 MaaFgo 或 MaaFgo 编队编辑器，也可在 Konsole 运行
+          `maafgo` 或 `maafgo editor`。Webtop 含终端，请保持回环地址绑定。
+
+          ## Android 连接与持久化
+
+          游戏运行在独立的 Android 设备或模拟器上。使用 Webtop 内的 Konsole 连接已授权设备。
+          无线调试首次配对使用 `adb pair IP:配对端口`，再用 `adb connect IP:连接端口`。
+          在 MXU 刷新设备，选择原生自动战斗。建议游戏画面为横屏 1280 × 720。
+          未包含外置 BBChannel、Wine 或 Android 模拟器。没有映射 USB 或 ADB 端口。
+
+          配置、编队、日志及 ADB 密钥存放在 /config 对应的 desktop 卷中。
+          与之前的 maafgo-webtop 方案使用相同 Compose 项目名和卷名。
+          执行 docker compose down 可保留卷，追加 -v 将删除卷。
+          Actions 仅生成构建产物，没有执行桌面启动或游戏任务。
+          NOTES
+
+      - name: Upload image and offline Compose
+        id: upload
+        uses: actions/upload-artifact@main
+        with:
+          name: maafgo-webtop-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/maafgo-export/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
