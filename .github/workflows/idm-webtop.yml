@@ -87,10 +87,15 @@ jobs:
           export WINEDEBUG=fixme-all
           export XDG_RUNTIME_DIR=/tmp/idm-runtime
           mkdir -m 0700 "$XDG_RUNTIME_DIR"
-          trap 'wineserver -k >/dev/null 2>&1 || true' EXIT
+          # Ubuntu may ship the server only in Wine's private binary directory.
+          server=$(command -v wineserver || dpkg-query -L wine64 wine-common wine |
+            awk '/\/wineserver(64)?$/ && !path {path=$0} END {print path}')
+          [[ -x "$server" ]] || { echo 'Cannot locate the packaged Wine server' >&2; exit 1; }
+          echo "[IDM] Wine server: $server"
+          trap '"$server" -k >/dev/null 2>&1 || true' EXIT
           echo '[IDM] Initializing Wine as abc'
           timeout -k 10s 90s wineboot -i
-          timeout -k 10s 60s wineserver -w
+          timeout -k 10s 60s "$server" -w
           echo '[IDM] Installing the original package with /skipdlgs'
           timeout -k 10s 150s wine /tmp/idman643build20.exe /skipdlgs
           # A successful extractor can hand installation to a child process.
@@ -105,8 +110,8 @@ jobs:
             exit 1
           fi
           # Ask Wine to close any resident tray application and flush this build-only prefix.
-          timeout -k 10s 60s wineboot -e
-          timeout -k 10s 60s wineserver -w
+          timeout -k 10s 60s wineboot -e -f
+          timeout -k 10s 60s "$server" -w
           app=$(idm_path)
           echo "[IDM] Installed executable: $app"
           INSTALL_IDM
