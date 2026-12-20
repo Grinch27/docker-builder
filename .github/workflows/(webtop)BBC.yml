@@ -786,7 +786,8 @@ jobs:
           maint=/opt/bbc-maint/volume.py
           chown "$owner" /config
           chmod 0700 /config
-          test "$(${user[@]}" id -u)" != 0
+          trap 'echo "BBC permission check failed at line $LINENO" >&2' ERR
+          "${user[@]}" python3 -I -c 'import os; assert os.geteuid() != 0'
           "${user[@]}" test -x /opt/bbc-maint
           "${user[@]}" test -r "$maint"
 
