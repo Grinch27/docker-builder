@@ -1,9 +1,13 @@
-# BBchannel 3.62.20250512 · fix1 仅为镜像封装修订号。
+# BBchannel 3.62.20250512 FullPack + 3.95.20261122 UpdatePack。fix1 为 Webtop 封装修订号。
 # 所有修复与部署文件内嵌于本工作流。仅在本次运行的临时目录内生成文件。
-# 手动预检不构建、不上传。artifact 会将含原版应用的镜像提供给仓库读者。
+# main 推送修改本文件时构建但不上传。仅手动选择 artifact 时上传完整镜像。
 name: "(webtop)BBC"
 
 'on':
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/(webtop)BBC.yml'
   workflow_dispatch:
     inputs:
       delivery:
@@ -13,7 +17,7 @@ name: "(webtop)BBC"
         default: preflight
         required: true
 
-run-name: BBC 3.62-fix1 · Wine · KDE Wayland · linux/amd64 · ${{ inputs.delivery }}
+run-name: BBC 3.95-fix1 · Wine · KDE Wayland · linux/amd64 · ${{ github.event_name == 'push' && 'build-only' || inputs.delivery }}
 permissions:
   contents: read
 defaults:
@@ -41,13 +45,14 @@ jobs:
     needs: runner-image
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     env:
-      IMAGE: local/bbc-webtop:3.62-fix1
+      IMAGE: local/bbc-webtop:3.95-fix1
       ARCHIVE: bbc-webtop-linux-amd64.tar.zst
+      UPDATE_PACK: BBchannel3.62.20250512_to_3.95.20261122UpdatePack.tar.xz
     steps:
       - name: Prepare runner
         run: |
           set -euo pipefail
-          for cmd in gh docker python3 sha256sum unzip curl; do command -v "$cmd"; done
+          for cmd in gh docker python3 sha256sum unzip curl tar xz; do command -v "$cmd"; done
           docker buildx version
           docker compose version
           if ! command -v zstd || { ! command -v 7z && ! command -v 7zz; }; then
@@ -358,7 +363,7 @@ jobs:
           COPY --chown=0:0 --chmod=0755 runtime/bbc-adb /custom-services.d/bbc-adb
           COPY --chmod=0644 runtime/bbc*.desktop /usr/share/applications/
           COPY --chmod=0644 runtime/volume.py /opt/bbc-maint/
-          RUN cd /opt/BBchannel && grep -Fq 'this_version = 3.62' updateInfo.txt \
+          RUN cd /opt/BBchannel && grep -aEq 'this_version[[:space:]]*=[[:space:]]*3[.]95([.[:space:]]|$)' updateInfo.txt \
            && test -x /usr/local/bin/bbc && test -s /opt/bbc-maint/volume.py \
            && test "$(stat -c '%u:%g:%a' /custom-services.d)" = 0:0:755 \
            && test "$(stat -c '%u:%g:%a' /custom-services.d/bbc-adb)" = 0:0:755 \
@@ -366,7 +371,7 @@ jobs:
            && /opt/bbc-platform-tools/adb version | grep -F 'Version 37.0.0' \
            && test -s /opt/bbc-focus/focus.py && test -s /opt/bbc-focus/pythonw.exe \
            && test -e /usr/share/applications/bbc32.desktop && test -e /usr/share/applications/bbc.desktop
-          ENV TITLE="BBC Webtop 3.62" BROWSER=xdg-open PIXELFLUX_WAYLAND=true \
+          ENV TITLE="BBC Webtop 3.95" BROWSER=xdg-open PIXELFLUX_WAYLAND=true \
               CUSTOM_PORT=3107 CUSTOM_HTTPS_PORT=3117 SELKIES_ADDR=127.0.0.1
           BBC_DOCKERFILE_EOF
 
@@ -376,12 +381,12 @@ jobs:
           cd "$BBC_WORK/src"
 
           cat > 'deploy/compose.yml' <<'BBC_DEPLOY_COMPOSE_YML_EOF'
-          # BBC 3.62-fix1 · Wine · KDE Wayland · linux/amd64
+          # BBC 3.95-fix1 · Wine · KDE Wayland · linux/amd64
           name: bbc-webtop
 
           services:
             bbc:
-              image: local/bbc-webtop:3.62-fix1
+              image: local/bbc-webtop:3.95-fix1
               platform: linux/amd64
               pull_policy: never
               container_name: bbc_webtop
@@ -539,9 +544,9 @@ jobs:
           cd "$BBC_WORK/src"
 
           cat > 'deploy/INSTALL.md' <<'BBC_DEPLOY_INSTALL_MD_EOF'
-          # BBC Webtop 3.62-fix1 安装与回滚
+          # BBC Webtop 3.95-fix1 安装与回滚
 
-          适用于本候选工作流未来导出的镜像。只使用这份 Artifact 同批附带的 Compose 文件。本机旧的 3.62 部署另有只读挂载，不能混用。
+          镜像内 /opt/BBchannel 为原版 3.62.20250512 叠加 3.95.20261122 更新包后的完整目录。只使用这份 Artifact 同批附带的 Compose 文件。本机旧的 3.62 部署另有只读挂载，不能混用。
 
           ## 1. 准备
 
@@ -625,7 +630,7 @@ jobs:
 
           ## 3. 旧卷和回滚
 
-          已有 /config/BBchannel 时不覆盖任何程序、设置或策略。已有同名桌面快捷方式不改写。新桌面文件使用独立文件名。旧卷有自己的 /config/.local/bin/bbc 或 ~/.local/share/applications/bbc.desktop 时，优先使用显式的 /usr/local/bin/bbc 64 或带 Fix 文件名的桌面入口，避免混用两个助手。原镜像部署用的 ./platform-tools 和 ./usb-services 不再由候选 Compose 挂载，不要把旧覆盖文件和新镜像拼接。镜像内置 ADB 服务，即使只用基础 Compose 也需要空闲的 5037，USB 设备仍需覆盖文件才能访问。
+          更新包仅在构建时覆盖镜像内的应用目录。全新卷首次启动复制 3.95。已有 /config/BBchannel 时不覆盖任何程序、设置或策略，原来安装的 3.62 仍会运行 3.62。请在迁移前冷备份，在独立卷副本上另行安排应用升级，勿删除原卷。已有同名桌面快捷方式不改写。新桌面文件使用独立文件名。旧卷有自己的 /config/.local/bin/bbc 或 ~/.local/share/applications/bbc.desktop 时，优先使用显式的 /usr/local/bin/bbc 64 或带 Fix 文件名的桌面入口，避免混用两个助手。原镜像部署用的 ./platform-tools 和 ./usb-services 不再由候选 Compose 挂载，不要把旧覆盖文件和新镜像拼接。镜像内置 ADB 服务，即使只用基础 Compose 也需要空闲的 5037，USB 设备仍需覆盖文件才能访问。
 
           应用设置需要手动核对时，在“连接 → 固定 ADB 端口”设置 5037 并重开应用。在“连接 → 额外连接参数”选择 Minicap、Use ADB Orientation、Use MAX Touch。不同版本菜单用语可能略有差别。
 
@@ -635,7 +640,7 @@ jobs:
           docker compose -f compose.yml -f compose.usb.yml up -d --pull never --no-build --force-recreate bbc
           ```
 
-          切回旧镜像不会自动还原卷内文件。若需要恢复卷内容，先单独备份当前卷，将冷备份还原至另一个空卷，确认可用后单独安排切换。不要将备份直接解到现用卷。禁止 down -v、删除卷及全局清理。3.62-fix1 只区分镜像封装修订，既有程序目录不会被升级或降级。
+          切回旧镜像不会自动还原卷内文件。若需要恢复卷内容，先单独备份当前卷，将冷备份还原至另一个空卷，确认可用后单独安排切换。不要将备份直接解到现用卷。禁止 down -v、删除卷及全局清理。3.95-fix1 中的 fix1 表示镜像封装修订。已有 /config/BBchannel 不自动升级或降级。
           BBC_DEPLOY_INSTALL_MD_EOF
 
       - name: Embed fixed digests, context preparation and CI checks
@@ -793,7 +798,7 @@ jobs:
           d=json.load(sys.stdin)
           assert set(d['services'])=={'bbc'}
           s=d['services']['bbc']
-          assert s['image']=='local/bbc-webtop:3.62-fix1'
+          assert s['image']=='local/bbc-webtop:3.95-fix1'
           assert s['container_name']=='bbc_webtop' and s['network_mode']=='host' and s['pull_policy']=='never'
           assert not s.get('privileged') and s['restart']=='no' and not s.get('ports')
           assert s['device_cgroup_rules']==['c 189:* rw']
@@ -826,7 +831,7 @@ jobs:
           curl "${opts[@]}" -o python-3.12.10-embed-amd64.zip \
             https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip
 
-      - name: Download original ZIP from the private BBC Release
+      - name: Download FullPack and UpdatePack from the private BBC releases
         env:
           GH_TOKEN: ${{ secrets.WRITEONLY }}
         run: |
@@ -834,8 +839,10 @@ jobs:
           : "${GH_TOKEN:?Need release read access}"
           gh release download artifact-17316590056 --repo Grinch27/BBC \
             --pattern download.zip --dir "$BBC_WORK/base"
+          gh release download artifact-17349728388 --repo Grinch27/BBC \
+            --pattern "$UPDATE_PACK" --dir "$BBC_WORK"
 
-      - name: Extract only two levels and prepare the build context
+      - name: Extract two FullPack layers and verify the clean 3.62 base
         run: |
           set -euo pipefail
           cd "$BBC_WORK/base"
@@ -849,6 +856,31 @@ jobs:
             "$BBC_WORK/inputs" "$BBC_WORK/context" "$BBC_WORK/export"
           rm -r -- "${BBC_WORK:?}/base" "$BBC_WORK/inputs"
 
+      - name: Extract 3.95.20261122 UpdatePack and overlay the application directory
+        run: |
+          set -euo pipefail
+          app="$BBC_WORK/context/BBchannel"
+          stage="$BBC_WORK/update"
+          mkdir "$stage"
+          tar --extract --xz --file="$BBC_WORK/$UPDATE_PACK" --directory="$stage" \
+            --no-same-owner --no-same-permissions
+          unexpected=$(find "$stage" ! -type d ! -type f -print -quit)
+          [[ -z "$unexpected" ]] || { echo 'Unexpected link or special file in UpdatePack' >&2; exit 1; }
+
+          # 支持归档根目录直接存放程序文件，或外面带 BBchannel 等目录。
+          mapfile -d '' -t markers < <(find "$stage" -type f -name updateInfo.txt -print0)
+          if (( ${#markers[@]} != 1 )); then
+            echo 'Cannot identify a unique UpdatePack application root' >&2
+            exit 1
+          fi
+          patch_root=$(dirname -- "${markers[0]}")
+          grep -aEq 'this_version[[:space:]]*=[[:space:]]*3[.]95([.[:space:]]|$)' "$patch_root/updateInfo.txt"
+          cp -a -- "$patch_root/." "$app/"
+          chmod -R a+rX,go-w "$app"
+          for exe in dist/{BBchannel,BBchannel64}/BBchannel.exe; do test -s "$app/$exe"; done
+          rm -r -- "$stage" "$BBC_WORK/$UPDATE_PACK"
+          echo 'BBchannel 3.95.20261122 overlay applied to the Docker build context'
+
       - name: Check temporary volume, scripts and merged Compose
         run: |
           set -euo pipefail
@@ -856,7 +888,7 @@ jobs:
           bash "$BBC_WORK/src/ci/check.sh" "$BBC_WORK/export"
 
       - name: Build once and export zstd parts
-        if: inputs.delivery == 'artifact'
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.delivery == 'artifact')
         run: |
           set -euo pipefail
           cd "$BBC_WORK/export"
@@ -875,10 +907,10 @@ jobs:
           sha256sum -c SHA256SUMS
 
       - name: Upload image and deployment files
-        if: inputs.delivery == 'artifact'
+        if: github.event_name == 'workflow_dispatch' && inputs.delivery == 'artifact'
         uses: actions/upload-artifact@main
         with:
-          name: bbc-webtop-3.62-fix1-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
+          name: bbc-webtop-3.95-fix1-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
           path: |
             ${{ env.BBC_WORK }}/export/bbc-webtop-linux-amd64.tar.zst*
             ${{ env.BBC_WORK }}/export/compose.yml
