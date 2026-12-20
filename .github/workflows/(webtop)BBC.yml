@@ -1,6 +1,6 @@
 # BBchannel 3.62.20250512 FullPack + 3.95.20261122 UpdatePack。fix1 为 Webtop 封装修订号。
 # 所有修复与部署文件内嵌于本工作流。仅在本次运行的临时目录内生成文件。
-# main 推送修改本文件时构建但不上传。仅手动选择 artifact 时上传完整镜像。
+# main 推送修改本文件或手动选择 artifact 时构建并上传 XZ 镜像，保留 3 天。手动 preflight 只预检。
 name: "(webtop)BBC"
 
 'on':
@@ -17,7 +17,7 @@ name: "(webtop)BBC"
         default: preflight
         required: true
 
-run-name: BBC 3.95-fix1 · Wine · KDE Wayland · linux/amd64 · ${{ github.event_name == 'push' && 'build-only' || inputs.delivery }}
+run-name: BBC 3.95-fix1 · Wine · KDE Wayland · linux/amd64 · ${{ github.event_name == 'push' && 'artifact' || inputs.delivery }}
 permissions:
   contents: read
 defaults:
@@ -46,18 +46,18 @@ jobs:
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     env:
       IMAGE: local/bbc-webtop:3.95-fix1
-      ARCHIVE: bbc-webtop-linux-amd64.tar.zst
+      ARCHIVE: bbc-webtop-linux-amd64.tar.xz
       UPDATE_PACK: BBchannel3.62.20250512_to_3.95.20261122UpdatePack.tar.xz
     steps:
       - name: Prepare runner
         run: |
           set -euo pipefail
-          for cmd in gh docker python3 sha256sum unzip curl tar xz; do command -v "$cmd"; done
+          for cmd in gh docker python3 sha256sum unzip curl tar; do command -v "$cmd"; done
           docker buildx version
           docker compose version
-          if ! command -v zstd || { ! command -v 7z && ! command -v 7zz; }; then
+          if ! command -v xz || { ! command -v 7z && ! command -v 7zz; }; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends 7zip zstd
+            sudo apt-get install -y --no-install-recommends 7zip xz-utils
           fi
           work=$(mktemp -d "${RUNNER_TEMP:?}/bbc.XXXXXXXX")
           echo "BBC_WORK=$work" >> "$GITHUB_ENV"
@@ -583,6 +583,8 @@ jobs:
 
           ### 在新包目录内执行
 
+          先将 GitHub Artifact 的外层 ZIP 解压到空目录。镜像为 XZ 压缩的 Docker 归档，多卷时按数字顺序拼接后再解压。宿主需安装 xz-utils。
+
           ```bash
           set -euo pipefail
           umask 077
@@ -597,11 +599,11 @@ jobs:
             (set -C; printf 'PUID=%s\nPGID=%s\nBBC_USER=user\nBBC_PASSWORD=%s\n' \
                 "$(id -u)" "$(id -g)" "$(openssl rand -hex 24)" >.env)
           fi
-          archive=bbc-webtop-linux-amd64.tar.zst
+          archive=bbc-webtop-linux-amd64.tar.xz
           if [[ -f "$archive" ]]; then
-            zstd -dc "$archive" | docker image load
+            xz -dc "$archive" | docker image load
           else
-            cat "$archive".part[0-9][0-9][0-9] | zstd -dc | docker image load
+            cat "$archive".part[0-9][0-9][0-9] | xz -dc | docker image load
           fi
           ```
 
@@ -887,7 +889,7 @@ jobs:
           python3 -B "$BBC_WORK/src/ci/test_volume.py" "$BBC_WORK/context"
           bash "$BBC_WORK/src/ci/check.sh" "$BBC_WORK/export"
 
-      - name: Build once and export zstd parts
+      - name: Build once and export XZ-compressed image parts
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.delivery == 'artifact')
         run: |
           set -euo pipefail
@@ -898,21 +900,21 @@ jobs:
           docker buildx build --builder "$builder" --platform linux/amd64 \
             --pull --progress=plain --tag "$IMAGE" \
             --output type=docker,dest=- "$BBC_WORK/context" \
-            | zstd -T0 -3 -c | split -b 1900M -d -a 3 - "$ARCHIVE.part"
+            | xz -T0 -3 -c | split -b 1900M -d -a 3 - "$ARCHIVE.part"
           parts=("$ARCHIVE".part[0-9][0-9][0-9])
           test -s "${parts[0]}"
-          cat "${parts[@]}" | zstd -t -
+          cat "${parts[@]}" | xz -t -
           if (( ${#parts[@]} == 1 )); then mv "${parts[0]}" "$ARCHIVE"; fi
           sha256sum "$ARCHIVE"* compose.yml compose.usb.yml bbc-usb.sh INSTALL.md >SHA256SUMS
           sha256sum -c SHA256SUMS
 
       - name: Upload image and deployment files
-        if: github.event_name == 'workflow_dispatch' && inputs.delivery == 'artifact'
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.delivery == 'artifact')
         uses: actions/upload-artifact@main
         with:
           name: bbc-webtop-3.95-fix1-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
           path: |
-            ${{ env.BBC_WORK }}/export/bbc-webtop-linux-amd64.tar.zst*
+            ${{ env.BBC_WORK }}/export/bbc-webtop-linux-amd64.tar.xz*
             ${{ env.BBC_WORK }}/export/compose.yml
             ${{ env.BBC_WORK }}/export/compose.usb.yml
             ${{ env.BBC_WORK }}/export/bbc-usb.sh
