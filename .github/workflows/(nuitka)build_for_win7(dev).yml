@@ -2,12 +2,32 @@
 # Upload Onefile executables only to the source repository. Never run them in CI.
 name: Nuitka - build for Win7 (dev)
 
+run-name: ${{ inputs.target && format('Win7 batch {0} / {1}', inputs.batch, inputs.target) || 'Win7 recursive build and release' }}
+
 on:
   push:
     branches: [main]
     paths:
       - '.github/workflows/(nuitka)build_for_win7(dev).yml'
   workflow_dispatch:
+    inputs:
+      batch:
+        description: Parent run ID
+        type: string
+        required: true
+      target:
+        description: Entry number
+        type: string
+        required: true
+      draft:
+        description: Destination draft ID
+        type: string
+        required: true
+      image:
+        description: Hosted Windows runner
+        type: choice
+        options: [windows-2025, windows-2022, windows-latest]
+        required: true
 
 permissions:
   contents: read
@@ -23,14 +43,12 @@ env:
 
 jobs:
   runner-image:
-    name: Resolve runner and enumerate scripts
-    if: ${{ github.event.repository.private == false && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' }}
+    name: Recursively discover, dispatch and publish
+    if: ${{ github.event_name == 'push' && github.event.repository.private == false && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
-    outputs:
-      RUNNER_IMAGE: ${{ steps.resolve-runner-image.outputs.RUNNER_IMAGE }}
-      revision: ${{ steps.source.outputs.revision }}
-      targets: ${{ steps.source.outputs.targets }}
-      release_id: ${{ steps.source.outputs.release_id }}
+    permissions:
+      actions: write
+      contents: read
     steps:
       - &mask
         name: Mask keywords in every ASCII letter case
@@ -97,9 +115,18 @@ jobs:
           try:
               Path(root).mkdir()
               git("init", "--quiet")
-              ref = "refs/heads/main" if discover else os.environ["SOURCE_REVISION"]
-              if not discover and not re.fullmatch(r"[a-f0-9]{40}", ref):
-                  raise SystemExit("Missing source revision")
+              ref = "refs/heads/main"
+              if not discover:
+                  release_id = int(os.environ["RELEASE_ID"])
+                  request = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/releases/{release_id}",
+                      headers={"Authorization": "Bearer " + token},
+                  )
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      draft = json.load(response)
+                  if not draft["draft"] or not draft["tag_name"].startswith("win7-" + os.environ["BATCH"] + "-"):
+                      raise SystemExit("Batch draft unavailable")
+                  ref = draft["target_commitish"]
               git("fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules",
                   url, ref, env=git_env)
               revision = git("rev-parse", "FETCH_HEAD").decode("ascii").strip()
@@ -114,10 +141,7 @@ jobs:
               entries.sort()
               if not entries:
                   raise SystemExit("No tracked Python scripts found under PATH_TO_NUITKA")
-              if len(entries) > 256:
-                  raise SystemExit("More than 256 entries exceed the GitHub Actions matrix limit")
               if discover:
-                  targets = list(range(1, len(entries) + 1))
                   tag = "win7-" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
                   notes = [f"Source commit: {revision}", "", "Executable | Script", "--- | ---"]
                   for index, name in enumerate(entries, 1):
@@ -132,10 +156,9 @@ jobs:
                   with urllib.request.urlopen(request, timeout=60) as response:
                       release = json.load(response)
                   with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                      print("revision=" + revision, file=output)
-                      print("targets=" + json.dumps(targets), file=output)
+                      print("count=" + str(len(entries)), file=output)
                       print("release_id=" + str(release["id"]), file=output)
-                  print(f"Queued {len(entries)} independent builds")
+                  print(f"Discovered {len(entries)} Python entries recursively")
               else:
                   git("checkout", "--quiet", "--detach", revision)
                   if git("rev-parse", "HEAD").decode("ascii").strip() != ref:
@@ -143,23 +166,127 @@ jobs:
                   entry = entries[int(os.environ["WIN7_TARGET"]) - 1]
                   (temp / "win7-entry.json").write_text(json.dumps(entry), encoding="utf-8")
           except urllib.error.HTTPError as error:
-              raise SystemExit(f"Release draft creation failed: HTTP {error.code}") from None
+              raise SystemExit(f"Release draft access failed: HTTP {error.code}") from None
           except Exception:
               raise SystemExit("Private source or draft preparation failed. Diagnostics suppressed.") from None
+      - name: Start one independent run per entry and follow the builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COUNT: ${{ steps.source.outputs.count }}
+          DRAFT: ${{ steps.source.outputs.release_id }}
+          IMAGE: ${{ steps.resolve-runner-image.outputs.RUNNER_IMAGE }}
+        shell: python3 -u {0}
+        run: |
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          env = os.environ
+          api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/actions"
+          workflow = urllib.parse.quote(env["GITHUB_WORKFLOW_REF"].split("@")[0].split("/")[-1], safe="")
+          headers = {
+              "Authorization": "Bearer " + env["GH_TOKEN"],
+              "X-GitHub-Api-Version": "2026-03-10",
+              "Content-Type": "application/json",
+          }
+          waiting = {}
+          failed = []
+          for number in range(1, int(env["COUNT"]) + 1):
+              inputs = dict(batch=env["GITHUB_RUN_ID"], target=str(number),
+                            draft=env["DRAFT"], image=env["IMAGE"])
+              request = urllib.request.Request(
+                  f"{api}/workflows/{workflow}/dispatches", headers=headers,
+                  data=json.dumps({"ref": "main", "inputs": inputs}).encode(),
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      run_id = json.load(response)["workflow_run_id"]
+              except urllib.error.HTTPError as error:
+                  raise SystemExit(f"Dispatch {number} failed: HTTP {error.code}: {error.read()[:400]}") from None
+              waiting[run_id] = number
+              print(f"Entry {number}: {env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}/actions/runs/{run_id}")
+              time.sleep(1.5)
+
+          while waiting:
+              time.sleep(45)
+              page = 1
+              while waiting:
+                  request = urllib.request.Request(
+                      f"{api}/workflows/{workflow}/runs?event=workflow_dispatch&per_page=100&page={page}",
+                      headers=headers,
+                  )
+                  try:
+                      with urllib.request.urlopen(request, timeout=60) as response:
+                          runs = json.load(response)["workflow_runs"]
+                  except (urllib.error.URLError, TimeoutError) as error:
+                      print(f"Run status temporarily unavailable: {error}")
+                      break
+                  for run in runs:
+                      if run["id"] in waiting and run["status"] == "completed":
+                          number = waiting.pop(run["id"])
+                          print(f"Entry {number}: {run['conclusion']}")
+                          if run["conclusion"] != "success":
+                              failed.append(number)
+                  if len(runs) < 100 or runs[-1]["id"] <= min(waiting, default=0):
+                      break
+                  page += 1
+              print(f"{len(waiting)} outstanding, {len(failed)} failed")
+          if failed:
+              raise SystemExit(f"Draft retained. Failed entries: {sorted(failed)}")
+
+      - name: Publish draft after all uploads succeed
+        env:
+          RELEASE_ID: ${{ steps.source.outputs.release_id }}
+          COUNT: ${{ steps.source.outputs.count }}
+          SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
+          RELEASE_TOKEN: ${{ secrets.WRITEONLY }}
+        shell: python3 -I -S -X utf8 {0}
+        run: |
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          repo = os.environ["SOURCE_REPO"].strip()
+          release = int(os.environ["RELEASE_ID"])
+          url = f"https://api.github.com/repos/{repo}/releases/{release}"
+          headers = {"Authorization": "Bearer " + os.environ["RELEASE_TOKEN"].strip(),
+                     "Content-Type": "application/json"}
+          expected = {f"{i}-win7-x64.exe" for i in range(1, int(os.environ["COUNT"]) + 1)}
+          uploaded = set()
+          try:
+              page = 1
+              while True:
+                  request = urllib.request.Request(f"{url}/assets?per_page=100&page={page}", headers=headers)
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      assets = json.load(response)
+                  uploaded.update(a["name"] for a in assets if a["state"] == "uploaded" and a["size"])
+                  if len(assets) < 100:
+                      break
+                  page += 1
+              if uploaded != expected:
+                  raise SystemExit("Unexpected release asset set. Draft retained.")
+              request = urllib.request.Request(url, method="PATCH", headers=headers,
+                                               data=json.dumps({"draft": False}).encode())
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  if json.load(response)["draft"]:
+                      raise SystemExit("Release remains a draft")
+              print(f"Published {len(expected)} Onefile executables")
+          except urllib.error.HTTPError as error:
+              raise SystemExit(f"Release publication failed: HTTP {error.code}") from None
 
   build:
-    name: Win7 x64 - ${{ matrix.target }}
-    needs: runner-image
-    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    name: Win7 x64 - ${{ inputs.target }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' }}
+    runs-on: ${{ inputs.image == 'windows-2025' && 'windows-2025' || inputs.image == 'windows-2022' && 'windows-2022' || 'windows-latest' }}
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      max-parallel: 4
-      matrix:
-        target: ${{ fromJSON(needs.runner-image.outputs.targets) }}
     env:
-      SOURCE_REVISION: ${{ needs.runner-image.outputs.revision }}
-      WIN7_TARGET: ${{ matrix.target }}
+      WIN7_TARGET: ${{ inputs.target }}
+      BATCH: ${{ inputs.batch }}
+      RELEASE_ID: ${{ inputs.draft }}
     steps:
       - *mask
       - name: Setup Python
@@ -675,7 +802,6 @@ jobs:
           }
       - name: Upload Onefile EXE directly to the destination release draft
         env:
-          RELEASE_ID: ${{ needs.runner-image.outputs.release_id }}
           SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
           RELEASE_TOKEN: ${{ secrets.WRITEONLY }}
         shell: python -I -S -X utf8 {0}
@@ -721,50 +847,3 @@ jobs:
           foreach ($name in @('win7-private-source', 'win7-entry.json', 'win7-private-requirements.txt', 'win7-cli-src', 'win7-cli-dist', 'win7-private-state.json', 'win7-private-build.log', 'win7-v142-env.cmd')) {
             Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP $name) -Recurse -Force -ErrorAction SilentlyContinue
           }
-
-  publish:
-    name: Publish complete Win7 release
-    needs: [runner-image, build]
-    runs-on: ubuntu-latest
-    steps:
-      - *mask
-      - name: Publish draft after all uploads succeed
-        env:
-          RELEASE_ID: ${{ needs.runner-image.outputs.release_id }}
-          TARGETS: ${{ needs.runner-image.outputs.targets }}
-          SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
-          RELEASE_TOKEN: ${{ secrets.WRITEONLY }}
-        shell: python3 -I -S -X utf8 {0}
-        run: |
-          import json
-          import os
-          import urllib.error
-          import urllib.request
-
-          repo = os.environ["SOURCE_REPO"].strip()
-          release = int(os.environ["RELEASE_ID"])
-          url = f"https://api.github.com/repos/{repo}/releases/{release}"
-          headers = {"Authorization": "Bearer " + os.environ["RELEASE_TOKEN"].strip(),
-                     "Content-Type": "application/json"}
-          expected = {f"{i}-win7-x64.exe" for i in json.loads(os.environ["TARGETS"])}
-          uploaded = set()
-          try:
-              page = 1
-              while True:
-                  request = urllib.request.Request(f"{url}/assets?per_page=100&page={page}", headers=headers)
-                  with urllib.request.urlopen(request, timeout=60) as response:
-                      assets = json.load(response)
-                  uploaded.update(a["name"] for a in assets if a["state"] == "uploaded" and a["size"])
-                  if len(assets) < 100:
-                      break
-                  page += 1
-              if uploaded != expected:
-                  raise SystemExit("Unexpected release asset set. Draft retained.")
-              request = urllib.request.Request(url, method="PATCH", headers=headers,
-                                               data=json.dumps({"draft": False}).encode())
-              with urllib.request.urlopen(request, timeout=60) as response:
-                  if json.load(response)["draft"]:
-                      raise SystemExit("Release remains a draft")
-              print(f"Published {len(expected)} Onefile executables")
-          except urllib.error.HTTPError as error:
-              raise SystemExit(f"Release publication failed: HTTP {error.code}") from None
