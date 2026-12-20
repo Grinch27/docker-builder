@@ -74,9 +74,10 @@ jobs:
           os: windows
       - name: Pin source, enumerate entries and create draft
         id: source
-        env: &private-source-env
+        env:
           SOURCE_TOKEN: ${{ secrets.WRITEONLY }}
           SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
+          GH_TOKEN: ${{ github.token }}
         shell: python3 -I -S -X utf8 {0}
         run: &private-source |
           import base64
@@ -86,6 +87,7 @@ jobs:
           import re
           import subprocess
           import urllib.request
+          import urllib.parse
           import urllib.error
 
           repo = os.environ.pop("SOURCE_REPO", "").strip()
@@ -148,15 +150,38 @@ jobs:
                       notes.append(f"{index}-win7-x64.exe | `{name}`")
                   data = dict(tag_name=tag, target_commitish=revision, name="Nuitka Win7 x64 " + tag,
                               body="\n".join(notes), draft=True)
-                  request = urllib.request.Request(
-                      f"https://api.github.com/repos/{repo}/releases",
-                      data=json.dumps(data).encode(),
-                      headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
-                  )
+                  # Resume only the previous failed push for this exact source and entry list.
+                  releases = f"https://api.github.com/repos/{repo}/releases"
+                  headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+                  batch = os.environ["GITHUB_RUN_ID"]
+                  release = None
+                  done = set()
+                  workflow = urllib.parse.quote(os.environ["GITHUB_WORKFLOW_REF"].split("@")[0].split("/")[-1], safe="")
+                  history = (f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/actions/"
+                             f"workflows/{workflow}/runs?event=push&branch=main&per_page=2")
+                  request = urllib.request.Request(history, headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
                   with urllib.request.urlopen(request, timeout=60) as response:
-                      release = json.load(response)
+                      previous = next((run for run in json.load(response)["workflow_runs"]
+                                       if run["id"] < int(batch)), None)
+                  if previous and previous["conclusion"] == "failure":
+                      with urllib.request.urlopen(urllib.request.Request(releases, headers=headers), timeout=60) as response:
+                          release = next((r for r in json.load(response)
+                                          if r["draft"] and r["target_commitish"] == revision
+                                          and r["body"].splitlines() == notes
+                                          and r["tag_name"].startswith("win7-" + str(previous["id"]) + "-")), None)
+                  if release:
+                      batch = release["tag_name"].split("-")[1]
+                      done = {asset["name"] for asset in release["assets"] if asset["state"] == "uploaded"}
+                      print(f"Resuming draft with {len(done)} existing executables")
+                  else:
+                      request = urllib.request.Request(releases, data=json.dumps(data).encode(), headers=headers)
+                      with urllib.request.urlopen(request, timeout=60) as response:
+                          release = json.load(response)
+                  pending = [i for i in range(1, len(entries) + 1) if f"{i}-win7-x64.exe" not in done]
                   with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                       print("count=" + str(len(entries)), file=output)
+                      print("pending=" + json.dumps(pending), file=output)
+                      print("batch=" + batch, file=output)
                       print("release_id=" + str(release["id"]), file=output)
                   print(f"Discovered {len(entries)} Python entries recursively")
               else:
@@ -172,7 +197,8 @@ jobs:
       - name: Start one independent run per entry and follow the builds
         env:
           GH_TOKEN: ${{ github.token }}
-          COUNT: ${{ steps.source.outputs.count }}
+          PENDING: ${{ steps.source.outputs.pending }}
+          BATCH: ${{ steps.source.outputs.batch }}
           DRAFT: ${{ steps.source.outputs.release_id }}
           IMAGE: ${{ steps.resolve-runner-image.outputs.RUNNER_IMAGE }}
         shell: python3 -u {0}
@@ -194,8 +220,8 @@ jobs:
           }
           waiting = {}
           failed = []
-          for number in range(1, int(env["COUNT"]) + 1):
-              inputs = dict(batch=env["GITHUB_RUN_ID"], target=str(number),
+          for number in json.loads(env["PENDING"]):
+              inputs = dict(batch=env["BATCH"], target=str(number),
                             draft=env["DRAFT"], image=env["IMAGE"])
               request = urllib.request.Request(
                   f"{api}/workflows/{workflow}/dispatches", headers=headers,
@@ -282,7 +308,6 @@ jobs:
     name: Win7 x64 - ${{ inputs.target }}
     if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' }}
     runs-on: ${{ inputs.image == 'windows-2025' && 'windows-2025' || inputs.image == 'windows-2022' && 'windows-2022' || 'windows-latest' }}
-    timeout-minutes: 60
     env:
       WIN7_TARGET: ${{ inputs.target }}
       BATCH: ${{ inputs.batch }}
@@ -295,7 +320,9 @@ jobs:
           python-version: "3.8.10"
           architecture: x64
       - name: Fetch pinned private source
-        env: *private-source-env
+        env:
+          SOURCE_TOKEN: ${{ secrets.WRITEONLY }}
+          SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
         shell: python -I -S -X utf8 {0}
         run: *private-source
       - name: Stage tracked CLI sources
