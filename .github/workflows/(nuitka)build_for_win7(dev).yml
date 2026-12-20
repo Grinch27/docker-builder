@@ -1,5 +1,5 @@
 # One pinned source tree, one fresh hosted Windows VM per tracked Python entry.
-# Only encrypted archives go to the destination release.
+# Upload Onefile executables only to the source repository. Never run them in CI.
 name: Nuitka - build for Win7 (dev)
 
 on:
@@ -59,7 +59,6 @@ jobs:
         env: &private-source-env
           SOURCE_TOKEN: ${{ secrets.WRITEONLY }}
           SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
-          HAS_ARCHIVE_SECRET: ${{ secrets.R7_PASSWORDS != '' }}
         shell: python3 -I -S -X utf8 {0}
         run: &private-source |
           import base64
@@ -73,10 +72,10 @@ jobs:
 
           repo = os.environ.pop("SOURCE_REPO", "").strip()
           token = os.environ.pop("SOURCE_TOKEN", "").strip()
-          if not token or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo) or repo.split("/")[1] in (".", ".."):
-              raise SystemExit("Set REPO_TO_NUITKA to owner/repository and configure WRITEONLY")
-          if os.environ["HAS_ARCHIVE_SECRET"].lower() != "true":
-              raise SystemExit("R7_PASSWORDS is missing or unavailable to this run")
+          if not token:
+              raise SystemExit("WRITEONLY is missing or unavailable to this run")
+          if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo) or repo.split("/")[1] in (".", ".."):
+              raise SystemExit("Set REPO_TO_NUITKA to owner/repository")
 
           url = f"https://github.com/{repo}.git"
           auth = base64.b64encode(("x-access-token:" + token).encode()).decode("ascii")
@@ -120,9 +119,9 @@ jobs:
               if discover:
                   targets = list(range(1, len(entries) + 1))
                   tag = "win7-" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
-                  notes = [f"Source commit: {revision}", "", "Archive | Script", "--- | ---"]
+                  notes = [f"Source commit: {revision}", "", "Executable | Script", "--- | ---"]
                   for index, name in enumerate(entries, 1):
-                      notes.append(f"{index}-win7-x64.7z | `{name}`")
+                      notes.append(f"{index}-win7-x64.exe | `{name}`")
                   data = dict(tag_name=tag, target_commitish=revision, name="Nuitka Win7 x64 " + tag,
                               body="\n".join(notes), draft=True)
                   request = urllib.request.Request(
@@ -139,6 +138,8 @@ jobs:
                   print(f"Queued {len(entries)} independent builds")
               else:
                   git("checkout", "--quiet", "--detach", revision)
+                  if git("rev-parse", "HEAD").decode("ascii").strip() != ref:
+                      raise SystemExit("Unexpected source revision")
                   entry = entries[int(os.environ["WIN7_TARGET"]) - 1]
                   (temp / "win7-entry.json").write_text(json.dumps(entry), encoding="utf-8")
           except urllib.error.HTTPError as error:
@@ -280,6 +281,7 @@ jobs:
               staged_entry = stage / relative_entry
               with tokenize.open(str(staged_entry)) as stream:
                   entry_code = stream.read()
+              ast.parse(entry_code, filename=str(relative_entry))
 
               ancestors = [entry.parent]
               while ancestors[-1] != root:
@@ -387,7 +389,7 @@ jobs:
             throw 'MSVC 14.29 toolset missing'
           }
           "WIN7_VS_PATH=$vs" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
-      - name: Compile Win7 CLI and protect private sources
+      - name: Compile Win7 Onefile CLI and verify native modules
         run: |
           $ErrorActionPreference = 'Stop'
           $ProgressPreference = 'SilentlyContinue'
@@ -530,6 +532,9 @@ jobs:
           python -m nuitka @options "./$($env:WIN7_BUILD_ENTRY)"
           if ($LASTEXITCODE -ne 0) { throw 'Nuitka compilation failed' }
 
+          if (-not (Test-Path -LiteralPath (Join-Path $output $env:WIN7_BUILD_NAME) -PathType Leaf)) {
+            throw 'Expected executable missing'
+          }
           $phase = 'R5 source protection'
           @'
           # R5: Nuitka 2.7.7 report / distribution gate for Win7 CLI builds.
@@ -668,73 +673,7 @@ jobs:
           } catch {
               throw "build: FAILED at $phase; private diagnostic output not published"
           }
-      - name: Encrypt delivery with 7-Zip
-        env:
-          R7_PASSWORDS: ${{ secrets.R7_PASSWORDS }}
-        shell: python -I -S -X utf8 {0}
-        run: |
-          import json
-          import os
-          import secrets
-          import subprocess
-          from pathlib import Path
-
-          temp = Path(os.environ["RUNNER_TEMP"])
-          dist = (temp / "win7-cli-dist").resolve()
-          sevenzip = Path(os.environ["ProgramFiles"]) / "7-Zip" / "7z.exe"
-
-
-          def archive_password():
-              try:
-                  passwords = json.loads(os.environ.pop("R7_PASSWORDS", ""))
-              except ValueError:
-                  raise SystemExit("R7_PASSWORDS is unavailable or invalid JSON") from None
-              if not isinstance(passwords, list) or not passwords:
-                  raise SystemExit("R7_PASSWORDS must be a nonempty JSON array")
-              password = passwords[0]
-              if (not isinstance(password, str) or len(password) < 16
-                      or any(ord(c) < 32 or ord(c) == 127 for c in password)):
-                  raise SystemExit("Invalid first archive password in R7_PASSWORDS")
-              return password
-
-
-          def package(password):
-              state = json.loads((temp / "win7-private-state.json").read_text(encoding="utf-8"))
-              source = dist / state["WIN7_BUILD_NAME"]
-              exe = dist / state["WIN7_OUTPUT_NAME"]
-              for path in (source, exe):
-                  if path.resolve().parent != dist or path.suffix.lower() != ".exe" or path.is_symlink():
-                      raise ValueError("Invalid delivery path")
-              if not source.is_file() or not sevenzip.is_file():
-                  raise RuntimeError("Missing executable or 7-Zip")
-              # Restore a Unicode filename only after native verification, inside the encrypted header.
-              if source != exe:
-                  if exe.exists():
-                      raise FileExistsError("Delivery name collision")
-                  source.rename(exe)
-              destination = temp / "win7-encrypted"
-              destination.mkdir()
-              target = os.environ["WIN7_TARGET"]
-              archive = destination / f"{target}-win7-x64.7z"
-
-              def invoke(*args):
-                  return subprocess.run(
-                      [str(sevenzip), *args], cwd=dist, stdin=subprocess.DEVNULL,
-                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                  ).returncode
-
-              if invoke("a", "-t7z", "-mx=0", "-mhe=on", "-p" + password, "-spd",
-                        str(archive), "--", "./" + exe.name) != 0 or not archive.is_file():
-                  raise RuntimeError("Encrypted archive creation failed")
-              if invoke("t", "-p" + password, str(archive)) != 0:
-                  raise RuntimeError("Encrypted archive integrity test failed")
-              if invoke("l", "-p" + secrets.token_hex(32), str(archive)) == 0:
-                  raise RuntimeError("Unprotected archive header")
-          try:
-              package(archive_password())
-          except Exception:
-              raise SystemExit("Encrypted delivery failed. Private diagnostics suppressed.") from None
-      - name: Upload encrypted archive directly to the draft
+      - name: Upload Onefile EXE directly to the destination release draft
         env:
           RELEASE_ID: ${{ needs.runner-image.outputs.release_id }}
           SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
@@ -746,19 +685,29 @@ jobs:
           import os
           from pathlib import Path
 
-          archive = Path(os.environ["RUNNER_TEMP"]) / "win7-encrypted" / (os.environ["WIN7_TARGET"] + "-win7-x64.7z")
+          from urllib.parse import urlencode
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          state = json.loads((temp / "win7-private-state.json").read_text(encoding="utf-8"))
+          dist = (temp / "win7-cli-dist").resolve()
+          exe = dist / state["WIN7_BUILD_NAME"]
+          if exe.resolve().parent != dist or exe.is_symlink() or exe.suffix.lower() != ".exe" or not exe.is_file():
+              raise SystemExit("Missing or invalid Onefile output")
+          # Stable ASCII download names, original Unicode executable names as display labels.
+          asset = os.environ["WIN7_TARGET"] + "-win7-x64.exe"
+          query = urlencode({"name": asset, "label": state["WIN7_OUTPUT_NAME"]})
           repo = os.environ["SOURCE_REPO"].strip()
           release = int(os.environ["RELEASE_ID"])
-          endpoint = f"/repos/{repo}/releases/{release}/assets?name={archive.name}"
+          endpoint = f"/repos/{repo}/releases/{release}/assets?{query}"
           headers = {
               "Authorization": "Bearer " + os.environ["RELEASE_TOKEN"].strip(),
               "User-Agent": "win7-release",
-              "Content-Type": "application/x-7z-compressed",
-              "Content-Length": str(archive.stat().st_size),
+              "Content-Type": "application/octet-stream",
+              "Content-Length": str(exe.stat().st_size),
           }
           conn = http.client.HTTPSConnection("uploads.github.com", timeout=300)
           try:
-              with archive.open("rb") as stream:
+              with exe.open("rb") as stream:
                   conn.request("POST", endpoint, body=stream, headers=headers)
                   response = conn.getresponse()
                   if response.status != 201 or json.load(response)["state"] != "uploaded":
@@ -769,7 +718,7 @@ jobs:
         if: ${{ always() }}
         run: |
           # Best effort within this disposable runner; no external deletion.
-          foreach ($name in @('win7-private-source', 'win7-entry.json', 'win7-private-requirements.txt', 'win7-cli-src', 'win7-cli-dist', 'win7-private-state.json', 'win7-private-build.log', 'win7-v142-env.cmd', 'win7-encrypted')) {
+          foreach ($name in @('win7-private-source', 'win7-entry.json', 'win7-private-requirements.txt', 'win7-cli-src', 'win7-cli-dist', 'win7-private-state.json', 'win7-private-build.log', 'win7-v142-env.cmd')) {
             Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP $name) -Recurse -Force -ErrorAction SilentlyContinue
           }
 
@@ -797,7 +746,7 @@ jobs:
           url = f"https://api.github.com/repos/{repo}/releases/{release}"
           headers = {"Authorization": "Bearer " + os.environ["RELEASE_TOKEN"].strip(),
                      "Content-Type": "application/json"}
-          expected = {f"{i}-win7-x64.7z" for i in json.loads(os.environ["TARGETS"])}
+          expected = {f"{i}-win7-x64.exe" for i in json.loads(os.environ["TARGETS"])}
           uploaded = set()
           try:
               page = 1
@@ -816,6 +765,6 @@ jobs:
               with urllib.request.urlopen(request, timeout=60) as response:
                   if json.load(response)["draft"]:
                       raise SystemExit("Release remains a draft")
-              print(f"Published {len(expected)} encrypted archives")
+              print(f"Published {len(expected)} Onefile executables")
           except urllib.error.HTTPError as error:
               raise SystemExit(f"Release publication failed: HTTP {error.code}") from None
