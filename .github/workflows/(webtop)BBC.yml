@@ -1,4 +1,4 @@
-# BBchannel 3.62.20250512 FullPack + 3.95.20261122 UpdatePack。fix1 为 Webtop 封装修订号。
+# BBchannel 3.62.20250512 FullPack + 3.95.20261122 UpdatePack。fix2 为 Webtop 封装修订号。
 # 所有修复与部署文件内嵌于本工作流。仅在本次运行的临时目录内生成文件。
 # main 推送修改本文件或手动选择 artifact 时构建并上传 XZ 镜像，保留 3 天。手动 preflight 只预检。
 name: "(webtop)BBC"
@@ -17,7 +17,7 @@ name: "(webtop)BBC"
         default: preflight
         required: true
 
-run-name: BBC 3.95-fix1 · Wine · KDE Wayland · linux/amd64 · ${{ github.event_name == 'push' && 'artifact' || inputs.delivery }}
+run-name: BBC 3.95-fix2 · Wine · KDE Wayland · linux/amd64 · ${{ github.event_name == 'push' && 'artifact' || inputs.delivery }}
 permissions:
   contents: read
 defaults:
@@ -45,7 +45,7 @@ jobs:
     needs: runner-image
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     env:
-      IMAGE: local/bbc-webtop:3.95-fix1
+      IMAGE: local/bbc-webtop:3.95-fix2
       ARCHIVE: bbc-webtop-linux-amd64.tar.xz
       UPDATE_PACK: BBchannel3.62.20250512_to_3.95.20261122UpdatePack.tar.xz
     steps:
@@ -252,9 +252,46 @@ jobs:
           import fcntl
           import json
           import os
+          import pwd
+          import stat
           import shutil
           import sys
           import tempfile
+
+
+          def prepare_adb():
+              """Repair only the Android directory and existing regular key files."""
+              account = pwd.getpwnam('abc')
+              uid, gid = account.pw_uid, account.pw_gid
+              flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+              home = os.open('/config', flags)
+              try:
+                  try:
+                      os.mkdir('.android', 0o700, dir_fd=home)
+                  except FileExistsError:
+                      pass
+                  directory = os.open('.android', flags, dir_fd=home)
+              finally:
+                  os.close(home)
+              try:
+                  os.fchown(directory, uid, gid)
+                  os.fchmod(directory, 0o700)
+                  for name in ('adbkey', 'adbkey.pub'):
+                      try:
+                          key = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                        dir_fd=directory)
+                      except FileNotFoundError:
+                          continue
+                      try:
+                          info = os.fstat(key)
+                          if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                              raise RuntimeError('Unsafe ADB key path, refusing to change it')
+                          os.fchown(key, uid, gid)
+                          os.fchmod(key, 0o600)
+                      finally:
+                          os.close(key)
+              finally:
+                  os.close(directory)
 
 
           def require_payload(app):
@@ -294,6 +331,11 @@ jobs:
 
           if __name__ == '__main__':
               os.umask(0o077)
+              if sys.argv[1:] == ['--prepare-adb']:
+                  if os.geteuid() != 0:
+                      raise RuntimeError('Preparing ADB permissions requires container root')
+                  prepare_adb()
+                  sys.exit(0)
               if os.geteuid()==0:
                   raise RuntimeError('Run as abc')
               home = Path('/config')
@@ -309,6 +351,7 @@ jobs:
           cat > 'runtime/40-bbc.sh' <<'BBC_RUNTIME_40_BBC_SH_EOF'
           #!/usr/bin/with-contenv bash
           set -euo pipefail
+          /usr/bin/python3 -I /opt/bbc-maint/volume.py --prepare-adb
           # Do not recursively change an existing home. Never follow a cache symlink.
           if [[ ! -L /config/.cache ]]; then
             if [[ ! -e /config/.cache ]]; then
@@ -319,9 +362,7 @@ jobs:
           fi
           exec s6-setuidgid abc env HOME=/config USER=abc XDG_CONFIG_HOME=/config/.config /bin/bash -eu <<'INIT'
           umask 077
-          if [[ ! -e "$HOME/.android" && ! -L "$HOME/.android" ]]; then
-            mkdir -m 0700 "$HOME/.android"
-          fi
+          test -w "$HOME/.android" && test -x "$HOME/.android" || exit 1
           /usr/bin/python3 -I /opt/bbc-maint/volume.py
           if [[ ! -f "$HOME/.config/user-dirs.dirs" ]]; then xdg-user-dirs-update; fi
           desktop=$(xdg-user-dir DESKTOP)
@@ -341,6 +382,7 @@ jobs:
           #!/usr/bin/with-contenv bash
           set -euo pipefail
           umask 077
+          /usr/bin/python3 -I /opt/bbc-maint/volume.py --prepare-adb
           exec s6-setuidgid abc env HOME=/config USER=abc \
             /opt/bbc-platform-tools/adb -L tcp:localhost:5037 server nodaemon
           BBC_RUNTIME_BBC_ADB_EOF
@@ -354,25 +396,31 @@ jobs:
               wine wine64 wine32:i386 fonts-wine fonts-noto-cjk xdg-user-dirs \
               libgl1:i386 libgnutls30t64:i386 python3 util-linux libusb-1.0-0 \
            && rm -rf /var/lib/apt/lists/* \
-           && install -d -o root -g root -m 0755 /custom-cont-init.d /custom-services.d
+           && install -d -o root -g root -m 0755 /custom-cont-init.d /custom-services.d /opt/bbc-maint
           COPY --chown=0:0 BBchannel/ /opt/BBchannel/
           COPY --chown=0:0 focus/ /opt/bbc-focus/
           COPY --chown=0:0 platform-tools/ /opt/bbc-platform-tools/
           COPY --chmod=0755 runtime/bbc /usr/local/bin/bbc
           COPY --chown=0:0 --chmod=0755 runtime/40-bbc.sh /custom-cont-init.d/40-bbc.sh
           COPY --chown=0:0 --chmod=0755 runtime/bbc-adb /custom-services.d/bbc-adb
-          COPY --chmod=0644 runtime/bbc*.desktop /usr/share/applications/
-          COPY --chmod=0644 runtime/volume.py /opt/bbc-maint/
+          COPY --chown=0:0 --chmod=0644 runtime/bbc.desktop /usr/share/applications/bbc.desktop
+          COPY --chown=0:0 --chmod=0644 runtime/bbc32.desktop /usr/share/applications/bbc32.desktop
+          COPY --chown=0:0 --chmod=0644 runtime/volume.py /opt/bbc-maint/volume.py
           RUN cd /opt/BBchannel && grep -aEq 'this_version[[:space:]]*=[[:space:]]*3[.]95([.[:space:]]|$)' updateInfo.txt \
            && test -x /usr/local/bin/bbc && test -s /opt/bbc-maint/volume.py \
            && test "$(stat -c '%u:%g:%a' /custom-services.d)" = 0:0:755 \
            && test "$(stat -c '%u:%g:%a' /custom-services.d/bbc-adb)" = 0:0:755 \
            && test "$(stat -c '%u:%g:%a' /custom-cont-init.d/40-bbc.sh)" = 0:0:755 \
-           && /opt/bbc-platform-tools/adb version | grep -F 'Version 37.0.0' \
+           && test "$(stat -c '%u:%g:%a' /opt/bbc-maint)" = 0:0:755 \
+           && test "$(stat -c '%u:%g:%a' /opt/bbc-maint/volume.py)" = 0:0:644 \
            && test -s /opt/bbc-focus/focus.py && test -s /opt/bbc-focus/pythonw.exe \
            && test -e /usr/share/applications/bbc32.desktop && test -e /usr/share/applications/bbc.desktop
           ENV TITLE="BBC Webtop 3.95" BROWSER=xdg-open PIXELFLUX_WAYLAND=true \
               CUSTOM_PORT=3107 CUSTOM_HTTPS_PORT=3117 SELKIES_ADDR=127.0.0.1
+          RUN --network=none \
+              --mount=type=bind,source=empty-home,target=/config,rw \
+              --mount=type=bind,source=permissions.sh,target=/tmp/bbc-permissions.sh \
+              /bin/bash /tmp/bbc-permissions.sh
           BBC_DOCKERFILE_EOF
 
       - name: Embed host network Compose and USB startup script
@@ -381,12 +429,12 @@ jobs:
           cd "$BBC_WORK/src"
 
           cat > 'deploy/compose.yml' <<'BBC_DEPLOY_COMPOSE_YML_EOF'
-          # BBC 3.95-fix1 · Wine · KDE Wayland · linux/amd64
+          # BBC 3.95-fix2 · Wine · KDE Wayland · linux/amd64
           name: bbc-webtop
 
           services:
             bbc:
-              image: local/bbc-webtop:3.95-fix1
+              image: local/bbc-webtop:3.95-fix2
               platform: linux/amd64
               pull_policy: never
               container_name: bbc_webtop
@@ -544,9 +592,15 @@ jobs:
           cd "$BBC_WORK/src"
 
           cat > 'deploy/INSTALL.md' <<'BBC_DEPLOY_INSTALL_MD_EOF'
-          # BBC Webtop 3.95-fix1 安装与回滚
+          # BBC Webtop 3.95-fix2 安装与回滚
 
           镜像内 /opt/BBchannel 为原版 3.62.20250512 叠加 3.95.20261122 更新包后的完整目录。只使用这份 Artifact 同批附带的 Compose 文件。本机旧的 3.62 部署另有只读挂载，不能混用。
+
+          ## 从 3.95-fix1 切换
+
+          旧容器若已停止，保持停止直到备份完成。将本包解到新目录，保留原 .env、镜像与 bbc_webtop_config 卷。不要手工创建空的 /config/BBchannel。用本包的 bash bbc-usb.sh up 使 Compose 根据新标签重建，不能只启动已停止的旧容器。
+
+          fix2 在启动时按 abc 的有效 UID/GID 修复 /config/.android 的属主和 0700 权限。已有的常规 adbkey 与 adbkey.pub 仅校正权限，绝不在构建中放入真实密钥。发现链接、异常目录或残缺的 BBchannel 目录时先保留并排查，禁止清空原卷。若原目录缺失则由镜像初始化。找不到旧密钥时，新 ADB 身份可能需要重新获得手机授权。
 
           ## 1. 准备
 
@@ -568,7 +622,7 @@ jobs:
           test -f compose.yml && test -f compose.usb.yml && test -f .env || exit 1
           backup=$(mktemp -d "$HOME/bbc-backup.XXXXXXXX")
           [[ $(realpath "$backup") != "$(pwd -P)"/* ]] || { echo 'Choose a backup location outside the project.' >&2; exit 1; }
-          docker stop bbc_webtop
+          if [[ $(docker inspect -f '{{.State.Running}}' bbc_webtop) == true ]]; then docker stop bbc_webtop; fi
           printf '%s\n' "$old_image" > "$backup/image-id"
           docker image tag "$old_image" "local/bbc-webtop:rollback-${backup##*.}"
           cp -a -- . "$backup/deployment"
@@ -642,7 +696,7 @@ jobs:
           docker compose -f compose.yml -f compose.usb.yml up -d --pull never --no-build --force-recreate bbc
           ```
 
-          切回旧镜像不会自动还原卷内文件。若需要恢复卷内容，先单独备份当前卷，将冷备份还原至另一个空卷，确认可用后单独安排切换。不要将备份直接解到现用卷。禁止 down -v、删除卷及全局清理。3.95-fix1 中的 fix1 表示镜像封装修订。已有 /config/BBchannel 不自动升级或降级。
+          切回旧镜像不会自动还原卷内文件。若需要恢复卷内容，先单独备份当前卷，将冷备份还原至另一个空卷，确认可用后单独安排切换。不要将备份直接解到现用卷。禁止 down -v、删除卷及全局清理。3.95-fix2 中的 fix2 表示镜像封装修订。已有 /config/BBchannel 不自动升级或降级。
           BBC_DEPLOY_INSTALL_MD_EOF
 
       - name: Embed fixed digests, context preparation and CI checks
@@ -706,7 +760,8 @@ jobs:
           (cd "$context/focus"; sha256sum -c "$here/ci/focus.sha256")
           unzip -q "$assets/platform-tools-37.0.0-linux.zip" 'platform-tools/*' -d "$context"
           (cd "$context/platform-tools"; echo '00108217733707a40debfc92c86d4232fd6e68870be5966515d74c071193ea90  adb' |sha256sum -c -)
-          mkdir "$context/runtime"
+          mkdir "$context/runtime" "$context/empty-home"
+          install -m 0644 "$here/ci/permissions.sh" "$context/permissions.sh"
           install -m 0644 "$here/Dockerfile" "$context/"
           install -m 0755 "$here"/runtime/{bbc,bbc-adb,40-bbc.sh} "$context/runtime/"
           install -m 0644 "$here"/runtime/{volume.py,bbc.desktop,bbc32.desktop} "$context/runtime/"
@@ -716,6 +771,58 @@ jobs:
           install -m 0755 "$here/deploy/bbc-usb.sh" "$out/"
           echo 'Original 3.62 payload, both launchers, Python and ADB verified'
           BBC_CI_PREPARE_SH_EOF
+
+          cat > 'ci/permissions.sh' <<'BBC_CI_PERMISSIONS_EOF'
+          #!/usr/bin/env bash
+          # BuildKit discards this writable /config mount. No network, devices or GUI.
+          set -euo pipefail
+          umask 077
+          export PATH="/command:/package/admin/s6/command:$PATH"
+          export HOME=/config XDG_CONFIG_HOME=/config/.config LANG=C.UTF-8 LC_ALL=C.UTF-8
+          owner="$(id -u abc):$(id -g abc)"
+          user=(s6-setuidgid abc env HOME=/config USER=abc XDG_CONFIG_HOME=/config/.config)
+          adb=/opt/bbc-platform-tools/adb
+          init=/custom-cont-init.d/40-bbc.sh
+          maint=/opt/bbc-maint/volume.py
+          chown "$owner" /config
+          chmod 0700 /config
+          test "$(${user[@]}" id -u)" != 0
+          "${user[@]}" test -x /opt/bbc-maint
+          "${user[@]}" test -r "$maint"
+
+          # Exercise both an absent Android home and the exact root-owned directory from fix1.
+          python3 -I "$maint" --prepare-adb
+          test "$(stat -c '%u:%g:%a' /config/.android)" = "$owner:700"
+          chown 0:0 /config/.android
+          chmod 0750 /config/.android
+          bash "$init"
+          test "$(stat -c '%u:%g:%a' /config/.android)" = "$owner:700"
+          "${user[@]}" python3 -I "$maint" --check
+          "${user[@]}" test -w /config/BBchannel/UIsettings.json
+          "${user[@]}" test -w /config/.cache
+          desktop=$("${user[@]}" xdg-user-dir DESKTOP)
+          for bits in 64 32; do
+            path="$desktop/BBchannel-Fix-$bits.desktop"
+            "${user[@]}" test -x "$path"
+            "${user[@]}" grep -Fxq "Exec=/usr/local/bin/bbc $bits" "$path"
+          done
+          echo 'PASS: abc initialized BBchannel and both XDG desktop launchers'
+
+          "${user[@]}" "$adb" version | grep -F 'Version 37.0.0'
+          key=/config/.android/adbkey
+          "${user[@]}" "$adb" keygen "$key" >/dev/null 2>&1
+          test -s "$key" && test -s "$key.pub" || exit 1
+          before=$(sha256sum "$key" "$key.pub" /config/BBchannel/UIsettings.json)
+          chown 0:0 "$key" "$key.pub"
+          chmod 0640 "$key" "$key.pub"
+          bash "$init"
+          test "$before" = "$(sha256sum "$key" "$key.pub" /config/BBchannel/UIsettings.json)"
+          for file in "$key" "$key.pub"; do
+            test "$(stat -c '%u:%g:%a' "$file")" = "$owner:600"
+            "${user[@]}" test -r "$file"
+          done
+          echo 'PASS: abc generated temporary ADB keys and second initialization preserved keys and settings'
+          BBC_CI_PERMISSIONS_EOF
 
           cat > 'ci/test_volume.py' <<'BBC_CI_TEST_VOLUME_PY_EOF'
           """Usage: python3 -B ci/test_volume.py <prepared-context>. No running volume is modified."""
@@ -781,7 +888,7 @@ jobs:
           set -euo pipefail
           here=$(cd "$(dirname "$0")/.." && pwd)
           out=$(realpath "${1:?export dir}")
-          for f in "$here"/runtime/{bbc,bbc-adb,40-bbc.sh} "$here"/ci/{prepare,check}.sh "$out"/bbc-usb.sh; do bash -n "$f"; done
+          for f in "$here"/runtime/{bbc,bbc-adb,40-bbc.sh} "$here"/ci/{prepare,check,permissions}.sh "$out"/bbc-usb.sh; do bash -n "$f"; done
           python3 -B - "$here" <<'PY'
           import pathlib, sys
           for folder in ('runtime', 'ci'):
@@ -800,7 +907,7 @@ jobs:
           d=json.load(sys.stdin)
           assert set(d['services'])=={'bbc'}
           s=d['services']['bbc']
-          assert s['image']=='local/bbc-webtop:3.95-fix1'
+          assert s['image']=='local/bbc-webtop:3.95-fix2'
           assert s['container_name']=='bbc_webtop' and s['network_mode']=='host' and s['pull_policy']=='never'
           assert not s.get('privileged') and s['restart']=='no' and not s.get('ports')
           assert s['device_cgroup_rules']==['c 189:* rw']
@@ -912,7 +1019,7 @@ jobs:
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.delivery == 'artifact')
         uses: actions/upload-artifact@main
         with:
-          name: bbc-webtop-3.95-fix1-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
+          name: bbc-webtop-3.95-fix2-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
           path: |
             ${{ env.BBC_WORK }}/export/bbc-webtop-linux-amd64.tar.xz*
             ${{ env.BBC_WORK }}/export/compose.yml
