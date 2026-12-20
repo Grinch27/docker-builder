@@ -1,10 +1,8 @@
-# Win7 x64 Onefile. Edit strategy.matrix.include to select scripts.
-# Both jobs use the same source commit. Only manual runs deliver encrypted files.
-# Keep the WebDriver external. Do not run the compiled application on the runner.
+# One pinned source tree, one fresh hosted Windows VM per tracked Python entry.
+# Only encrypted archives go to the destination release.
 name: Nuitka - build for Win7 (dev)
 
 on:
-  # Changes to this file on main build all matrix entries.
   push:
     branches: [main]
     paths:
@@ -19,78 +17,134 @@ defaults:
     shell: pwsh
 
 env:
+  PATH_TO_NUITKA: Browser
   PYTHONUTF8: "1"
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
 jobs:
   runner-image:
-    name: ubuntu-latest - runner-image
+    name: Resolve runner and enumerate scripts
     if: ${{ github.event.repository.private == false && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     outputs:
       RUNNER_IMAGE: ${{ steps.resolve-runner-image.outputs.RUNNER_IMAGE }}
       revision: ${{ steps.source.outputs.revision }}
+      targets: ${{ steps.source.outputs.targets }}
+      release_id: ${{ steps.source.outputs.release_id }}
     steps:
+      - &mask
+        name: Mask keywords in every ASCII letter case
+        env:
+          HIDE: ${{ secrets.HIDE }}
+        shell: python -I -S -X utf8 {0}
+        run: |
+          import itertools
+          import os
+          import string
+
+          words = {line.strip() for line in os.environ["HIDE"].splitlines() if line.strip()}
+          if not words:
+              raise SystemExit("HIDE is missing or empty")
+          for word in words:
+              choices = [(c.lower(), c.upper()) if c in string.ascii_letters else (c,) for c in word]
+              for variant in itertools.product(*choices):
+                  print("::add-mask::" + "".join(variant).replace("%", "%25"))
       - name: Resolve runner-image
         id: resolve-runner-image
         uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
         with:
           os: windows
-      - name: Resolve private main once for all matrix jobs
+      - name: Pin source, enumerate entries and create draft
         id: source
         env: &private-source-env
           SOURCE_TOKEN: ${{ secrets.WRITEONLY }}
-          SOURCE_REPO: ${{ secrets.HIDE }}
-          HAS_ARCHIVE_SECRET: ${{ github.event_name != 'workflow_dispatch' || secrets.R7_PASSWORDS != '' }}
+          SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
+          HAS_ARCHIVE_SECRET: ${{ secrets.R7_PASSWORDS != '' }}
         shell: python3 -I -S -X utf8 {0}
         run: &private-source |
           import base64
+          import json
           import os
           from pathlib import Path
           import re
           import subprocess
+          import urllib.request
+          import urllib.error
 
-          owner = os.environ["GITHUB_REPOSITORY_OWNER"]
           repo = os.environ.pop("SOURCE_REPO", "").strip()
           token = os.environ.pop("SOURCE_TOKEN", "").strip()
-          if not token or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo) or repo in (".", ".."):
-              raise SystemExit("Private source configuration unavailable")
+          if not token or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo) or repo.split("/")[1] in (".", ".."):
+              raise SystemExit("Set REPO_TO_NUITKA to owner/repository and configure WRITEONLY")
           if os.environ["HAS_ARCHIVE_SECRET"].lower() != "true":
               raise SystemExit("R7_PASSWORDS is missing or unavailable to this run")
 
-          url = f"https://github.com/{owner}/{repo}.git"
+          url = f"https://github.com/{repo}.git"
           auth = base64.b64encode(("x-access-token:" + token).encode()).decode("ascii")
           git_env = {
               **os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "1",
               "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
               "GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic " + auth,
           }
-
+          temp = Path(os.environ["RUNNER_TEMP"])
+          root = str(temp / "win7-private-source")
+          discover = os.environ["GITHUB_JOB"] == "runner-image"
 
           def git(*args, env=None):
               return subprocess.run(
-                  ["git", *args], check=True, env=env, stdin=subprocess.DEVNULL,
+                  ["git", "-C", root, *args], check=True, env=env, stdin=subprocess.DEVNULL,
                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
               ).stdout
 
-
           try:
-              if os.environ["GITHUB_JOB"] == "runner-image":
-                  ref = git("ls-remote", "--exit-code", url, "refs/heads/main", env=git_env)
-                  revision = ref.split()[0].decode("ascii")
+              Path(root).mkdir()
+              git("init", "--quiet")
+              ref = "refs/heads/main" if discover else os.environ["SOURCE_REVISION"]
+              if not discover and not re.fullmatch(r"[a-f0-9]{40}", ref):
+                  raise SystemExit("Missing source revision")
+              git("fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules",
+                  url, ref, env=git_env)
+              revision = git("rev-parse", "FETCH_HEAD").decode("ascii").strip()
+              folder = os.environ["PATH_TO_NUITKA"].strip("/")
+              tree = git("ls-tree", "-rz", revision, "--", folder + "/")
+              entries = []
+              for record in tree.split(b"\0"):
+                  if record.startswith((b"100644 ", b"100755 ")):
+                      name = record.split(b"\t", 1)[1].decode("utf-8")
+                      if name.lower().endswith(".py"):
+                          entries.append(name)
+              entries.sort()
+              if not entries:
+                  raise SystemExit("No tracked Python scripts found under PATH_TO_NUITKA")
+              if len(entries) > 256:
+                  raise SystemExit("More than 256 entries exceed the GitHub Actions matrix limit")
+              if discover:
+                  targets = list(range(1, len(entries) + 1))
+                  tag = "win7-" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
+                  notes = [f"Source commit: {revision}", "", "Archive | Script", "--- | ---"]
+                  for index, name in enumerate(entries, 1):
+                      notes.append(f"{index}-win7-x64.7z | `{name}`")
+                  data = dict(tag_name=tag, target_commitish=revision, name="Nuitka Win7 x64 " + tag,
+                              body="\n".join(notes), draft=True)
+                  request = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/releases",
+                      data=json.dumps(data).encode(),
+                      headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+                  )
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      release = json.load(response)
                   with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                       print("revision=" + revision, file=output)
+                      print("targets=" + json.dumps(targets), file=output)
+                      print("release_id=" + str(release["id"]), file=output)
+                  print(f"Queued {len(entries)} independent builds")
               else:
-                  revision = os.environ["SOURCE_REVISION"]
-                  if not re.fullmatch(r"[a-f0-9]{40}", revision):
-                      raise SystemExit("Missing source revision")
-                  root = str(Path(os.environ["RUNNER_TEMP"]) / "win7-private-source")
-                  git("init", "--quiet", root)
-                  git("-C", root, "fetch", "--quiet", "--depth=1", "--no-tags",
-                      "--no-recurse-submodules", url, revision, env=git_env)
-                  git("-C", root, "checkout", "--quiet", "--detach", revision)
+                  git("checkout", "--quiet", "--detach", revision)
+                  entry = entries[int(os.environ["WIN7_TARGET"]) - 1]
+                  (temp / "win7-entry.json").write_text(json.dumps(entry), encoding="utf-8")
+          except urllib.error.HTTPError as error:
+              raise SystemExit(f"Release draft creation failed: HTTP {error.code}") from None
           except Exception:
-              raise SystemExit("Private source retrieval failed. Private diagnostics suppressed.") from None
+              raise SystemExit("Private source or draft preparation failed. Diagnostics suppressed.") from None
 
   build:
     name: Win7 x64 - ${{ matrix.target }}
@@ -101,16 +155,12 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        include:
-          - target: keepalive
-            entry_script: 'Browser/_dev-keepalive.py'
-          - target: new-tab
-            entry_script: 'Browser/_dev-新标签页.py'
+        target: ${{ fromJSON(needs.runner-image.outputs.targets) }}
     env:
       SOURCE_REVISION: ${{ needs.runner-image.outputs.revision }}
       WIN7_TARGET: ${{ matrix.target }}
-      WIN7_ENTRY_SCRIPT: ${{ matrix.entry_script }}
     steps:
+      - *mask
       - name: Setup Python
         uses: actions/setup-python@main
         with:
@@ -134,11 +184,11 @@ jobs:
           temp = Path(os.environ["RUNNER_TEMP"])
           root = (temp / "win7-private-source").resolve()
           stage = temp / "win7-cli-src"
-          keepalive = PureWindowsPath("Browser/_dev-keepalive.py")
+          keepalive = PureWindowsPath(os.environ["PATH_TO_NUITKA"]) / "_dev-keepalive.py"
 
 
           def select_entry(tracked):
-              requested = PureWindowsPath(os.environ["WIN7_ENTRY_SCRIPT"])
+              requested = PureWindowsPath(json.loads((temp / "win7-entry.json").read_text(encoding="utf-8")))
               if (requested.anchor or ".." in requested.parts or ":" in str(requested)
                       or requested.suffix.lower() != ".py" or requested.is_reserved()):
                   raise SystemExit("Expected a repository-relative Python entry")
@@ -291,10 +341,10 @@ jobs:
               build_name = output_name
               # Win7 build compatibility: avoid MSVC v142 response-file encoding failures.
               # Preserve the source directory and the original entry for requirements and provenance.
-              if not relative_entry.as_posix().isascii() or not output_name.isascii():
-                  if not relative_entry.parent.as_posix().isascii():
-                      raise SystemExit("MSVC v142 requires an ASCII entry directory")
-                  build_entry = relative_entry.with_name("win7_entry.py")
+              if (not relative_entry.as_posix().isascii() or not output_name.isascii()
+                      or relative_entry.name.lower() in ("__init__.py", "__main__.py")):
+                  parent = relative_entry.parent if relative_entry.parent.as_posix().isascii() else Path(".")
+                  build_entry = parent / "win7_entry.py"
                   build_name = "win7_entry.exe"
                   if (stage / build_entry).exists():
                       raise FileExistsError("ASCII build entry already exists")
@@ -455,7 +505,7 @@ jobs:
           from pathlib import Path
 
           stage = Path(os.environ["RUNNER_TEMP"]) / "win7-cli-src"
-          paths = [stage / "RuntimeManager.py", stage / "Browser" / "RuntimeManager.py"]
+          paths = [stage / "RuntimeManager.py", stage / os.environ["PATH_TO_NUITKA"] / "RuntimeManager.py"]
           original = paths[0].read_bytes()
           if paths[1].read_bytes() != original:
               raise RuntimeError("RuntimeManager copies differ")
@@ -517,7 +567,7 @@ jobs:
               if not below(original, stage) or not below(entry, stage):
                   raise RuntimeError("Entry outside staged sources")
               if original != entry:
-                  if original.parent != entry.parent or original.read_bytes() != entry.read_bytes():
+                  if entry.parent not in (original.parent, stage) or original.read_bytes() != entry.read_bytes():
                       raise RuntimeError("ASCII build entry does not match staged original")
                   print("ASCII build entry provenance: PASS")
               report_path = output / "compilation-report.xml"
@@ -563,7 +613,7 @@ jobs:
                   if source == entry and kind == "PythonMainModule":
                       found_entry = True
                   if (module.get("name") == "RuntimeManager"
-                          and source in (stage / "RuntimeManager.py", stage / "Browser" / "RuntimeManager.py")):
+                          and source in (stage / "RuntimeManager.py", stage / os.environ["PATH_TO_NUITKA"] / "RuntimeManager.py")):
                       found_runtime = True
               if os.environ["WIN7_PROFILE"] == "keepalive" and not found_runtime:
                   raise RuntimeError("Native RuntimeManager missing from compilation report")
@@ -619,8 +669,6 @@ jobs:
               throw "build: FAILED at $phase; private diagnostic output not published"
           }
       - name: Encrypt delivery with 7-Zip
-        if: ${{ github.event_name == 'workflow_dispatch' }}
-        id: delivery
         env:
           R7_PASSWORDS: ${{ secrets.R7_PASSWORDS }}
         shell: python -I -S -X utf8 {0}
@@ -682,27 +730,92 @@ jobs:
                   raise RuntimeError("Encrypted archive integrity test failed")
               if invoke("l", "-p" + secrets.token_hex(32), str(archive)) == 0:
                   raise RuntimeError("Unprotected archive header")
-              # Only the public archive basename is exported. No source or executable path.
-              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                  output.write(f"archive={archive.name}\n")
-
-
           try:
               package(archive_password())
           except Exception:
               raise SystemExit("Encrypted delivery failed. Private diagnostics suppressed.") from None
-      - name: Upload only the encrypted 7z
-        if: ${{ github.event_name == 'workflow_dispatch' }}
-        uses: actions/upload-artifact@main
-        with:
-          path: ${{ runner.temp }}/win7-encrypted/${{ steps.delivery.outputs.archive }}
-          archive: false
-          retention-days: 1
-          if-no-files-found: error
+      - name: Upload encrypted archive directly to the draft
+        env:
+          RELEASE_ID: ${{ needs.runner-image.outputs.release_id }}
+          SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
+          RELEASE_TOKEN: ${{ secrets.WRITEONLY }}
+        shell: python -I -S -X utf8 {0}
+        run: |
+          import http.client
+          import json
+          import os
+          from pathlib import Path
+
+          archive = Path(os.environ["RUNNER_TEMP"]) / "win7-encrypted" / (os.environ["WIN7_TARGET"] + "-win7-x64.7z")
+          repo = os.environ["SOURCE_REPO"].strip()
+          release = int(os.environ["RELEASE_ID"])
+          endpoint = f"/repos/{repo}/releases/{release}/assets?name={archive.name}"
+          headers = {
+              "Authorization": "Bearer " + os.environ["RELEASE_TOKEN"].strip(),
+              "User-Agent": "win7-release",
+              "Content-Type": "application/x-7z-compressed",
+              "Content-Length": str(archive.stat().st_size),
+          }
+          conn = http.client.HTTPSConnection("uploads.github.com", timeout=300)
+          try:
+              with archive.open("rb") as stream:
+                  conn.request("POST", endpoint, body=stream, headers=headers)
+                  response = conn.getresponse()
+                  if response.status != 201 or json.load(response)["state"] != "uploaded":
+                      raise SystemExit(f"Release asset upload failed: HTTP {response.status}")
+          finally:
+              conn.close()
       - name: Remove private runner temporary files
         if: ${{ always() }}
         run: |
           # Best effort within this disposable runner; no external deletion.
-          foreach ($name in @('win7-private-source', 'win7-private-requirements.txt', 'win7-cli-src', 'win7-cli-dist', 'win7-private-state.json', 'win7-private-build.log', 'win7-v142-env.cmd', 'win7-encrypted')) {
+          foreach ($name in @('win7-private-source', 'win7-entry.json', 'win7-private-requirements.txt', 'win7-cli-src', 'win7-cli-dist', 'win7-private-state.json', 'win7-private-build.log', 'win7-v142-env.cmd', 'win7-encrypted')) {
             Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP $name) -Recurse -Force -ErrorAction SilentlyContinue
           }
+
+  publish:
+    name: Publish complete Win7 release
+    needs: [runner-image, build]
+    runs-on: ubuntu-latest
+    steps:
+      - *mask
+      - name: Publish draft after all uploads succeed
+        env:
+          RELEASE_ID: ${{ needs.runner-image.outputs.release_id }}
+          TARGETS: ${{ needs.runner-image.outputs.targets }}
+          SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
+          RELEASE_TOKEN: ${{ secrets.WRITEONLY }}
+        shell: python3 -I -S -X utf8 {0}
+        run: |
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          repo = os.environ["SOURCE_REPO"].strip()
+          release = int(os.environ["RELEASE_ID"])
+          url = f"https://api.github.com/repos/{repo}/releases/{release}"
+          headers = {"Authorization": "Bearer " + os.environ["RELEASE_TOKEN"].strip(),
+                     "Content-Type": "application/json"}
+          expected = {f"{i}-win7-x64.7z" for i in json.loads(os.environ["TARGETS"])}
+          uploaded = set()
+          try:
+              page = 1
+              while True:
+                  request = urllib.request.Request(f"{url}/assets?per_page=100&page={page}", headers=headers)
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      assets = json.load(response)
+                  uploaded.update(a["name"] for a in assets if a["state"] == "uploaded" and a["size"])
+                  if len(assets) < 100:
+                      break
+                  page += 1
+              if uploaded != expected:
+                  raise SystemExit("Unexpected release asset set. Draft retained.")
+              request = urllib.request.Request(url, method="PATCH", headers=headers,
+                                               data=json.dumps({"draft": False}).encode())
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  if json.load(response)["draft"]:
+                      raise SystemExit("Release remains a draft")
+              print(f"Published {len(expected)} encrypted archives")
+          except urllib.error.HTTPError as error:
+              raise SystemExit(f"Release publication failed: HTTP {error.code}") from None
