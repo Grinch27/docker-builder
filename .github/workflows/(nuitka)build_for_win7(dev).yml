@@ -4,11 +4,12 @@
 name: Nuitka - build for Win7 (dev)
 
 on:
-  workflow_dispatch:
+  # Changes to this file on main build all matrix entries.
   push:
     branches: [main]
     paths:
       - '.github/workflows/(nuitka)build_for_win7(dev).yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
