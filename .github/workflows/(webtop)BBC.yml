@@ -1,24 +1,24 @@
-# 从原始 Release 解开两层，保留运行时 ZIP、APK 和 JAR，单次构建离线镜像。
-# CI 不启动桌面或连接设备。Wine 图形界面、ADB、截图与触控需要部署后确认。
-# https://docs.github.com/zh/actions/reference/workflows-and-actions/workflow-syntax
+# BBchannel 3.62.20250512 · fix1 仅为镜像封装修订号。
+# 所有修复与部署文件内嵌于本工作流。仅在本次运行的临时目录内生成文件。
+# 手动预检不构建、不上传。artifact 会将含原版应用的镜像提供给仓库读者。
 name: "(webtop)BBC"
 
 'on':
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/(webtop)BBC.yml'
   workflow_dispatch:
+    inputs:
+      delivery:
+        description: 'preflight 只预检。artifact 将构建并上传含完整应用的镜像，公开仓库读者可下载。'
+        type: choice
+        options: [preflight, artifact]
+        default: preflight
+        required: true
 
-run-name: BBC 3.62 · Wine · KDE Wayland · linux/amd64 · ${{ github.ref_name }}
-
+run-name: BBC 3.62-fix1 · Wine · KDE Wayland · linux/amd64 · ${{ inputs.delivery }}
 permissions:
   contents: read
-
 defaults:
   run:
     shell: bash
-
 env:
   TZ: Etc/UTC
   LANG: C.UTF-8
@@ -41,125 +41,351 @@ jobs:
     needs: runner-image
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     env:
-      IMAGE: local/bbc-webtop:3.62
+      IMAGE: local/bbc-webtop:3.62-fix1
       ARCHIVE: bbc-webtop-linux-amd64.tar.zst
     steps:
-      - name: Download original ZIP from the private BBC Release
-        id: download
-        env:
-          GH_TOKEN: ${{ secrets.WRITEONLY }}
+      - name: Prepare runner
         run: |
           set -euo pipefail
-          gh release download artifact-17316590056 --repo Grinch27/BBC \
-            --pattern download.zip --dir "$RUNNER_TEMP"
+          for cmd in gh docker python3 sha256sum unzip curl; do command -v "$cmd"; done
+          docker buildx version
+          docker compose version
+          if ! command -v zstd || { ! command -v 7z && ! command -v 7zz; }; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends 7zip zstd
+          fi
+          work=$(mktemp -d "${RUNNER_TEMP:?}/bbc.XXXXXXXX")
+          echo "BBC_WORK=$work" >> "$GITHUB_ENV"
+          mkdir -p "$work/inputs" "$work/base" "$work/src"/{ci,runtime,deploy}
 
-      - name: Extract only the artifact and the self-extracting ZIP
-        id: prepare
+      - name: Embed Wine launcher, Tk focus fix and KDE shortcuts
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/bbc-context" "$RUNNER_TEMP/bbc-export"
-          cd "$RUNNER_TEMP"
-          7z x -y download.zip download
-          rm download.zip
-          7z x -y -obbc-context download
-          rm download
-          cd bbc-context/BBchannel
-          chmod -R a+rX .
-          ls -l dist/BBchannel64/BBchannel.exe dist/{BBchannel,BBchannel64}/base_library.zip \
-            apks/{Yosemite,RotationWatcher}.apk \
-            dist/{BBchannel,BBchannel64}/airtest/core/android/static/apks/{Yosemite.apk,maxpresent.jar,rotationwatcher.jar}
+          cd "$BBC_WORK/src"
 
-      - name: Prepare Wine launcher and KDE shortcut
-        id: desktop
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/bbc-context"
-          cat > bbc <<'LAUNCHER'
+          cat > 'runtime/focus.py' <<'BBC_RUNTIME_FOCUS_PY_EOF'
+          """Keep BBchannel64's Tk page, not its non-forwarding root, in the focus path.
+          Only operates inside the current Wine desktop. No input hooks or key handling.
+          """
+          import ctypes as C
+          from ctypes import wintypes as W
+          import sys
+          import time
+
+          user = C.WinDLL('user32', use_last_error=True)
+          kernel = C.WinDLL('kernel32', use_last_error=True)
+          class GUI(C.Structure):
+              _fields_ = [('size', W.DWORD), ('flags', W.DWORD)] + [
+                  (n, W.HWND) for n in ('active','focus','capture','menu','move','caret')
+              ] + [('rc', W.RECT)]
+
+          def api(dll, name, result, *args):
+              f = getattr(dll, name)
+              f.restype, f.argtypes = result, args
+              return f
+
+          H, D, B = W.HWND, W.DWORD, W.BOOL
+          find = api(user, 'FindWindowExW', H, H,H,W.LPCWSTR,W.LPCWSTR)
+          title = api(user, 'GetWindowTextW', C.c_int, H,W.LPWSTR,C.c_int)
+          foreground = api(user, 'GetForegroundWindow', H)
+          visible = api(user, 'IsWindowVisible', B, H)
+          enabled = api(user, 'IsWindowEnabled', B, H)
+          thread = api(user, 'GetWindowThreadProcessId', D, H,C.POINTER(D))
+          gui = api(user, 'GetGUIThreadInfo', B, D,C.POINTER(GUI))
+          rect = api(user, 'GetWindowRect', B, H,C.POINTER(W.RECT))
+          attach = api(user, 'AttachThreadInput', B, D,D,B)
+          getfocus = api(user, 'GetFocus', H)
+          setfocus = api(user, 'SetFocus', H, H)
+          own = api(kernel,'GetCurrentThreadId',D)()
+          mutex = api(kernel,'CreateMutexW',W.HANDLE,W.LPVOID,B,W.LPCWSTR)
+          debug = '--test' in sys.argv
+
+          def windows():
+              h = None
+              while True:
+                  h = find(None, h, 'TkTopLevel', None)
+                  if not h:
+                      return
+                  buf = C.create_unicode_buffer(128)
+                  title(h, buf, len(buf))
+                  if buf.value.startswith('BBchannel64位') and any(v in buf.value for v in ('3.62.', '3.95.')):
+                      yield h
+
+          def pages(parent):
+              h = None
+              while True:
+                  h = find(parent,h,'TkChild',None)
+                  if not h:
+                      return
+                  if visible(h) and enabled(h):
+                      yield h
+
+          def adjust(top):
+              if foreground() != top or not visible(top) or not enabled(top):
+                  return
+              tid = thread(top,None)
+              state = GUI()
+              state.size = C.sizeof(GUI)
+              if not tid or not gui(tid,C.byref(state)) or state.active != top:
+                  return
+              if state.flags or state.capture or state.menu or state.move:
+                  return
+              root = next(pages(top),None)
+              if not root or state.focus != root:
+                  return
+              # The currently selected page fills the main client area. Use its
+              # geometry, not a particular entry position, screen resolution or DPI.
+              r = W.RECT()
+              if not rect(root,C.byref(r)):
+                  return
+              for page in pages(root):
+                  rp = W.RECT()
+                  if not rect(page,C.byref(rp)) or thread(page,None) != tid:
+                      continue
+                  if rp.right-rp.left < (r.right-r.left)*0.85 or rp.bottom-rp.top < (r.bottom-r.top)*0.8:
+                      continue
+                  if not attach(own,tid,True):
+                      return
+                  try:
+                      if foreground()==top and getfocus()==root and visible(page) and enabled(page):
+                          setfocus(page)
+                          if debug:
+                              print('page focus',getfocus()==page,flush=True)
+                  finally:
+                      attach(own,tid,False)
+                  return
+
+          def main():
+              handle = mutex(None,False,'Local\\BBC_64_TkPageFocus')
+              if not handle or C.get_last_error()==183:
+                  return
+              deadline = time.monotonic()+35
+              while time.monotonic()<deadline:
+                  targets = list(windows())
+                  if targets:
+                      deadline = time.monotonic()+2
+                      active = foreground()
+                      if active in targets:
+                          adjust(active)
+                      time.sleep(0.10 if active in targets else 0.45)
+                  else:
+                      time.sleep(0.35)
+
+          if __name__=='__main__':
+              main()
+          BBC_RUNTIME_FOCUS_PY_EOF
+
+          cat > 'runtime/bbc' <<'BBC_RUNTIME_BBC_EOF'
           #!/bin/bash
           set -euo pipefail
-          export WINEPREFIX=/config/.wine-bbc
-          export WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree,mshtml="
+          export HOME=/config WINEPREFIX=/config/.wine-bbc
+          export WINEDLLOVERRIDES='winemenubuilder.exe=d;mscoree,mshtml='
           unset PYTHONHOME PYTHONPATH
+          /usr/bin/python3 -I /opt/bbc-maint/volume.py --check
           cd /config/BBchannel
           case "${1:-}" in
-            debug) exec wine dist/BBchannel64/BBchannel_debug.exe ;;
-            32) exec wine dist/BBchannel/BBchannel.exe ;;
-            *) exec wine dist/BBchannel64/BBchannel.exe ;;
+            32) target=dist/BBchannel/BBchannel.exe ;;
+            debug) target=dist/BBchannel64/BBchannel_debug.exe ;;
+            64|'') target=dist/BBchannel64/BBchannel.exe ;;
+            *) echo 'Usage: bbc [64|32|debug]' >&2; exit 2 ;;
           esac
-          LAUNCHER
+          [[ -s "$target" && ! -L "$target" ]] || { echo 'Check the selected BBchannel executable.' >&2; exit 2; }
+          # Initialize Wine only inside a live graphical session, as abc.
+          umask 077
+          (
+            flock -x 9
+            if [[ ! -f "$WINEPREFIX/.bbc-cjk-v1" ]]; then
+              if [[ ! -e "$WINEPREFIX/user.reg" ]]; then wineboot -i 9>&-; fi
+              key='HKCU\Software\Wine\Fonts\Replacements'
+              for family in SimSun 'Microsoft YaHei' 'Microsoft YaHei UI'; do
+                if ! wine reg query "$key" /v "$family" >/dev/null 2>&1 9>&-; then
+                  wine reg add "$key" /v "$family" /t REG_SZ /d 'Noto Sans CJK SC' /f 9>&-
+                fi
+              done
+              touch "$WINEPREFIX/.bbc-cjk-v1"
+            fi
+          ) 9>/config/.bbc-font.lock
+          if [[ ${1:-} != 32 ]]; then
+            fix=/opt/bbc-focus
+            test -s "$fix/focus.py" && test -s "$fix/pythonw.exe" || exit 3
+            (cd "$fix"; exec env WINEDEBUG=-all wine ./pythonw.exe ./focus.py) </dev/null >/dev/null 2>&1 &
+          fi
+          exec wine "$target"
+          BBC_RUNTIME_BBC_EOF
 
-          cat > bbc.desktop <<'DESKTOP'
+          cat > 'runtime/bbc.desktop' <<'BBC_RUNTIME_BBC_DESKTOP_EOF'
           [Desktop Entry]
           Type=Application
-          Name=BBchannel
-          Exec=/usr/local/bin/bbc
+          Name=BBchannel (64 位 · 输入修复)
+          Exec=/usr/local/bin/bbc 64
           Icon=/opt/BBchannel/BB.ico
           Terminal=false
           StartupNotify=false
           Categories=Utility;
-          DESKTOP
+          BBC_RUNTIME_BBC_DESKTOP_EOF
 
-          cat > 40-bbc.sh <<'INIT'
+          cat > 'runtime/bbc32.desktop' <<'BBC_RUNTIME_BBC32_DESKTOP_EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=BBchannel (32 位备用)
+          Exec=/usr/local/bin/bbc 32
+          Icon=/opt/BBchannel/BB.ico
+          Terminal=false
+          StartupNotify=false
+          Categories=Utility;
+          BBC_RUNTIME_BBC32_DESKTOP_EOF
+
+      - name: Embed volume initialization, native ADB service and Dockerfile
+        run: |
+          set -euo pipefail
+          cd "$BBC_WORK/src"
+
+          cat > 'runtime/volume.py' <<'BBC_RUNTIME_VOLUME_PY_EOF'
+          #!/usr/bin/env python3
+          """Install a private copy only on a fresh volume. Preserve every existing app directory."""
+          from pathlib import Path
+          import fcntl
+          import json
+          import os
+          import shutil
+          import sys
+          import tempfile
+
+
+          def require_payload(app):
+              """Refuse incomplete or redirected launch paths without changing the volume."""
+              if app.is_symlink():
+                  raise RuntimeError('Refusing a linked application directory')
+              for rel in ('UIsettings.json', 'dist/BBchannel64/BBchannel.exe', 'dist/BBchannel/BBchannel.exe'):
+                  path = app
+                  for name in Path(rel).parts:
+                      path = path / name
+                      if path.is_symlink():
+                          raise RuntimeError(f'Linked application path: {rel}. Inspect the volume.')
+                  if not path.is_file() or not path.stat().st_size:
+                      raise RuntimeError(f'Incomplete application: {rel}. Back up and inspect the volume.')
+
+
+          def initialize(home, source):
+              dest = home / 'BBchannel'
+              if dest.is_symlink() or dest.exists():
+                  require_payload(dest)
+                  print('Existing BBchannel preserved. Check ADB port and device options from the GUI.')
+                  return
+              require_payload(source)
+              with tempfile.TemporaryDirectory(dir=home, prefix='.bbc-stage-') as scratch:
+                  tmp = Path(scratch) / 'BBchannel'
+                  shutil.copytree(source, tmp)
+                  for p in [tmp, *tmp.rglob('*')]:
+                      p.chmod(p.stat().st_mode | (0o700 if p.is_dir() else 0o600))
+                  ui = tmp / 'UIsettings.json'
+                  cfg = json.loads(ui.read_text(encoding='utf-8-sig'))
+                  cfg.update(adbport='5037', autoConnect=0, capMethod='Minicap', adbori=1, adbtouch=0, maxtouch=1)
+                  ui.write_text(json.dumps(cfg, indent=4, ensure_ascii=False)+'\n', encoding='utf-8')
+                  if dest.exists() or dest.is_symlink():
+                      raise RuntimeError('Application directory changed during setup')
+                  tmp.rename(dest)
+                  print('Created private BBchannel copy. Auto-connect disabled.')
+
+          if __name__ == '__main__':
+              os.umask(0o077)
+              if os.geteuid()==0:
+                  raise RuntimeError('Run as abc')
+              home = Path('/config')
+              if sys.argv[1:] == ['--check']:
+                  require_payload(home / 'BBchannel')
+                  sys.exit(0)
+              with os.fdopen(os.open(home / '.bbc-volume.lock',
+                                     os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), 'w') as lock:
+                  fcntl.flock(lock,fcntl.LOCK_EX)
+                  initialize(home, Path('/opt/BBchannel'))
+          BBC_RUNTIME_VOLUME_PY_EOF
+
+          cat > 'runtime/40-bbc.sh' <<'BBC_RUNTIME_40_BBC_SH_EOF'
           #!/usr/bin/with-contenv bash
           set -euo pipefail
-          exec s6-setuidgid abc env HOME=/config USER=abc XDG_CONFIG_HOME=/config/.config /bin/bash -eu <<'USER_INIT'
-          umask 077
-          if [[ ! -e /config/BBchannel && ! -L /config/BBchannel ]]; then
-            stage=$(mktemp -d /config/.bbc.XXXXXXXX)
-            trap 'rm -rf -- "$stage"' EXIT
-            cp -a --no-preserve=ownership /opt/BBchannel/. "$stage/"
-            chmod -R u+rwX "$stage"
-            mv -T "$stage" /config/BBchannel
-            trap - EXIT
-          fi
-          if [[ ! -f "$HOME/.config/user-dirs.dirs" ]]; then
-            xdg-user-dirs-update
-          fi
-          desktop=$(xdg-user-dir DESKTOP)
-          if [[ "$desktop" == /config/* ]]; then
-            mkdir -p "$desktop"
-            link="$desktop/BBchannel.desktop"
-            if [[ ! -e "$link" && ! -L "$link" ]]; then
-              install -m 0755 /usr/share/applications/bbc.desktop "$link"
+          # Do not recursively change an existing home. Never follow a cache symlink.
+          if [[ ! -L /config/.cache ]]; then
+            if [[ ! -e /config/.cache ]]; then
+              install -o abc -g abc -d -m 0700 /config/.cache
+            elif [[ -d /config/.cache && $(stat -c %u /config/.cache) == 0 ]]; then
+              chown -h abc:abc /config/.cache
             fi
           fi
-          USER_INIT
+          exec s6-setuidgid abc env HOME=/config USER=abc XDG_CONFIG_HOME=/config/.config /bin/bash -eu <<'INIT'
+          umask 077
+          if [[ ! -e "$HOME/.android" && ! -L "$HOME/.android" ]]; then
+            mkdir -m 0700 "$HOME/.android"
+          fi
+          /usr/bin/python3 -I /opt/bbc-maint/volume.py
+          if [[ ! -f "$HOME/.config/user-dirs.dirs" ]]; then xdg-user-dirs-update; fi
+          desktop=$(xdg-user-dir DESKTOP)
+          if [[ "$desktop" == /config/* && ! -L "$desktop" && $(realpath -m -- "$desktop") == /config/* ]]; then
+            mkdir -p "$desktop"
+            for pair in 'bbc.desktop:BBchannel-Fix-64.desktop' 'bbc32.desktop:BBchannel-Fix-32.desktop'; do
+              target="$desktop/${pair#*:}"
+              if [[ ! -e "$target" && ! -L "$target" ]]; then
+                install -m 0755 "/usr/share/applications/${pair%:*}" "$target"
+              fi
+            done
+          fi
           INIT
+          BBC_RUNTIME_40_BBC_SH_EOF
 
-          cat > Dockerfile <<'DOCKERFILE'
+          cat > 'runtime/bbc-adb' <<'BBC_RUNTIME_BBC_ADB_EOF'
+          #!/usr/bin/with-contenv bash
+          set -euo pipefail
+          umask 077
+          exec s6-setuidgid abc env HOME=/config USER=abc \
+            /opt/bbc-platform-tools/adb -L tcp:localhost:5037 server nodaemon
+          BBC_RUNTIME_BBC_ADB_EOF
+
+          cat > 'Dockerfile' <<'BBC_DOCKERFILE_EOF'
           # syntax=docker/dockerfile:1
           FROM lscr.io/linuxserver/webtop:ubuntu-kde
           ARG DEBIAN_FRONTEND=noninteractive
           RUN dpkg --add-architecture i386 \
-              && apt-get update \
-              && apt-get install -y --no-install-recommends \
-                   wine wine64 wine32:i386 fonts-wine fonts-noto-cjk xdg-user-dirs \
-                   libgl1:i386 libgnutls30t64:i386 \
-              && rm -rf /var/lib/apt/lists/*
-          COPY --chmod=0755 bbc /usr/local/bin/bbc
-          COPY --chmod=0644 bbc.desktop /usr/share/applications/bbc.desktop
-          COPY --chmod=0755 40-bbc.sh /custom-cont-init.d/40-bbc.sh
+           && apt-get update && apt-get install -y --no-install-recommends \
+              wine wine64 wine32:i386 fonts-wine fonts-noto-cjk xdg-user-dirs \
+              libgl1:i386 libgnutls30t64:i386 python3 util-linux libusb-1.0-0 \
+           && rm -rf /var/lib/apt/lists/* \
+           && install -d -o root -g root -m 0755 /custom-cont-init.d /custom-services.d
           COPY --chown=0:0 BBchannel/ /opt/BBchannel/
-          ENV TITLE="BBC Webtop" BROWSER=xdg-open PIXELFLUX_WAYLAND=true \
+          COPY --chown=0:0 focus/ /opt/bbc-focus/
+          COPY --chown=0:0 platform-tools/ /opt/bbc-platform-tools/
+          COPY --chmod=0755 runtime/bbc /usr/local/bin/bbc
+          COPY --chown=0:0 --chmod=0755 runtime/40-bbc.sh /custom-cont-init.d/40-bbc.sh
+          COPY --chown=0:0 --chmod=0755 runtime/bbc-adb /custom-services.d/bbc-adb
+          COPY --chmod=0644 runtime/bbc*.desktop /usr/share/applications/
+          COPY --chmod=0644 runtime/volume.py /opt/bbc-maint/
+          RUN cd /opt/BBchannel && grep -Fq 'this_version = 3.62' updateInfo.txt \
+           && test -x /usr/local/bin/bbc && test -s /opt/bbc-maint/volume.py \
+           && test "$(stat -c '%u:%g:%a' /custom-services.d)" = 0:0:755 \
+           && test "$(stat -c '%u:%g:%a' /custom-services.d/bbc-adb)" = 0:0:755 \
+           && test "$(stat -c '%u:%g:%a' /custom-cont-init.d/40-bbc.sh)" = 0:0:755 \
+           && /opt/bbc-platform-tools/adb version | grep -F 'Version 37.0.0' \
+           && test -s /opt/bbc-focus/focus.py && test -s /opt/bbc-focus/pythonw.exe \
+           && test -e /usr/share/applications/bbc32.desktop && test -e /usr/share/applications/bbc.desktop
+          ENV TITLE="BBC Webtop 3.62" BROWSER=xdg-open PIXELFLUX_WAYLAND=true \
               CUSTOM_PORT=3107 CUSTOM_HTTPS_PORT=3117 SELKIES_ADDR=127.0.0.1
-          DOCKERFILE
+          BBC_DOCKERFILE_EOF
 
-      - name: Prepare host network Compose and installation instructions
-        id: deployment
+      - name: Embed host network Compose and USB startup script
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/bbc-export"
-          cat > compose.yml <<'COMPOSE'
-          # BBC 3.62 · Wine · KDE Wayland · linux/amd64
+          cd "$BBC_WORK/src"
+
+          cat > 'deploy/compose.yml' <<'BBC_DEPLOY_COMPOSE_YML_EOF'
+          # BBC 3.62-fix1 · Wine · KDE Wayland · linux/amd64
           name: bbc-webtop
 
           services:
             bbc:
-              image: local/bbc-webtop:3.62
+              image: local/bbc-webtop:3.62-fix1
               platform: linux/amd64
               pull_policy: never
               container_name: bbc_webtop
-              restart: unless-stopped
+              restart: "no"
               network_mode: host
               privileged: false
               shm_size: 1gb
@@ -242,18 +468,129 @@ jobs:
           volumes:
             config:
               name: bbc_webtop_config
-          COMPOSE
+          BBC_DEPLOY_COMPOSE_YML_EOF
 
-          cat > INSTALL.md <<'INSTRUCTIONS'
-          # BBC 3.62 · Wine · KDE Wayland
+          cat > 'deploy/compose.usb.yml' <<'BBC_DEPLOY_COMPOSE_USB_YML_EOF'
+          # Image provides adb and the service. No host executable mounts.
+          services:
+            bbc:
+              privileged: false
+              # Keep startup manual. USB devices can be renumbered while stopped.
+              restart: "no"
+              device_cgroup_rules:
+                - "c 189:* rw"
+              volumes:
+                - type: bind
+                  source: /dev/bus/usb
+                  target: /dev/bus/usb
+                  read_only: false
+                  bind:
+                    create_host_path: false
+          BBC_DEPLOY_COMPOSE_USB_YML_EOF
 
-          适用于 Linux amd64、Docker Compose、Host 网络以及带 /dev/dri 的宿主机。镜像已内置程序，无需再次下载。请在解压后的 Artifact 目录执行以下命令。
+          cat > 'deploy/bbc-usb.sh' <<'BBC_DEPLOY_BBC_USB_SH_EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd -- "$(dirname -- "$0")"
+          compose=(docker compose -f compose.yml -f compose.usb.yml)
+          ports='( sport = :5037 or sport = :3107 or sport = :3117 or sport = :8207 or sport = :8307 )'
+          case "${1:-}" in
+            list) lsusb; exit ;;
+            stop) "${compose[@]}" stop bbc; exit ;;
+            status) "${compose[@]}" ps -a bbc; ss -lntp "$ports"; exit ;;
+            config|up) ;;
+            *) echo 'Usage: bash bbc-usb.sh {list|config|up|status|stop}' >&2; exit 2 ;;
+          esac
+          [[ -d /dev/bus/usb && ! -L /dev/bus/usb && -d /dev/dri ]] || { echo 'Check USB and DRI directories' >&2; exit 1; }
+          "${compose[@]}" config --quiet
+          if [[ $1 == config ]]; then exit; fi
+          before=$(ss -H -lnt "$ports")
+          if [[ -n "$before" ]]; then echo 'Resolve port conflicts before starting. No process stopped.' >&2; exit 1; fi
+          if docker container inspect bbc_webtop >/dev/null 2>&1; then
+            owner=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}/{{index .Config.Labels "com.docker.compose.service"}}' bbc_webtop)
+            [[ $owner == bbc-webtop/bbc ]] || { echo 'Existing container belongs to another project.' >&2; exit 1; }
+            volume=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/config"}}{{.Name}}{{end}}{{end}}' bbc_webtop)
+            [[ $volume == bbc_webtop_config ]] || { echo 'Unexpected config volume. Check before migration.' >&2; exit 1; }
+            docker volume inspect bbc_webtop_config >/dev/null || exit 1
+          fi
+          "${compose[@]}" up -d --pull never --no-build bbc
+          for ((n=0;n<90;n++)); do
+            if [[ $(docker inspect -f '{{.State.Running}}' bbc_webtop) != true ]]; then break; fi
+            data=$(ss -H -lnt "$ports")
+            if awk 'NF && $4 !~ /^127[.]0[.]0[.]1:/ {bad=1} END{exit !bad}' <<<"$data"; then
+              echo 'Unexpected non-loopback listener, stopping BBC only.' >&2
+              "${compose[@]}" stop bbc
+              exit 1
+            fi
+            if awk '$4=="127.0.0.1:3117" {web=1} $4=="127.0.0.1:5037" {adb=1} END {exit !(web && adb)}' <<<"$data" &&
+               docker top bbc_webtop -eww -o pid,args | grep -F '/opt/bbc-platform-tools/adb -L tcp:localhost:5037 server nodaemon' >/dev/null; then
+              echo 'Loopback ports and native ADB process found. Verify socket owner, devices and GUI separately.'
+              exit 0
+            fi
+            sleep 1
+          done
+          echo 'Readiness timeout. Inspect BBC logs and port owners.' >&2
+          exit 1
+          BBC_DEPLOY_BBC_USB_SH_EOF
+
+      - name: Embed installation, migration and rollback instructions
+        run: |
+          set -euo pipefail
+          cd "$BBC_WORK/src"
+
+          cat > 'deploy/INSTALL.md' <<'BBC_DEPLOY_INSTALL_MD_EOF'
+          # BBC Webtop 3.62-fix1 安装与回滚
+
+          适用于本候选工作流未来导出的镜像。只使用这份 Artifact 同批附带的 Compose 文件。本机旧的 3.62 部署另有只读挂载，不能混用。
+
+          ## 1. 准备
+
+          在可信的单用户 Linux amd64 主机、rootful Docker Engine 和 Compose v2/v5 环境使用。默认要求可映射的 /dev/dri 和 /dev/bus/usb，默认渲染节点 /dev/dri/renderD128。登录凭据单独保管。USB 版本把整条总线暴露给容器，cgroup 放行所有 189 字符设备读写，实际仍受设备权限约束。只连接获授权的手机。Host 网络中同一主机上的进程也能访问 ADB。
+
+          首次部署解压到独立目录。替换旧实例时，先确认同名容器属于 bbc-webtop/bbc，退出应用、停旧容器，再备份卷和原部署目录。两者固定同名并使用同一数据卷，切勿并行启动。保留旧镜像及原 .env。不操作其他项目。
+
+          ### 仅旧实例切换前执行
+
+          先在原部署目录中运行下列命令。使用当前容器对应的本地镜像和只读挂载做冷备份，不启动 Webtop。备份包含密码、ADB 密钥及个人配置，留在本机，切勿上传。确认空间充足并检查备份可读。若卷名、项目或端口归属不符，停下核对。
 
           ```bash
           set -euo pipefail
           umask 077
+          test "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}/{{index .Config.Labels "com.docker.compose.service"}}' bbc_webtop)" = bbc-webtop/bbc
+          test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/config"}}{{.Name}}{{end}}{{end}}' bbc_webtop)" = bbc_webtop_config
+          docker volume inspect bbc_webtop_config >/dev/null
+          old_image=$(docker inspect -f '{{.Image}}' bbc_webtop)
+          test -f compose.yml && test -f compose.usb.yml && test -f .env || exit 1
+          backup=$(mktemp -d "$HOME/bbc-backup.XXXXXXXX")
+          [[ $(realpath "$backup") != "$(pwd -P)"/* ]] || { echo 'Choose a backup location outside the project.' >&2; exit 1; }
+          docker stop bbc_webtop
+          printf '%s\n' "$old_image" > "$backup/image-id"
+          docker image tag "$old_image" "local/bbc-webtop:rollback-${backup##*.}"
+          cp -a -- . "$backup/deployment"
+          docker run --rm --pull never --network none --entrypoint /bin/tar \
+            --mount type=volume,source=bbc_webtop_config,target=/config,readonly,volume-nocopy \
+            "$old_image" --numeric-owner --acls --xattrs -C /config -cpf - . > "$backup/config.tar"
+          tar -tf "$backup/config.tar" >/dev/null
+          printf 'Private backup: %s\n' "$backup"
+          ```
+
+          把原 .env 原样安全复制到空的新部署目录，再使用新包的两份 Compose 和脚本。不要复制旧的 ./platform-tools、./usb-services 或旧覆盖文件。不要只点 Portainer 的启动按钮来切换镜像或挂载，首次用下方 up 让 Compose 重建 BBC，后续才可直接启停。若要隔离测试，先在另一台主机用备份副本，避免复用生产卷。
+
+          ### 在新包目录内执行
+
+          ```bash
+          set -euo pipefail
+          umask 077
+          docker context show
+          docker compose version
+          docker ps -a --filter name=bbc_webtop
+          docker volume ls --filter name=bbc_webtop_config
+          ls -l /dev/dri /dev/bus/usb
+          ss -lntp '( sport = :5037 or sport = :3107 or sport = :3117 or sport = :8207 or sport = :8307 )'
+          sha256sum -c SHA256SUMS
           if [[ ! -e .env && ! -L .env ]]; then
-            printf 'PUID=%s\nPGID=%s\nBBC_USER=user\nBBC_PASSWORD=%s\n' "$(id -u)" "$(id -g)" "$(openssl rand -hex 24)" > .env
+            (set -C; printf 'PUID=%s\nPGID=%s\nBBC_USER=user\nBBC_PASSWORD=%s\n' \
+                "$(id -u)" "$(id -g)" "$(openssl rand -hex 24)" >.env)
           fi
           archive=bbc-webtop-linux-amd64.tar.zst
           if [[ -f "$archive" ]]; then
@@ -261,45 +598,302 @@ jobs:
           else
             cat "$archive".part[0-9][0-9][0-9] | zstd -dc | docker image load
           fi
-          docker compose up -d --no-build --pull never bbc
           ```
 
-          在宿主机打开 https://127.0.0.1:3117/，使用 .env 中的用户和密码登录。默认使用自签名证书。如已有 .env，请保留现有配置并补充 BBC_PASSWORD。无 /dev/dri 的机器需要删除 devices、DRINODE 和 DRI_NODE，改用 SELKIES_USE_CPU: "true|locked"。
+          已有 .env 时确认 PUID、PGID、BBC_PASSWORD 有效，切勿输出密码。渲染节点不同时设置 WEBTOP_RENDER_NODE。新卷只设一套连接参数，固定 ADB 端口为 5037，Minicap 截图，开启 ADB Orientation 和 MAX Touch，关闭自动连接。已有卷里的 UIsettings.json 完整保留。
 
-          1. 首次启动会将 /opt/BBchannel 复制到持久卷中的 /config/BBchannel。桌面与应用菜单均有 BBchannel 入口，双击启动 64 位版。首次打开时 Wine 创建 /config/.wine-bbc，请等待初始化。
-          2. 如需诊断，在 KDE 终端运行 bbc debug。需要 32 位入口时运行 bbc 32。原始 ZIP、APK、JAR 依赖均保留。
-          3. 本镜像不含模拟器。请先启动宿主机上的模拟器并允许 ADB，在程序内选择设备或手动输入端口。首次连接可能向目标设备安装 Yosemite，请仅连接获授权的测试设备。
-          4. 配置卷 bbc_webtop_config 保存可写程序副本、设置和 Wine 前缀。更换镜像不会覆盖已有程序目录。升级前先备份该卷。容器不会自动启动程序或连接 ADB。
+          ## 2. 启动与检查
 
-          CI 只构建并导出镜像。窗口显示、ADB 连接、截图和触控需在部署环境确认。
-          INSTRUCTIONS
+          ```bash
+          bash bbc-usb.sh config
+          bash bbc-usb.sh up
+          bash bbc-usb.sh status
+          docker inspect -f '{{.HostConfig.NetworkMode}} {{.HostConfig.Privileged}} {{json .HostConfig.DeviceCgroupRules}}' bbc_webtop
+          docker top bbc_webtop -eo pid,comm
+          ```
 
-      - name: Build once and export the Docker image
-        id: build_export
+          浏览器访问 https://127.0.0.1:3117/ ，通常使用自签名证书。选择桌面 BBchannel (64 位 · 输入修复)。KDE 终端可直接运行 /usr/local/bin/bbc 64 或 /usr/local/bin/bbc 32。首次启动会在 /config/.wine-bbc 初始化字体映射和 Wine 环境。若已有旧版同名快捷方式，请核对新文件 BBchannel-Fix-64.desktop 和 BBchannel-Fix-32.desktop。原有 /config/.local/bin/bbc 可能优先于镜像的命令。
+
+          脚本只检查两个监听端口和 ADB 进程是否同时出现。超时后检查容器状态，必要时执行 bash bbc-usb.sh stop。用宿主 sudo ss -lntp 'sport = :5037' 和 docker top bbc_webtop -eo pid,uid,comm 对照 PID，确认回环端口确由该容器的 abc 持有。若已被其他程序占用，停止切换，勿关闭其他项目的 ADB。8207、8307 只作预留检查。确认机主授权后才接入手机并运行下列命令。输出只显示状态和连接类型。
+
+          ```bash
+          docker exec -u abc -e HOME=/config bbc_webtop /opt/bbc-platform-tools/adb -H 127.0.0.1 -P 5037 devices -l |
+            awk 'NR>1 && NF>=2 {print "device-" NR-1, $2, ($0 ~ /usb:/ ? "USB" : "check-transport")}'
+          ```
+
+          若 unauthorized，请在手机上核对并授权。无权限先查正确节点的 getfacl 与 udev，检查 abc UID，禁止 chmod 666。仅在用户同意后安装助手或进行截图、触控。在“连接 → 固定 ADB 端口”确认 5037。使用空白计算器做无敏感信息的测试。不要以设备列表代替程序连接验收。遇非回环监听立即停止 BBC 并查原因。
+
+          ## 3. 旧卷和回滚
+
+          已有 /config/BBchannel 时不覆盖任何程序、设置或策略。已有同名桌面快捷方式不改写。新桌面文件使用独立文件名。旧卷有自己的 /config/.local/bin/bbc 或 ~/.local/share/applications/bbc.desktop 时，优先使用显式的 /usr/local/bin/bbc 64 或带 Fix 文件名的桌面入口，避免混用两个助手。原镜像部署用的 ./platform-tools 和 ./usb-services 不再由候选 Compose 挂载，不要把旧覆盖文件和新镜像拼接。镜像内置 ADB 服务，即使只用基础 Compose 也需要空闲的 5037，USB 设备仍需覆盖文件才能访问。
+
+          应用设置需要手动核对时，在“连接 → 固定 ADB 端口”设置 5037 并重开应用。在“连接 → 额外连接参数”选择 Minicap、Use ADB Orientation、Use MAX Touch。不同版本菜单用语可能略有差别。
+
+          回退时先关闭 BBchannel，执行 bash bbc-usb.sh stop。保留新实例的必要配置备份。切回旧部署目录，核对旧镜像标签和原始 USB 总线方案，再用原启动脚本重建 BBC。原脚本不可用时，在确认旧 Compose 正确引用旧镜像、原卷和两处工具挂载后运行以下命令。
+
+          ```bash
+          docker compose -f compose.yml -f compose.usb.yml up -d --pull never --no-build --force-recreate bbc
+          ```
+
+          切回旧镜像不会自动还原卷内文件。若需要恢复卷内容，先单独备份当前卷，将冷备份还原至另一个空卷，确认可用后单独安排切换。不要将备份直接解到现用卷。禁止 down -v、删除卷及全局清理。3.62-fix1 只区分镜像封装修订，既有程序目录不会被升级或降级。
+          BBC_DEPLOY_INSTALL_MD_EOF
+
+      - name: Embed fixed digests, context preparation and CI checks
         run: |
           set -euo pipefail
-          if ! command -v zstd >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends zstd
-          fi
-          cd "$RUNNER_TEMP/bbc-export"
+          cd "$BBC_WORK/src"
+
+          cat > 'ci/inputs.sha256' <<'BBC_CI_INPUTS_SHA256_EOF'
+          198ae156ab285fa555987219af237b31102fefe8b9d2bc274708a8d4f2865a07  platform-tools-37.0.0-linux.zip
+          4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3  python-3.12.10-embed-amd64.zip
+          BBC_CI_INPUTS_SHA256_EOF
+
+          cat > 'ci/focus.sha256' <<'BBC_CI_FOCUS_SHA256_EOF'
+          0e56107a891100535f2da79d85a5ae65ff1227b4765bd108f8593ac1a1110d81  _ctypes.pyd
+          840c992f25c0183d3574a510e78954cba383076efbbcc689349dae1c72b7e0a5  focus.py
+          eff52743773eb550fcc6ce3efc37c85724502233b6b002a35496d828bd7b280a  libffi-8.dll
+          e502c6b880ff58d614901495a9009c136539cd0b1e2a2abb8fc00b934c203419  LICENSE.txt
+          9a0e3435aaa680d868150f87ab3e388ad2eebc22f87e036155c7b4eda8cd2120  python312.dll
+          2820f241bc9d6810d4db21c21cca3845799367fbdf0199620fb37c86a74b945c  python312._pth
+          fb131c0ef7e35cc5250a74c8cd18744bf4115fb8163710711f3758d7df3d1f88  python312.zip
+          d72294fb338bc2fc8896d25a7395a4db466425427e1559e77185d5135a830681  pythonw.exe
+          6a99bc0128e0c7d6cbbf615fcc26909565e17d4ca3451b97f8987f9c6acbc6c8  vcruntime140_1.dll
+          052ad6a20d375957e82aa6a3c441ea548d89be0981516ca7eb306e063d5027f4  vcruntime140.dll
+          BBC_CI_FOCUS_SHA256_EOF
+
+          cat > 'ci/prepare.sh' <<'BBC_CI_PREPARE_SH_EOF'
+          #!/usr/bin/env bash
+          # Arguments: extracted 3.62 BBchannel dir, immutable inputs, new Docker context, export directory.
+          set -euo pipefail
+          here=$(cd "$(dirname "$0")/.." && pwd)
+          [[ ! -L ${1:?base BBchannel} ]] || { echo 'Linked application root' >&2; exit 1; }
+          base=$(realpath "$1")
+          assets=$(realpath "${2:?inputs}")
+          context=$(realpath -m "${3:?new context}")
+          out=$(realpath -m "${4:?export}")
+          [[ -d "$base" && ! -e "$context" && ! -e "$out" ]] || { echo 'Need clean context and export paths' >&2; exit 1; }
+          export LANG=C.UTF-8 LC_ALL=C.UTF-8
+          (cd "$assets"; sha256sum -c "$here/ci/inputs.sha256")
+          (cd "$base"
+            unexpected=$(find . ! -type d ! -type f -print -quit)
+            [[ -z "$unexpected" ]] || { echo 'Unexpected link or special file in application' >&2; exit 1; }
+            printf '%s\n' '8f7a5f4e599c7e643033f974b2103df0c5d86b5334d33f55b134a8c48a09a985  dist/BBchannel/BBchannel.exe' \
+              '85849c6fb45e9df9ca37008aea4699f7d2a1ab44453b21ede4e96896d3f88df2  dist/BBchannel64/BBchannel.exe' | sha256sum -c -
+            digest=$(find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum |sha256sum|cut -d' ' -f1)
+            [[ "$digest" == 6d2a133a30c8393f802a56a5efc70bdbc204d0f4481de239dcfecaaaab1ce035 ]] || {
+              echo "Clean /opt/BBchannel base differs: $digest. Check original release, path casing and encoding." >&2; exit 1; }
+          )
+          mkdir -p "$context" "$out"
+          cp -a "$base" "$context/BBchannel"
+          (cd "$context/BBchannel"
+            for f in UIsettings.json dist/{BBchannel,BBchannel64}/{BBchannel.exe,BBchannel_debug.exe,base_library.zip} \
+                apks/{Yosemite.apk,RotationWatcher.apk} \
+                dist/{BBchannel,BBchannel64}/airtest/core/android/static/apks/{Yosemite.apk,maxpresent.jar,rotationwatcher.jar} \
+                dist/{BBchannel,BBchannel64}/airtest/core/android/static/adb/windows/adb.exe adb/33.0.2/adb.exe; do test -s "$f"; done
+            grep -qF 'this_version = 3.62' updateInfo.txt
+          )
+          mkdir "$context/focus"
+          unzip -q "$assets/python-3.12.10-embed-amd64.zip" pythonw.exe python312.zip python312.dll python312._pth _ctypes.pyd \
+            libffi-8.dll vcruntime140.dll vcruntime140_1.dll LICENSE.txt -d "$context/focus"
+          cp "$here/runtime/focus.py" "$context/focus/"
+          (cd "$context/focus"; sha256sum -c "$here/ci/focus.sha256")
+          unzip -q "$assets/platform-tools-37.0.0-linux.zip" 'platform-tools/*' -d "$context"
+          (cd "$context/platform-tools"; echo '00108217733707a40debfc92c86d4232fd6e68870be5966515d74c071193ea90  adb' |sha256sum -c -)
+          mkdir "$context/runtime"
+          install -m 0644 "$here/Dockerfile" "$context/"
+          install -m 0755 "$here"/runtime/{bbc,bbc-adb,40-bbc.sh} "$context/runtime/"
+          install -m 0644 "$here"/runtime/{volume.py,bbc.desktop,bbc32.desktop} "$context/runtime/"
+          chmod -R a+rX,go-w "$context"
+          chmod 755 "$context/platform-tools/adb"
+          install -m 0644 "$here"/deploy/{compose.yml,compose.usb.yml,INSTALL.md} "$out/"
+          install -m 0755 "$here/deploy/bbc-usb.sh" "$out/"
+          echo 'Original 3.62 payload, both launchers, Python and ADB verified'
+          BBC_CI_PREPARE_SH_EOF
+
+          cat > 'ci/test_volume.py' <<'BBC_CI_TEST_VOLUME_PY_EOF'
+          """Usage: python3 -B ci/test_volume.py <prepared-context>. No running volume is modified."""
+          import json, sys, tempfile
+          from pathlib import Path
+          sys.dont_write_bytecode=True
+          ctx=Path(sys.argv[1]).resolve()
+          sys.path.insert(0,str(ctx/'runtime'))
+          from volume import initialize
+          src=ctx/'BBchannel'
+          with tempfile.TemporaryDirectory() as t:
+              root=Path(t)
+              app=root/'BBchannel'
+              app.symlink_to(src,target_is_directory=True)
+              try: initialize(root,src)
+              except RuntimeError: print('Symlink refused')
+              else: raise AssertionError('Symlink accepted')
+              app.unlink()
+              app.mkdir()
+              try: initialize(root,src)
+              except RuntimeError: print('Incomplete directory preserved')
+              else: raise AssertionError('Incomplete tree not detected')
+              app.rmdir()
+              original=json.loads((src/'UIsettings.json').read_text(encoding='utf-8-sig'))
+              expected=dict(original,adbport='5037',autoConnect=0,capMethod='Minicap',adbori=1,adbtouch=0,maxtouch=1)
+              initialize(root,src)
+              ui=app/'UIsettings.json'
+              assert json.loads(ui.read_text())==expected
+              assert (app/'updateInfo.txt').read_bytes()==(src/'updateInfo.txt').read_bytes()
+              for variant in ('BBchannel64','BBchannel'):
+                  exe=Path('dist')/variant/'BBchannel.exe'
+                  assert (app/exe).read_bytes()==(src/exe).read_bytes()
+              print('Fresh volume defaults, version and both binaries verified')
+              expected['adbport']='custom'
+              ui.write_text(json.dumps(expected))
+              f=app/'settings'/'keep.txt'
+              f.write_text('preserve')
+              initialize(root,src)
+              assert f.read_text()=='preserve' and json.loads(ui.read_text())==expected
+              print('PASS: second init preserved settings and user-created file')
+              saved = ui.read_bytes()
+              ui.unlink()
+              ui.symlink_to(src / 'UIsettings.json')
+              try:
+                  initialize(root, src)
+              except RuntimeError:
+                  assert ui.is_symlink()
+              else:
+                  raise AssertionError('Linked settings accepted')
+              ui.unlink()
+              ui.write_bytes(saved)
+              (app / 'dist/BBchannel/BBchannel.exe').unlink()
+              try:
+                  initialize(root, src)
+              except RuntimeError:
+                  assert ui.read_bytes() == saved and f.read_text() == 'preserve'
+              else:
+                  raise AssertionError('Missing 32-bit fallback was not detected')
+          BBC_CI_TEST_VOLUME_PY_EOF
+
+          cat > 'ci/check.sh' <<'BBC_CI_CHECK_SH_EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          here=$(cd "$(dirname "$0")/.." && pwd)
+          out=$(realpath "${1:?export dir}")
+          for f in "$here"/runtime/{bbc,bbc-adb,40-bbc.sh} "$here"/ci/{prepare,check}.sh "$out"/bbc-usb.sh; do bash -n "$f"; done
+          python3 -B - "$here" <<'PY'
+          import pathlib, sys
+          for folder in ('runtime', 'ci'):
+              for path in (pathlib.Path(sys.argv[1]) / folder).glob('*.py'):
+                  compile(path.read_bytes(),str(path),'exec')
+          PY
+          test -s "$out/INSTALL.md"
+          grep -Eq '^[[:space:]]+create_host_path:[[:space:]]+false[[:space:]]*$' "$out/compose.usb.yml"
+          BBC_PASSWORD=preflight-only docker compose \
+              -f "$out/compose.yml" -f "$out/compose.usb.yml" config --format json | python3 "$here/ci/check.py"
+          BBC_CI_CHECK_SH_EOF
+
+          cat > 'ci/check.py' <<'BBC_CI_CHECK_PY_EOF'
+          """Validate a rendered Compose model, never print the environment."""
+          import sys,json
+          d=json.load(sys.stdin)
+          assert set(d['services'])=={'bbc'}
+          s=d['services']['bbc']
+          assert s['image']=='local/bbc-webtop:3.62-fix1'
+          assert s['container_name']=='bbc_webtop' and s['network_mode']=='host' and s['pull_policy']=='never'
+          assert not s.get('privileged') and s['restart']=='no' and not s.get('ports')
+          assert s['device_cgroup_rules']==['c 189:* rw']
+          assert {x['target'] for x in s['devices']}=={'/dev/dri'}
+          mounts={v['target']:v for v in s['volumes']}
+          assert set(mounts)=={'/config','/dev/bus/usb'}
+          assert mounts['/dev/bus/usb']['source']=='/dev/bus/usb' and not mounts['/dev/bus/usb'].get('read_only')
+          assert mounts['/dev/bus/usb']['type']=='bind'
+          assert mounts['/dev/bus/usb'].get('bind',{}).get('create_host_path', False) is False
+          assert mounts['/config']['type']=='volume' and mounts['/config']['source']=='config'
+          assert d['volumes'][mounts['/config']['source']]['name']=='bbc_webtop_config'
+          assert s['environment']['SELKIES_ADDR']=='127.0.0.1'
+          assert s['platform'] == 'linux/amd64' and not s.get('build')
+          for name, value in {'CUSTOM_PORT': '3107', 'CUSTOM_HTTPS_PORT': '3117',
+                              'CUSTOM_WS_PORT': '8207', 'SELKIES_CONTROL_PORT': '8307',
+                              'SELKIES_MANUAL_WIDTH': '1920', 'SELKIES_MANUAL_HEIGHT': '1080',
+                              'SELKIES_FRAMERATE': '60-60', 'PIXELFLUX_WAYLAND': 'true'}.items():
+              assert s['environment'][name] == value, name
+          assert 'exec /init' in s['command'][-1]
+          print('Compose checks passed')
+          BBC_CI_CHECK_PY_EOF
+
+      - name: Fetch fixed runtime archives without private credentials
+        run: |
+          set -euo pipefail
+          cd "$BBC_WORK/inputs"
+          opts=(--fail --silent --show-error --location --retry 3 --proto '=https' --proto-redir '=https')
+          curl "${opts[@]}" -o platform-tools-37.0.0-linux.zip \
+            https://dl.google.com/android/repository/platform-tools_r37.0.0-linux.zip
+          curl "${opts[@]}" -o python-3.12.10-embed-amd64.zip \
+            https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip
+
+      - name: Download original ZIP from the private BBC Release
+        env:
+          GH_TOKEN: ${{ secrets.WRITEONLY }}
+        run: |
+          set -euo pipefail
+          : "${GH_TOKEN:?Need release read access}"
+          gh release download artifact-17316590056 --repo Grinch27/BBC \
+            --pattern download.zip --dir "$BBC_WORK/base"
+
+      - name: Extract only two levels and prepare the build context
+        run: |
+          set -euo pipefail
+          cd "$BBC_WORK/base"
+          seven=$(command -v 7z || command -v 7zz)
+          "$seven" x -y -bb0 download.zip download
+          rm -- download.zip
+          test -f download && test ! -L download || exit 1
+          "$seven" x -y -bb0 -oexpanded download
+          rm -- download
+          bash "$BBC_WORK/src/ci/prepare.sh" "$BBC_WORK/base/expanded/BBchannel" \
+            "$BBC_WORK/inputs" "$BBC_WORK/context" "$BBC_WORK/export"
+          rm -r -- "${BBC_WORK:?}/base" "$BBC_WORK/inputs"
+
+      - name: Check temporary volume, scripts and merged Compose
+        run: |
+          set -euo pipefail
+          python3 -B "$BBC_WORK/src/ci/test_volume.py" "$BBC_WORK/context"
+          bash "$BBC_WORK/src/ci/check.sh" "$BBC_WORK/export"
+
+      - name: Build once and export zstd parts
+        if: inputs.delivery == 'artifact'
+        run: |
+          set -euo pipefail
+          cd "$BBC_WORK/export"
           builder="bbc-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           docker buildx create --name "$builder" --driver docker-container
+          trap 'docker buildx rm "$builder" >/dev/null 2>&1 || true' EXIT
           docker buildx build --builder "$builder" --platform linux/amd64 \
             --pull --progress=plain --tag "$IMAGE" \
-            --output type=docker,dest=- "$RUNNER_TEMP/bbc-context" \
+            --output type=docker,dest=- "$BBC_WORK/context" \
             | zstd -T0 -3 -c | split -b 1900M -d -a 3 - "$ARCHIVE.part"
-          parts=("$ARCHIVE".part*)
-          if (( ${#parts[@]} == 1 )); then
-            mv "${parts[0]}" "$ARCHIVE"
-          fi
+          parts=("$ARCHIVE".part[0-9][0-9][0-9])
+          test -s "${parts[0]}"
+          cat "${parts[@]}" | zstd -t -
+          if (( ${#parts[@]} == 1 )); then mv "${parts[0]}" "$ARCHIVE"; fi
+          sha256sum "$ARCHIVE"* compose.yml compose.usb.yml bbc-usb.sh INSTALL.md >SHA256SUMS
+          sha256sum -c SHA256SUMS
 
-      - name: Upload BBC image and Compose bundle
-        id: upload
+      - name: Upload image and deployment files
+        if: inputs.delivery == 'artifact'
         uses: actions/upload-artifact@main
         with:
-          name: bbc-webtop-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/bbc-export/
+          name: bbc-webtop-3.62-fix1-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
+          path: |
+            ${{ env.BBC_WORK }}/export/bbc-webtop-linux-amd64.tar.zst*
+            ${{ env.BBC_WORK }}/export/compose.yml
+            ${{ env.BBC_WORK }}/export/compose.usb.yml
+            ${{ env.BBC_WORK }}/export/bbc-usb.sh
+            ${{ env.BBC_WORK }}/export/INSTALL.md
+            ${{ env.BBC_WORK }}/export/SHA256SUMS
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
+
+      - name: Remove this run's temporary files
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ ${BBC_WORK:-} == "${RUNNER_TEMP:?}"/bbc.???????? && -d "$BBC_WORK" ]]; then
+            rm -r -- "$BBC_WORK"
+          fi
