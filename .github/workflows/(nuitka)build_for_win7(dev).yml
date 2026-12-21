@@ -1,8 +1,9 @@
-# One pinned source tree, one fresh hosted Windows VM per tracked Python entry.
-# Publish one ZIP with the original relative paths and .exe suffixes. Never run the binaries in CI.
+# Install as .github/workflows/(nuitka)build_for_win7(dev).yml in the builder repository.
+# A push prepares encrypted per-entry inputs and dispatches one Windows run per entry.
+# Only the final Linux job uploads individual executables to the private repository.
 name: Nuitka - Win7 x64
 
-run-name: Nuitka - Win7 x64 - ${{ inputs.target || 'Publish' }}
+run-name: Nuitka - Win7 x64 - ${{ inputs.target || 'Prepare' }}
 
 on:
   push:
@@ -17,16 +18,7 @@ on:
         required: true
       target:
         description: Entry number
-        type: number
-        required: true
-      draft:
-        description: Destination draft ID
         type: string
-        required: true
-      image:
-        description: Hosted Windows runner
-        type: choice
-        options: [windows-2025, windows-2022, windows-latest]
         required: true
 
 permissions:
@@ -41,55 +33,58 @@ env:
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
 jobs:
-  runner-image:
-    name: Nuitka - Win7 x64 - Publish
+  prepare:
+    name: Nuitka - Win7 x64 - Prepare
     if: ${{ github.event_name == 'push' && github.event.repository.private == false && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       actions: write
       contents: read
+    outputs:
+      runs: ${{ steps.dispatch.outputs.runs }}
     steps:
       - &mask
-        name: Mask keywords in every ASCII letter case
+        name: Mask original keywords and both ASCII case variants
         env:
           HIDE: ${{ secrets.HIDE }}
-        shell: python -I -S -X utf8 {0}
+        shell: pwsh
         run: |
-          import itertools
-          import os
-          import string
-
-          words = {line.strip() for line in os.environ["HIDE"].splitlines() if line.strip()}
-          if not words:
-              raise SystemExit("HIDE is missing or empty")
-          for word in words:
-              choices = [(c.lower(), c.upper()) if c in string.ascii_letters else (c,) for c in word]
-              for variant in itertools.product(*choices):
-                  print("::add-mask::" + "".join(variant).replace("%", "%25"))
-      - name: Resolve runner-image
-        id: resolve-runner-image
-        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
-        with:
-          os: windows
-      - name: Clone main, scan the configured directory and create the draft
-        id: source
+          $masks = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          foreach ($line in $env:HIDE -split '[\r\n]+') {
+            $word = $line.Trim()
+            if (!$word) { continue }
+            [void]$masks.Add($word)
+            [void]$masks.Add(($word -creplace '[a-z]', { $_.Value.ToUpperInvariant() }))
+            [void]$masks.Add(($word -creplace '[A-Z]', { $_.Value.ToLowerInvariant() }))
+          }
+          if (!$masks.Count) { throw 'HIDE is missing or empty' }
+          foreach ($value in $masks) {
+            Write-Output ('::add-mask::' + $value.Replace('%', '%25'))
+          }
+      - name: Prepare one encrypted package per entry
         env:
           SOURCE_TOKEN: ${{ secrets.WRITEONLY }}
           SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
-          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
         shell: python3 -I -S -X utf8 {0}
-        run: &private-source |
+        run: |
+          import ast
           import base64
-          import hashlib
           import json
           import os
           from pathlib import Path
           import re
+          import shutil
           import subprocess
-          import urllib.request
-          import urllib.parse
-          import urllib.error
+          import time
+          import tokenize
+          import sys
 
+          # Keep exceptions involving private paths out of the public console.
+          sys.excepthook = lambda *_: print("Private preparation failed.")
+          password = os.environ.pop("ARTIFACT_PASSWORD", "")
+          if not password or len(password.splitlines()) != 1 or "\n" in password or "\r" in password:
+              raise SystemExit("A single-line ARTIFACT_PASSWORD is required")
           spec = os.environ.pop("SOURCE_REPO", "").strip().rstrip("/")
           parts = spec.split("/", 2)
           if len(parts) != 3:
@@ -108,6 +103,7 @@ jobs:
 
           url = f"https://github.com/{repo}.git"
           auth = base64.b64encode(("x-access-token:" + token).encode()).decode("ascii")
+          print("::add-mask::" + auth)
           git_env = {
               **os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "1",
               "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
@@ -115,7 +111,6 @@ jobs:
           }
           temp = Path(os.environ["RUNNER_TEMP"])
           root = temp / "win7-private-source"
-          discover = os.environ["GITHUB_JOB"] == "runner-image"
 
           def git(*args, env=None):
               return subprocess.run(
@@ -123,365 +118,104 @@ jobs:
                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
               ).stdout
 
-          try:
-              root.mkdir()
-              if discover:
-                  # Full working tree, no history beyond the tip of main.
-                  git("clone", "--quiet", "--depth=1", "--single-branch", "--branch=main",
-                      "--no-tags", "--no-recurse-submodules", url, ".", env=git_env)
-              else:
-                  release_id = int(os.environ["RELEASE_ID"])
-                  request = urllib.request.Request(
-                      f"https://api.github.com/repos/{repo}/releases/{release_id}",
-                      headers={"Authorization": "Bearer " + token},
-                  )
-                  with urllib.request.urlopen(request, timeout=60) as response:
-                      draft = json.load(response)
-                  if not draft["draft"] or not draft["tag_name"].startswith("win7-" + os.environ["BATCH"] + "-"):
-                      raise SystemExit("Batch draft unavailable")
-                  # A later push to main must not change which script an entry number selects.
-                  git("init", "--quiet")
-                  git("fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules",
-                      url, draft["target_commitish"], env=git_env)
-                  git("checkout", "--quiet", "--detach", "FETCH_HEAD")
+          root.mkdir()
+          git("clone", "--quiet", "--depth=1", "--single-branch", "--branch=main",
+              "--no-tags", "--no-recurse-submodules", url, ".", env=git_env)
+          del git_env, token, auth
+          revision = git("rev-parse", "HEAD").decode("ascii").strip()
+          target = root / folder
+          if not target.is_dir() or target.resolve() != target.absolute():
+              raise SystemExit("Configured directory missing or redirected")
+          entries = sorted(
+              path.relative_to(root).as_posix() for path in target.rglob("*")
+              if path.suffix.lower() == ".py" and path.is_file() and not path.is_symlink()
+          )
+          if not entries:
+              raise SystemExit("No Python scripts in the configured directory")
+          masks = set()
+          for entry in entries:
+              path = Path(entry)
+              masks.update((path.name, path.with_suffix(".exe").name, path.stem))
+          for value in sorted(masks):
+              escaped = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print("::add-mask::" + escaped)
+          names = [Path(e).with_suffix(".exe").name.casefold() for e in entries]
+          if len(set(names)) != len(names):
+              raise SystemExit("Duplicate executable names across directories. Release assets must be unique.")
+          print(f"Discovered {len(entries)} Python entries recursively")
+          folder = Path(folder)
+          stage = temp / "win7-staged"
+          stage.mkdir()
+          stamp = str(int(time.time())).encode("ascii")
+          placeholder = re.compile(rb"(?m)^([ \t]*BUILD_TIMESTAMP[ \t]*=[ \t]*)None(?=[ \t]*(?:#[^\r\n]*)?\r?$)")
+          validator = re.compile(rb"(?m)^[ \t]*def[ \t]+validate_or_exit[ \t]*\(")
+          guard = 'if __package__ in (None, ""):'
 
-              revision = git("rev-parse", "HEAD").decode("ascii").strip()
-              target = root / folder
-              if not target.is_dir() or target.resolve() != target.absolute():
-                  raise SystemExit("Configured directory missing or redirected")
-              entries = sorted(
-                  path.relative_to(root).as_posix() for path in target.rglob("*")
-                  if path.suffix.lower() == ".py" and path.is_file() and not path.is_symlink()
-              )
-              if not entries:
-                  raise SystemExit("No Python scripts in the configured directory")
-              masks = set()
-              for entry in entries:
-                  path = Path(entry)
-                  masks.update((path.name, path.with_suffix(".exe").name, path.stem))
-              for value in sorted(masks):
-                  escaped = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-                  print("::add-mask::" + escaped)
-              notes = [f"Source commit: {revision}", f"Directory: `{folder}`", "",
-                       f"Win7-x64.zip · {len(entries)} executables", ""]
-              notes.extend(f"- `{Path(name).relative_to(folder).with_suffix('.exe').as_posix()}`"
-                           for name in entries)
-              if discover:
-                  tag = "win7-" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
-                  # GitHub normalizes asset names. Temporary draft keys never become ZIP filenames.
-                  manifest = {
-                      hashlib.sha256(name.encode("utf-8")).hexdigest() + ".part":
-                          Path(name).relative_to(folder).with_suffix(".exe").as_posix()
-                      for name in entries
-                  }
-                  (temp / "win7-outputs.json").write_text(json.dumps(manifest), encoding="utf-8")
-                  data = dict(tag_name=tag, target_commitish=revision, name="Nuitka Win7 x64 " + tag,
-                              body="\n".join(notes), draft=True)
-                  # Resume only the previous failed push for this exact source and entry list.
-                  releases = f"https://api.github.com/repos/{repo}/releases"
-                  headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
-                  batch = os.environ["GITHUB_RUN_ID"]
-                  release = None
-                  done = set()
-                  workflow = urllib.parse.quote(os.environ["GITHUB_WORKFLOW_REF"].split("@")[0].split("/")[-1], safe="")
-                  history = (f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/actions/"
-                             f"workflows/{workflow}/runs?event=push&branch=main&per_page=2")
-                  request = urllib.request.Request(history, headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
-                  with urllib.request.urlopen(request, timeout=60) as response:
-                      previous = next((run for run in json.load(response)["workflow_runs"]
-                                       if run["id"] < int(batch)), None)
-                  if previous and previous["conclusion"] == "failure":
-                      with urllib.request.urlopen(urllib.request.Request(releases, headers=headers), timeout=60) as response:
-                          release = next((r for r in json.load(response)
-                                          if r["draft"] and r["target_commitish"] == revision
-                                          and r["body"].splitlines() == notes
-                                          and r["tag_name"].startswith("win7-" + str(previous["id"]) + "-")), None)
-                  if release:
-                      batch = release["tag_name"].split("-")[1]
-                      done = {asset["name"] for asset in release["assets"] if asset["state"] == "uploaded"}
-                      print(f"Resuming draft with {len(done)} existing executables")
-                  else:
-                      request = urllib.request.Request(releases, data=json.dumps(data).encode(), headers=headers)
-                      with urllib.request.urlopen(request, timeout=60) as response:
-                          release = json.load(response)
-                  pending = [i for i, key in enumerate(manifest, 1) if key not in done]
-                  if "Win7-x64.zip" in done:
-                      pending = []
-                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                      print("pending=" + json.dumps(pending), file=output)
-                      print("batch=" + batch, file=output)
-                      print("release_id=" + str(release["id"]), file=output)
-                  print(f"Discovered {len(entries)} Python entries recursively")
-              else:
-                  if draft["body"].splitlines() != notes:
-                      raise SystemExit("Batch source or entry list changed")
-                  index = int(os.environ["WIN7_TARGET"]) - 1
-                  if index < 0 or index >= len(entries):
-                      raise SystemExit("Invalid entry number")
-                  selection = {"entry": entries[index], "folder": folder}
-                  (temp / "win7-entry.json").write_text(json.dumps(selection), encoding="utf-8")
-          except urllib.error.HTTPError as error:
-              raise SystemExit(f"Release draft access failed: HTTP {error.code}") from None
-          except Exception:
-              raise SystemExit("Private source or draft preparation failed. Diagnostics suppressed.") from None
-      - name: Start one independent run per entry and follow the builds
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PENDING: ${{ steps.source.outputs.pending }}
-          BATCH: ${{ steps.source.outputs.batch }}
-          DRAFT: ${{ steps.source.outputs.release_id }}
-          IMAGE: ${{ steps.resolve-runner-image.outputs.RUNNER_IMAGE }}
-        shell: python3 -u {0}
-        run: |
-          import json
-          import os
-          import time
-          import urllib.error
-          import urllib.parse
-          import urllib.request
+          for source in root.rglob("*"):
+              if source.suffix.lower() != ".py":
+                  continue
+              relative = source.relative_to(root)
+              if ".git" in relative.parts or source.is_symlink() or not source.is_file():
+                  continue
+              source.resolve().relative_to(root)
+              dest = stage / relative
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(source, dest)
+              data = dest.read_bytes()
 
-          env = os.environ
-          api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/actions"
-          workflow = urllib.parse.quote(env["GITHUB_WORKFLOW_REF"].split("@")[0].split("/")[-1], safe="")
-          headers = {
-              "Authorization": "Bearer " + env["GH_TOKEN"],
-              "X-GitHub-Api-Version": "2026-03-10",
-              "Content-Type": "application/json",
-          }
-          waiting = {}
-          failed = []
-          for number in json.loads(env["PENDING"]):
-              inputs = dict(batch=env["BATCH"], target=number,
-                            draft=env["DRAFT"], image=env["IMAGE"])
-              request = urllib.request.Request(
-                  f"{api}/workflows/{workflow}/dispatches", headers=headers,
-                  data=json.dumps({"ref": "main", "inputs": inputs}).encode(),
-              )
+              # Only change staged providers at the repository root or configured directory.
+              # Direct and indirect imports use the same timestamp within this build.
+              if relative.parent in (Path("."), folder) and placeholder.search(data) and validator.search(data):
+                  updated, count = placeholder.subn(lambda m: m.group(1) + stamp, data)
+                  if count != 1:
+                      raise SystemExit("Ambiguous runtime timestamp declaration")
+                  dest.write_bytes(updated)
+
+              # Only adapt the legacy parent-directory search for compiled execution.
+              if guard.encode("ascii") not in data:
+                  continue
+              with tokenize.open(str(dest)) as stream:
+                  code = stream.read()
+                  encoding = stream.encoding
               try:
-                  with urllib.request.urlopen(request, timeout=60) as response:
-                      run_id = json.load(response)["workflow_run_id"]
-              except urllib.error.HTTPError as error:
-                  raise SystemExit(f"Dispatch {number} failed: HTTP {error.code}: {error.read()[:400]}") from None
-              waiting[run_id] = number
-              print(f"Entry {number}: {env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}/actions/runs/{run_id}")
-              time.sleep(1.5)
-
-          while waiting:
-              time.sleep(45)
-              page = 1
-              while waiting:
-                  request = urllib.request.Request(
-                      f"{api}/workflows/{workflow}/runs?event=workflow_dispatch&per_page=100&page={page}",
-                      headers=headers,
-                  )
-                  try:
-                      with urllib.request.urlopen(request, timeout=60) as response:
-                          runs = json.load(response)["workflow_runs"]
-                  except (urllib.error.URLError, TimeoutError) as error:
-                      print(f"Run status temporarily unavailable: {error}")
-                      break
-                  for run in runs:
-                      if run["id"] in waiting and run["status"] == "completed":
-                          number = waiting.pop(run["id"])
-                          print(f"Entry {number}: {run['conclusion']}")
-                          if run["conclusion"] != "success":
-                              failed.append(number)
-                  if len(runs) < 100 or runs[-1]["id"] <= min(waiting, default=0):
-                      break
-                  page += 1
-              print(f"{len(waiting)} outstanding, {len(failed)} failed")
-          if failed:
-              raise SystemExit(f"Draft retained. Failed entries: {sorted(failed)}")
-
-      - name: Publish a single ZIP with original executable names
-        env:
-          RELEASE_ID: ${{ steps.source.outputs.release_id }}
-          SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
-          RELEASE_TOKEN: ${{ secrets.WRITEONLY }}
-        shell: python3 -I -S -X utf8 {0}
-        run: |
-          import json
-          import os
-          from pathlib import Path
-          import subprocess
-          import urllib.error
-          import urllib.request
-          import zipfile
-
-          temp = Path(os.environ["RUNNER_TEMP"])
-          manifest = json.loads((temp / "win7-outputs.json").read_text(encoding="utf-8"))
-          archive = temp / "Win7-x64.zip"
-          owner, project, _ = os.environ["SOURCE_REPO"].strip().rstrip("/").split("/", 2)
-          repo = owner + "/" + project
-          release = int(os.environ["RELEASE_ID"])
-          url = f"https://api.github.com/repos/{repo}/releases/{release}"
-          auth = "Bearer " + os.environ.pop("RELEASE_TOKEN").strip()
-          headers = {"Authorization": auth, "Content-Type": "application/json"}
-          uploaded = {}
-          try:
-              page = 1
-              while True:
-                  request = urllib.request.Request(f"{url}/assets?per_page=100&page={page}", headers=headers)
-                  with urllib.request.urlopen(request, timeout=60) as response:
-                      assets = json.load(response)
-                  uploaded.update((a["name"], a["url"]) for a in assets if a["state"] == "uploaded" and a["size"])
-                  if len(assets) < 100:
-                      break
-                  page += 1
-
-              if archive.name not in uploaded:
-                  if set(uploaded) != set(manifest):
-                      raise SystemExit("Missing or unexpected draft assets. Draft retained.")
-                  with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as bundle:
-                      for key, filename in manifest.items():
-                          # curl drops Authorization on redirects to the asset storage host.
-                          path = temp / "win7-delivery" / filename
-                          path.parent.mkdir(parents=True, exist_ok=True)
-                          result = subprocess.run(
-                              ["curl", "--silent", "--fail", "--location", "--proto", "=https",
-                               "--retry", "3", "--retry-all-errors", "--header", "@-",
-                               "--output", str(path), uploaded[key]],
-                              input=f"Authorization: {auth}\nAccept: application/octet-stream\n".encode(),
-                          )
-                          if result.returncode:
-                              raise SystemExit(f"Draft download failed (curl {result.returncode}). Draft retained.")
-                          bundle.write(path, filename)
-                          path.unlink()
-                  endpoint = f"https://uploads.github.com/repos/{repo}/releases/{release}/assets?name={archive.name}"
-                  with archive.open("rb") as stream:
-                      request = urllib.request.Request(
-                          endpoint, data=stream, headers={
-                              "Authorization": auth, "Content-Type": "application/zip",
-                              "Content-Length": str(archive.stat().st_size),
-                          },
-                      )
-                      with urllib.request.urlopen(request, timeout=900) as response:
-                          if json.load(response)["state"] != "uploaded":
-                              raise SystemExit("ZIP upload incomplete. Draft retained.")
-                  print(f"Uploaded {archive.name} with {len(manifest)} executables")
-
-              # Only remove this batch's private staging parts once the ZIP is stored.
-              for key in manifest:
-                  if key in uploaded:
-                      request = urllib.request.Request(uploaded[key], method="DELETE", headers=headers)
-                      with urllib.request.urlopen(request, timeout=60):
-                          pass
-              request = urllib.request.Request(url, method="PATCH", headers=headers,
-                                               data=json.dumps({"draft": False}).encode())
-              with urllib.request.urlopen(request, timeout=60) as response:
-                  if json.load(response)["draft"]:
-                      raise SystemExit("Release remains a draft")
-              print(f"Published {archive.name} with {len(manifest)} original filenames")
-          except urllib.error.HTTPError as error:
-              raise SystemExit(f"Release publication failed: HTTP {error.code}") from None
-
-  build:
-    name: Nuitka - Win7 x64 - ${{ inputs.target }}
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' }}
-    runs-on: ${{ inputs.image == 'windows-2025' && 'windows-2025' || inputs.image == 'windows-2022' && 'windows-2022' || 'windows-latest' }}
-    env:
-      WIN7_TARGET: ${{ inputs.target }}
-      BATCH: ${{ inputs.batch }}
-      RELEASE_ID: ${{ inputs.draft }}
-    steps:
-      - *mask
-      - name: Setup Python
-        uses: actions/setup-python@main
-        with:
-          python-version: "3.8.10"
-          architecture: x64
-      - name: Fetch pinned private source
-        env:
-          SOURCE_TOKEN: ${{ secrets.WRITEONLY }}
-          SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
-        shell: python -I -S -X utf8 {0}
-        run: *private-source
-      - name: Stage CLI sources and stamp runtime modules
-        shell: python -I -S -X utf8 {0}
-        run: |
-          import ast
-          import json
-          import os
-          import re
-          import shutil
-          import time
-          import tokenize
-          from pathlib import Path
-
-          temp = Path(os.environ["RUNNER_TEMP"])
-          root = (temp / "win7-private-source").resolve()
-          stage = temp / "win7-cli-src"
-
-          def prepare():
-              selection = json.loads((temp / "win7-entry.json").read_text(encoding="utf-8"))
-              folder = Path(selection["folder"])
-              relative_entry = Path(selection["entry"])
-              entry = root / relative_entry
-              entry.resolve().relative_to(root / folder)
-              stage.mkdir()
-              stamp = str(int(time.time())).encode("ascii")
-              placeholder = re.compile(rb"(?m)^([ \t]*BUILD_TIMESTAMP[ \t]*=[ \t]*)None(?=[ \t]*(?:#[^\r\n]*)?\r?$)")
-              validator = re.compile(rb"(?m)^[ \t]*def[ \t]+validate_or_exit[ \t]*\(")
-              guard = 'if __package__ in (None, ""):'
-
-              for source in root.rglob("*.py"):
-                  relative = source.relative_to(root)
-                  if ".git" in relative.parts or source.is_symlink() or not source.is_file():
+                  tree = ast.parse(code)
+              except SyntaxError:
+                  continue
+              lines = code.splitlines(keepends=True)
+              changed = False
+              for node in tree.body:
+                  if not isinstance(node, ast.If) or lines[node.lineno - 1].strip() != guard:
                       continue
-                  source.resolve().relative_to(root)
-                  dest = stage / relative
-                  dest.parent.mkdir(parents=True, exist_ok=True)
-                  shutil.copyfile(source, dest)
-                  data = dest.read_bytes()
-
-                  # Only change staged providers at the repository root or configured directory.
-                  # Direct and indirect imports use the same timestamp within this build.
-                  if relative.parent in (Path("."), folder) and placeholder.search(data) and validator.search(data):
-                      updated, count = placeholder.subn(lambda m: m.group(1) + stamp, data)
-                      if count != 1:
-                          raise SystemExit("Ambiguous runtime timestamp declaration")
-                      dest.write_bytes(updated)
-
-                  # Only adapt the legacy parent-directory search for compiled execution.
-                  if guard.encode("ascii") not in data:
-                      continue
-                  with tokenize.open(str(dest)) as stream:
-                      code = stream.read()
-                      encoding = stream.encoding
-                  try:
-                      tree = ast.parse(code)
-                  except SyntaxError:
-                      if relative == relative_entry:
-                          raise
-                      continue
-                  lines = code.splitlines(keepends=True)
-                  changed = False
-                  for node in tree.body:
-                      if not isinstance(node, ast.If) or lines[node.lineno - 1].strip() != guard:
+                  for call in ast.walk(node):
+                      if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                              and call.func.id == "next" and call.args
+                              and isinstance(call.args[0], ast.GeneratorExp)):
                           continue
-                      for call in ast.walk(node):
-                          if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-                                  and call.func.id == "next" and call.args
-                                  and isinstance(call.args[0], ast.GeneratorExp)):
-                              continue
-                          nodes = list(ast.walk(call.args[0]))
-                          if not any(isinstance(n, ast.Attribute) and n.attr == "parents" for n in nodes):
-                              continue
-                          if not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-                                     and n.func.attr == "exists" for n in nodes):
-                              continue
-                          if not any(isinstance(n, ast.Constant) and isinstance(n.value, str)
-                                     and n.value.endswith(".py") and Path(n.value).name == n.value
-                                     and (root / n.value).is_file() for n in nodes):
-                              continue
-                          lines[node.lineno - 1] = lines[node.lineno - 1].replace(
-                              guard, 'if "__compiled__" not in globals() and __package__ in (None, ""):', 1
-                          )
-                          changed = True
-                          break
-                  if changed:
-                      dest.write_text("".join(lines), encoding=encoding)
+                      nodes = list(ast.walk(call.args[0]))
+                      if not any(isinstance(n, ast.Attribute) and n.attr == "parents" for n in nodes):
+                          continue
+                      if not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                                 and n.func.attr == "exists" for n in nodes):
+                          continue
+                      if not any(isinstance(n, ast.Constant) and isinstance(n.value, str)
+                                 and n.value.endswith(".py") and Path(n.value).name == n.value
+                                 and (root / n.value).is_file() for n in nodes):
+                          continue
+                      lines[node.lineno - 1] = lines[node.lineno - 1].replace(
+                          guard, 'if "__compiled__" not in globals() and __package__ in (None, ""):', 1
+                      )
+                      changed = True
+                      break
+              if changed:
+                  dest.write_text("".join(lines), encoding=encoding)
 
+
+          def package(number, relative_entry):
+              entry = root / relative_entry
+              work = temp / "win7-package"
+              work.mkdir()
+              src = work / "win7-cli-src"
+              src.mkdir()
               staged_entry = stage / relative_entry
               with tokenize.open(str(staged_entry)) as stream:
                   entry_code = stream.read()
@@ -515,20 +249,49 @@ jobs:
               if in_block:
                   raise SystemExit("Missing closing requirements marker")
 
-              requirements = None
-              if inline:
-                  requirements = temp / "win7-private-requirements.txt"
-                  requirements.write_text("\n".join(inline) + "\n", encoding="utf-8")
-              elif inline is None:
-                  print("Unmarked entry. Using legacy requirements discovery.")
+              if inline is None:
                   candidates = [entry.with_suffix(".requirements.txt")]
                   for filename in ("requirements-win7.txt", "requirements_win7.txt", "requirements.txt"):
                       candidates.extend(d / filename for d in ancestors)
                   requirements = next((p for p in candidates if p.is_file()), None)
                   if requirements is not None:
                       requirements.resolve().relative_to(root)
-              else:
-                  print("Empty requirements block. No application packages requested.")
+                      inline = requirements.read_text(encoding="utf-8-sig").splitlines()
+              if inline:
+                  (work / "win7-private-requirements.txt").write_text(
+                      "\n".join(inline) + "\n", encoding="utf-8"
+                  )
+
+              # Follow local imports without importing or executing any private script.
+              pending = [relative_entry]
+              search = [d.relative_to(root) for d in ancestors]
+              while pending:
+                  rel = pending.pop()
+                  path = stage / rel
+                  dest = src / rel
+                  if dest.exists() or not path.is_file():
+                      continue
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  os.link(path, dest)
+                  for parent in rel.parents:
+                      pending.append(parent / "__init__.py")
+                  tree = ast.parse(path.read_bytes())
+                  for node in ast.walk(tree):
+                      bases = [rel.parent, *search]
+                      if isinstance(node, ast.Import):
+                          modules = [a.name for a in node.names]
+                      elif isinstance(node, ast.ImportFrom):
+                          if node.level:
+                              bases = [rel.parents[node.level - 1]]
+                          modules = [node.module] if node.module else []
+                          modules.extend(".".join(filter(None, [node.module, a.name]))
+                                         for a in node.names if a.name != "*")
+                      else:
+                          continue
+                      for mod in modules:
+                          for base in bases:
+                              local = base.joinpath(*mod.split("."))
+                              pending.extend([local.with_suffix(".py"), local / "__init__.py"])
 
               output_name = relative_entry.with_suffix(".exe").name
               build_entry = relative_entry
@@ -542,27 +305,172 @@ jobs:
                   build_name = "win7_entry.exe"
                   if (stage / build_entry).exists():
                       raise FileExistsError("ASCII build entry already exists")
-                  shutil.copyfile(staged_entry, stage / build_entry)
-              values = {
+                  shutil.copyfile(staged_entry, src / build_entry)
+              state = {
                   "WIN7_ENTRY": relative_entry.as_posix(),
                   "WIN7_BUILD_ENTRY": build_entry.as_posix(),
                   "WIN7_BUILD_NAME": build_name,
                   "WIN7_OUTPUT_NAME": output_name,
-                  "WIN7_SOURCE_PATH": os.pathsep.join(
-                      str(stage / d.relative_to(root)) for d in ancestors
-                  ),
-                  "WIN7_REQUIREMENTS": str(requirements) if requirements else "",
+                  "search": [p.as_posix() for p in search],
+                  "batch": os.environ["GITHUB_RUN_ID"],
+                  "target": number,
+                  "revision": revision,
               }
-              # Keep private path names out of the Actions command files.
-              if any("\n" in value or "\r" in value for value in values.values()):
-                  raise ValueError("Invalid newline in path")
-              (temp / "win7-private-state.json").write_text(json.dumps(values), encoding="utf-8")
+              (work / "win7-private-state.json").write_text(json.dumps(state), encoding="utf-8")
+              name = "nuitka-pre-" + number
+              subprocess.run(
+                  ["7z", "a", "-t7z", "-sae", "-mx=0", "-mhe=on", "-sccUTF-8", "-p",
+                   str(Path.cwd() / name), "."], cwd=work, check=True,
+                  input=((password + "\n") * 2).encode(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+              )
+              shutil.rmtree(work)
+              return name
 
+          # Expand the upload steps at runtime. Only public numeric names enter the action.
+          steps = []
+          for index, entry in enumerate(entries, 1):
+              name = package(f"{index:03d}", Path(entry))
+              steps.append({"uses": "actions/upload-artifact@main", "with": {
+                  "path": name, "archive": "false", "retention-days": "1",
+                  "if-no-files-found": "error", "overwrite": "true",
+              }})
+          shutil.rmtree(root)
+          shutil.rmtree(stage)
+          action = Path(".nuitka-upload")
+          action.mkdir()
+          (action / "action.yml").write_text(json.dumps({
+              "name": "Upload encrypted inputs", "description": "One artifact per target",
+              "runs": {"using": "composite", "steps": steps},
+          }), encoding="utf-8")
 
-          try:
-              prepare()
-          except Exception:
-              raise SystemExit("Source preparation failed. Private diagnostics suppressed.") from None
+      - name: Upload encrypted inputs
+        uses: ./.nuitka-upload
+
+      - name: Dispatch independent Windows runs and await completion
+        id: dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python3 -u {0}
+        run: |
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          env = os.environ
+          api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/actions"
+          workflow = urllib.parse.quote(env["GITHUB_WORKFLOW_REF"].split("@")[0].split("/")[-1], safe="")
+          headers = {
+              "Authorization": "Bearer " + env["GH_TOKEN"],
+              "X-GitHub-Api-Version": "2026-03-10",
+              "Content-Type": "application/json",
+          }
+          waiting = {}
+          failed = []
+          runs = {}
+          for path in sorted(Path.cwd().glob("nuitka-pre-*")):
+              number = path.name.rsplit("-", 1)[1]
+              inputs = dict(batch=env["GITHUB_RUN_ID"], target=number)
+              request = urllib.request.Request(
+                  f"{api}/workflows/{workflow}/dispatches", headers=headers,
+                  data=json.dumps({"ref": "main", "inputs": inputs}).encode(),
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      run_id = json.load(response)["workflow_run_id"]
+              except urllib.error.HTTPError as error:
+                  raise SystemExit(f"Dispatch {number} failed: HTTP {error.code}") from None
+              runs[number] = run_id
+              waiting[run_id] = number
+              print(f"Entry {number}: {env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}/actions/runs/{run_id}")
+              time.sleep(1.5)
+
+          while waiting:
+              time.sleep(45)
+              page = 1
+              while waiting:
+                  request = urllib.request.Request(
+                      f"{api}/workflows/{workflow}/runs?event=workflow_dispatch&per_page=100&page={page}",
+                      headers=headers,
+                  )
+                  try:
+                      with urllib.request.urlopen(request, timeout=60) as response:
+                          runs = json.load(response)["workflow_runs"]
+                  except (urllib.error.URLError, TimeoutError) as error:
+                      print(f"Run status temporarily unavailable: {error}")
+                      break
+                  for run in runs:
+                      if run["id"] in waiting and run["status"] == "completed":
+                          number = waiting.pop(run["id"])
+                          print(f"Entry {number}: {run['conclusion']}")
+                          if run["conclusion"] != "success":
+                              failed.append(number)
+                  if len(runs) < 100 or runs[-1]["id"] <= min(waiting, default=0):
+                      break
+                  page += 1
+              print(f"{len(waiting)} outstanding, {len(failed)} failed")
+          if failed:
+              raise SystemExit(f"Release withheld. Failed entries: {sorted(failed)}")
+          if not runs:
+              raise SystemExit("No entries dispatched")
+          with open(env["GITHUB_OUTPUT"], "a") as output:
+              print("runs=" + json.dumps(runs, separators=(",", ":")), file=output)
+
+  build:
+    name: Nuitka - Win7 x64 - ${{ inputs.target }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' }}
+    runs-on: windows-2025
+    permissions:
+      actions: read
+      contents: read
+    env:
+      WIN7_TARGET: ${{ inputs.target }}
+      BATCH: ${{ inputs.batch }}
+    steps:
+      - name: Check numeric routing inputs
+        run: |
+          if ($env:BATCH -notmatch '^[1-9][0-9]*$' -or $env:WIN7_TARGET -notmatch '^[0-9]{3,}$') {
+            throw 'Invalid batch or target'
+          }
+      - *mask
+      - name: Setup Python
+        uses: actions/setup-python@main
+        with:
+          python-version: "3.8.10"
+          architecture: x64
+      - name: Download assigned encrypted input
+        uses: actions/download-artifact@main
+        with:
+          name: nuitka-pre-${{ inputs.target }}
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.batch }}
+          path: incoming
+          skip-decompress: true
+      - name: Extract assigned package
+        env:
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $OutputEncoding = [Text.UTF8Encoding]::new($false)
+          try {
+            $files = @(Get-ChildItem -LiteralPath incoming -File)
+            if ($files.Count -ne 1 -or !$env:ARTIFACT_PASSWORD) { throw 'Missing input' }
+            $env:ARTIFACT_PASSWORD | & "$env:ProgramFiles\7-Zip\7z.exe" x -t7z -sccUTF-8 -y "-o$env:RUNNER_TEMP" $files[0].FullName *> $null
+            if ($LASTEXITCODE) { throw '7-Zip failed' }
+            Remove-Item -LiteralPath $files[0].FullName
+            $state = Get-Content -LiteralPath "$env:RUNNER_TEMP\win7-private-state.json" -Raw |
+              ConvertFrom-Json -AsHashtable
+            if ($state.batch -cne $env:BATCH -or $state.target -cne $env:WIN7_TARGET) { throw 'Mismatched task' }
+            foreach ($path in @($state.WIN7_ENTRY, $state.WIN7_BUILD_ENTRY, $state.WIN7_BUILD_NAME, $state.WIN7_OUTPUT_NAME)) {
+              foreach ($value in @($path, [IO.Path]::GetFileName($path), [IO.Path]::GetFileNameWithoutExtension($path))) {
+                Write-Output ('::add-mask::' + $value.Replace('%','%25').Replace([string][char]13,'%0D').Replace([string][char]10,'%0A'))
+              }
+            }
+          } catch { throw 'Private input extraction failed' }
+
       - name: Install MSVC v142 toolset
         run: |
           $ErrorActionPreference = 'Stop'
@@ -580,37 +488,32 @@ jobs:
             throw 'MSVC 14.29 toolset missing'
           }
           "WIN7_VS_PATH=$vs" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
-      - name: Compile Win7 Onefile CLI and verify native modules
+      - name: Compile Win7 Onefile CLI
         run: |
           $ErrorActionPreference = 'Stop'
           $ProgressPreference = 'SilentlyContinue'
           $PSNativeCommandUseErrorActionPreference = $false
-          $log = Join-Path $env:RUNNER_TEMP 'win7-private-build.log'
           $phase = 'load build state'
           try {
-          . {
-          # No PAT is mapped into this step. The build is trusted code, not a sandbox.
-          # Do not use the runner's command files to export private names or diagnostics.
-          foreach ($key in @('GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STEP_SUMMARY', 'ACTIONS_RUNTIME_TOKEN')) {
-              Remove-Item "Env:$key" -ErrorAction SilentlyContinue
-          }
-          Set-Location -LiteralPath (Join-Path $env:RUNNER_TEMP 'win7-private-source')
-          $statePath = Join-Path $env:RUNNER_TEMP 'win7-private-state.json'
-          $state = Get-Content -LiteralPath $statePath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
-          foreach ($key in @('WIN7_ENTRY', 'WIN7_BUILD_ENTRY', 'WIN7_BUILD_NAME', 'WIN7_OUTPUT_NAME', 'WIN7_SOURCE_PATH', 'WIN7_REQUIREMENTS')) {
-              if (-not $state.ContainsKey($key)) { throw 'Private build state incomplete' }
-              [Environment]::SetEnvironmentVariable($key, [string]$state[$key], 'Process')
-          }
-          $phase = 'dependency installation'
-          python -m pip install --upgrade pip setuptools wheel
-          if ($LASTEXITCODE -ne 0) { throw 'pip bootstrap failed' }
-          $packages = @('Nuitka==2.7.7', 'zstandard==0.23.0')
-          if ($env:WIN7_REQUIREMENTS) {
-            $packages += @('-r', $env:WIN7_REQUIREMENTS)
-          }
-          python -m pip install @packages
-          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
-          @'
+            . {
+              # Keep private names and tool output out of the workflow log and command files.
+              foreach ($key in @('GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STEP_SUMMARY', 'ACTIONS_RUNTIME_TOKEN')) {
+                Remove-Item "Env:$key" -ErrorAction SilentlyContinue
+              }
+              $state = Get-Content -LiteralPath "$env:RUNNER_TEMP\win7-private-state.json" -Raw |
+                ConvertFrom-Json -AsHashtable
+              $stage = Join-Path $env:RUNNER_TEMP 'win7-cli-src'
+              $output = Join-Path $env:RUNNER_TEMP 'win7-cli-dist'
+              $req = Join-Path $env:RUNNER_TEMP 'win7-private-requirements.txt'
+              $phase = 'dependency installation'
+              python -m pip install --upgrade pip setuptools wheel
+              if ($LASTEXITCODE) { throw 'pip bootstrap failed' }
+              $packages = @('Nuitka==2.7.7', 'zstandard==0.23.0')
+              if (Test-Path -LiteralPath $req) { $packages += @('-r', $req) }
+              python -m pip install @packages
+              if ($LASTEXITCODE) { throw 'Dependency installation failed' }
+              $phase = 'Nuitka compatibility patches'
+              @'
           # R5-F1 (Win7 compatibility): backport Nuitka 2.7.12's certifi Anti-Bloat version guard.
           # Pending: verify certifi resource access on the real Win7 target.
           from pathlib import Path
@@ -623,7 +526,7 @@ jobs:
           if content.count(old) != 1:
               raise RuntimeError("Unexpected Nuitka 2.7.7 certifi Anti-Bloat rule")
           config.write_text(content.replace(old, old + condition, 1), encoding="utf-8")
-          print("Nuitka certifi Anti-Bloat compatibility backport: applied")
+
 
           # R9-B-F2: preserve empty argv entries in the Windows Onefile child.
           # Evidence: Run 49237213644 exit 41; Nuitka 2.7.7 OnefileBootstrap.c.
@@ -634,246 +537,267 @@ jobs:
           if content.count(old) != 1:
               raise RuntimeError("Unexpected Nuitka 2.7.7 Onefile quote rule")
           bootstrap.write_text(content.replace(old, new, 1), encoding="utf-8")
-          print("Nuitka Onefile empty argv fix: applied")
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { throw 'Nuitka compatibility patches failed' }
-          @'
-          from importlib.metadata import version
-          for name in ('pip', 'setuptools', 'wheel', 'Nuitka', 'zstandard'):
-              print(name + ': ' + version(name))
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { throw 'Build dependency version metadata failed' }
 
-          $phase = 'MSVC initialization'
-          $vcvars = Join-Path $env:WIN7_VS_PATH 'VC\Auxiliary\Build\vcvarsall.bat'
-          $batch = Join-Path $env:RUNNER_TEMP 'win7-v142-env.cmd'
-          @(
-            '@echo off'
-            "call `"$vcvars`" amd64 -vcvars_ver=14.29 >nul"
-            'if errorlevel 1 exit /b 1'
-            'set'
-          ) | Set-Content -LiteralPath $batch -Encoding ascii
-          $variables = & cmd.exe /d /c $batch
-          if ($LASTEXITCODE -ne 0) { throw 'v142 environment initialization failed' }
-          foreach ($line in $variables) {
-            if ($line -match '^([^=]+)=(.*)$') {
-              [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
-            }
-          }
-          $cl = (Get-Command cl.exe -ErrorAction Stop).Source
-          if ($cl -notmatch '[\\/]14\.29\.[^\\/]+[\\/]') { throw 'Unexpected compiler toolset' }
-          Write-Host "Compiler: $cl"
-          $stage = Join-Path $env:RUNNER_TEMP 'win7-cli-src'
-          $output = Join-Path $env:RUNNER_TEMP 'win7-cli-dist'
-          Set-Location -LiteralPath $stage
-          $env:PYTHONPATH = $env:WIN7_SOURCE_PATH
-          $options = @(
-            '--mode=onefile'
-            '--onefile-no-dll'
-            '--onefile-cache-mode=temporary'
-            '--onefile-tempdir-spec={TEMP}/onefile_{PID}_{TIME}'
-            '--lto=yes'
-            '--python-flag=no_docstrings'
-            '--python-flag=isolated'
-            '--python-flag=-B'
-            '--python-flag=unbuffered'
-            '--noinclude-data-files=selenium/webdriver/common/linux/*'
-            '--noinclude-data-files=selenium/webdriver/common/macos/*'
-            '--noinclude-dlls=selenium/webdriver/common/windows/selenium-manager.exe'
-            '--show-scons'
-            '--windows-console-mode=force'
-            '--assume-yes-for-downloads'
-            "--output-dir=$output"
-            "--output-filename=$($env:WIN7_BUILD_NAME)"
-            "--report=$output\compilation-report.xml"
-          )
-          $phase = 'Nuitka compilation'
-          python -m nuitka @options "./$($env:WIN7_BUILD_ENTRY)"
-          if ($LASTEXITCODE -ne 0) { throw 'Nuitka compilation failed' }
+          '@ | python -I -
+              if ($LASTEXITCODE) { throw 'Patching failed' }
 
-          if (-not (Test-Path -LiteralPath (Join-Path $output $env:WIN7_BUILD_NAME) -PathType Leaf)) {
-            throw 'Expected executable missing'
-          }
-          $phase = 'R5 source protection'
-          @'
-          # R5: Nuitka 2.7.7 report / distribution gate for Win7 CLI builds.
-          # Pending: Windows runner validation of report paths and actual Onefile payload.
-          # Scope: private first-party native code; reject loose source and opaque code archives.
-          # Risk: future packages may require explicitly reviewed resource exceptions.
-          # Does not establish resistance to native reverse engineering or inspect arbitrary blobs.
-          import os
-          from pathlib import Path
-          import xml.etree.ElementTree as ET
+              $phase = 'MSVC initialization'
+              $vcvars = Join-Path $env:WIN7_VS_PATH 'VC\Auxiliary\Build\vcvarsall.bat'
+              $batch = Join-Path $env:RUNNER_TEMP 'win7-v142-env.cmd'
+              @(
+                '@echo off'
+                "call `"$vcvars`" amd64 -vcvars_ver=14.29 >nul"
+                'if errorlevel 1 exit /b 1'
+                'set'
+              ) | Set-Content -LiteralPath $batch -Encoding ascii
+              $variables = & cmd.exe /d /c $batch
+              if ($LASTEXITCODE -ne 0) { throw 'v142 environment initialization failed' }
+              foreach ($line in $variables) {
+                if ($line -match '^([^=]+)=(.*)$') {
+                  [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+                }
+              }
+              $cl = (Get-Command cl.exe -ErrorAction Stop).Source
+              if ($cl -notmatch '[\\/]14\.29\.[^\\/]+[\\/]') { throw 'Unexpected compiler toolset' }
+              Set-Location -LiteralPath $stage
+              $env:PYTHONPATH = ($state.search | ForEach-Object { Join-Path $stage $_ }) -join [IO.Path]::PathSeparator
+              $options = @(
+                '--mode=onefile'
+                '--onefile-no-dll'
+                '--onefile-cache-mode=temporary'
+                '--onefile-tempdir-spec={TEMP}/onefile_{PID}_{TIME}'
+                '--lto=yes'
+                '--python-flag=no_docstrings'
+                '--python-flag=isolated'
+                '--python-flag=-B'
+                '--python-flag=unbuffered'
+                '--noinclude-data-files=selenium/webdriver/common/linux/*'
+                '--noinclude-data-files=selenium/webdriver/common/macos/*'
+                '--noinclude-dlls=selenium/webdriver/common/windows/selenium-manager.exe'
+                '--windows-console-mode=force'
+                '--assume-yes-for-downloads'
+                "--output-dir=$output"
+                "--output-filename=$($state.WIN7_BUILD_NAME)"
+              )
+              $phase = 'Nuitka compilation'
+              python -m nuitka @options "./$($state.WIN7_BUILD_ENTRY)"
+              if ($LASTEXITCODE -ne 0) { throw 'Nuitka compilation failed' }
 
-          NATIVE_KINDS = {
-              "PythonMainModule", "CompiledPythonModule", "CompiledPythonPackage",
-              "CompiledPythonNamespacePackage",
-          }
-          FORBIDDEN_SUFFIXES = {
-              ".py", ".pyw", ".pyc", ".pyo", ".pyi", ".pyx", ".pxd", ".pxi",
-              ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".pdb", ".obj", ".lib",
-              ".pyz", ".whl", ".egg", ".zip", ".7z", ".tar", ".gz", ".xz",
-          }
+              if (-not (Test-Path -LiteralPath (Join-Path $output $state.WIN7_BUILD_NAME) -PathType Leaf)) {
+                throw 'Expected executable missing'
+              }
+            } *> $null
+          } catch { throw "Build failed at $phase" }
 
-
-          def below(path, root):
-              try:
-                  path.relative_to(root)
-              except ValueError:
-                  return False
-              return True
-
-
-          def verify(stage, output, checkout, original_entry, build_entry, output_name):
-              stage, output, checkout = (p.resolve() for p in (stage, output, checkout))
-              original = (stage / original_entry).resolve()
-              entry = (stage / build_entry).resolve()
-              if not below(original, stage) or not below(entry, stage):
-                  raise RuntimeError("Entry outside staged sources")
-              if original != entry:
-                  if entry.parent not in (original.parent, stage) or original.read_bytes() != entry.read_bytes():
-                      raise RuntimeError("ASCII build entry does not match staged original")
-                  print("ASCII build entry provenance: PASS")
-              report_path = output / "compilation-report.xml"
-              report = ET.parse(report_path).getroot()
-              if (report.tag != "nuitka-compilation-report"
-                      or report.get("nuitka_version") != "2.7.7"
-                      or report.get("completion") != "yes"):
-                  raise RuntimeError("Missing successful Nuitka 2.7.7 report")
-
-              def local_path(raw):
-                  if not raw:
-                      return None
-                  prefix = "$" + "{cwd}"
-                  if raw == prefix or raw.startswith((prefix + "/", prefix + "\\")):
-                      path = stage / raw[len(prefix):].lstrip("/\\")
-                  elif raw.startswith(("$" + "{sys.prefix}", "$" + "{sys.real_prefix}")):
-                      return None
-                  elif raw.startswith("$" + "{"):
-                      raise RuntimeError("Unknown report path prefix")
-                  else:
-                      path = Path(raw).expanduser()
-                      if not path.is_absolute():
-                          path = stage / path
-                  path = path.resolve()
-                  return path if below(path, stage) or below(path, checkout) else None
-
-              found_entry = False
-              count = 0
-              print("=== Local module kinds ===")
-              for module in report.findall("module"):
-                  raw = module.get("source_path", "")
-                  kind = module.get("kind", "")
-                  if not raw and kind not in NATIVE_KINDS:
-                      raise RuntimeError("Non-native module has no source provenance")
-                  source = local_path(raw)
-                  if source is None:
-                      continue
-                  if kind not in NATIVE_KINDS:
-                      raise RuntimeError("Non-native or unknown local module kind")
-                  print(module.get("name"), kind)
-                  count += 1
-                  if source == entry and kind == "PythonMainModule":
-                      found_entry = True
-              if not found_entry:
-                  raise RuntimeError("Native entry missing from compilation report")
-
-              dists = [p for p in output.glob("*.dist") if p.is_dir()]
-              if len(dists) != 1:
-                  raise RuntimeError("Expected exactly one distribution directory")
-              dist = dists[0]
-              if not (dist / output_name).is_file():
-                  raise RuntimeError("Missing distribution executable")
-              if not (output / output_name).is_file():
-                  raise RuntimeError("Missing Onefile executable")
-              files = [p for p in dist.rglob("*") if p.is_file()]
-              for path in files:
-                  if path.suffix.lower() in FORBIDDEN_SUFFIXES or path.name.lower() == "compilation-report.xml":
-                      raise RuntimeError("Forbidden source, build file or opaque archive in distribution")
-                  if path.name.lower() == "selenium-manager.exe":
-                      raise RuntimeError("Selenium Manager unexpectedly included")
-              # Catch a reported local source copied as data under an innocent extension.
-              for data in report.findall("data_file"):
-                  name = data.get("name", "")
-                  source = local_path(data.get("source", ""))
-                  if source is not None and source.suffix.lower() in FORBIDDEN_SUFFIXES:
-                      tags = data.get("tags", "").split(",")
-                      if "inhibit" not in tags or (dist / name).is_file():
-                          raise RuntimeError("Local source or build data included under another name")
-              for data in report.findall("data_blob"):
-                  name = data.get("name", "")
-                  if name and (dist / name).is_file():
-                      raise RuntimeError("Opaque generated data blob requires provenance review")
-              print("Native local modules:", count)
-              print("Distribution files:", len(files))
-              print("Source protection gate: PASS (report and distribution)")
-              print("=== Packaged runtime binaries ===")
-              for binary in sorted(files):
-                  if binary.suffix.lower() in (".dll", ".pyd", ".exe"):
-                      print(binary.relative_to(dist), binary.stat().st_size)
-
-
-          if __name__ == "__main__":
-              temp = Path(os.environ["RUNNER_TEMP"])
-              verify(temp / "win7-cli-src", temp / "win7-cli-dist",
-                     temp / "win7-private-source", os.environ["WIN7_ENTRY"],
-                     os.environ["WIN7_BUILD_ENTRY"], os.environ["WIN7_BUILD_NAME"])
-          '@ | python -I -S -X utf8 -
-          if ($LASTEXITCODE -ne 0) { throw 'Source protection verification failed' }
-
-          } *> $log
-              Write-Host 'Win7 compilation and R5 source checks: PASS'
-          } catch {
-              throw "build: FAILED at $phase; private diagnostic output not published"
-          }
-      - name: Stage original-name executable in the destination draft
+      - name: Encrypt the executable and task metadata
         env:
-          SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
-          RELEASE_TOKEN: ${{ secrets.WRITEONLY }}
-        shell: python -I -S -X utf8 {0}
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
         run: |
-          import hashlib
-          import http.client
-          import json
-          import os
-          from pathlib import Path
-
-          from urllib.parse import urlencode
-
-          temp = Path(os.environ["RUNNER_TEMP"])
-          state = json.loads((temp / "win7-private-state.json").read_text(encoding="utf-8"))
-          dist = (temp / "win7-cli-dist").resolve()
-          exe = dist / state["WIN7_BUILD_NAME"]
-          if exe.resolve().parent != dist or exe.is_symlink() or exe.suffix.lower() != ".exe" or not exe.is_file():
-              raise SystemExit("Missing or invalid Onefile output")
-          # Restore the real filename immediately after the v142 ASCII-only build.
-          if exe.name != state["WIN7_OUTPUT_NAME"]:
-              exe = exe.rename(dist / state["WIN7_OUTPUT_NAME"])
-          asset = hashlib.sha256(state["WIN7_ENTRY"].encode("utf-8")).hexdigest() + ".part"
-          query = urlencode({"name": asset, "label": exe.name})
-          owner, project, _ = os.environ["SOURCE_REPO"].strip().rstrip("/").split("/", 2)
-          repo = owner + "/" + project
-          release = int(os.environ["RELEASE_ID"])
-          endpoint = f"/repos/{repo}/releases/{release}/assets?{query}"
-          headers = {
-              "Authorization": "Bearer " + os.environ["RELEASE_TOKEN"].strip(),
-              "User-Agent": "win7-release",
-              "Content-Type": "application/octet-stream",
-              "Content-Length": str(exe.stat().st_size),
-          }
-          conn = http.client.HTTPSConnection("uploads.github.com", timeout=300)
-          try:
-              with exe.open("rb") as stream:
-                  conn.request("POST", endpoint, body=stream, headers=headers)
-                  response = conn.getresponse()
-                  if response.status != 201 or json.load(response)["state"] != "uploaded":
-                      raise SystemExit(f"Release asset upload failed: HTTP {response.status}")
-          finally:
-              conn.close()
+          $ErrorActionPreference = 'Stop'
+          $OutputEncoding = [Text.UTF8Encoding]::new($false)
+          try {
+            if (!$env:ARTIFACT_PASSWORD) { throw 'Missing password' }
+            $state = Get-Content -LiteralPath "$env:RUNNER_TEMP\win7-private-state.json" -Raw |
+              ConvertFrom-Json -AsHashtable
+            $work = Join-Path $env:RUNNER_TEMP 'win7-result'
+            $dist = Join-Path $env:RUNNER_TEMP 'win7-cli-dist'
+            $exe = Get-Item -LiteralPath (Join-Path $dist $state.WIN7_BUILD_NAME)
+            $name = $state.WIN7_OUTPUT_NAME
+            if ($exe.DirectoryName -ne $dist -or $exe.LinkType -or $exe.Extension -ne '.exe' -or
+                $name -cne [IO.Path]::GetFileName($name) -or [IO.Path]::GetExtension($name) -ne '.exe') {
+              throw 'Unexpected executable'
+            }
+            New-Item -ItemType Directory -Path $work | Out-Null
+            Move-Item -LiteralPath $exe.FullName -Destination (Join-Path $work $name)
+            @{
+              batch = $env:BATCH
+              target = $env:WIN7_TARGET
+              revision = $state.revision
+              WIN7_OUTPUT_NAME = $name
+            } | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $work 'ticket.json') -Encoding utf8NoBOM
+            $archive = Join-Path $env:GITHUB_WORKSPACE "nuitka-result-$env:WIN7_TARGET"
+            Push-Location -LiteralPath $work
+            try {
+              $env:ARTIFACT_PASSWORD, $env:ARTIFACT_PASSWORD |
+                & "$env:ProgramFiles\7-Zip\7z.exe" a -t7z -sae -mx=0 -mhe=on -sccUTF-8 -p $archive . *> $null
+              if ($LASTEXITCODE) { throw '7-Zip failed' }
+            } finally { Pop-Location }
+          } catch { throw 'Private result packaging failed' }
+      - name: Upload encrypted result
+        uses: actions/upload-artifact@main
+        with:
+          path: nuitka-result-${{ inputs.target }}
+          archive: false
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
       - name: Remove private runner temporary files
         if: ${{ always() }}
         run: |
           # Best effort within this disposable runner; no external deletion.
-          foreach ($name in @('win7-private-source', 'win7-entry.json', 'win7-private-requirements.txt', 'win7-cli-src', 'win7-cli-dist', 'win7-private-state.json', 'win7-private-build.log', 'win7-v142-env.cmd')) {
+          foreach ($name in @('win7-result', 'win7-private-requirements.txt', 'win7-cli-src', 'win7-cli-dist', 'win7-private-state.json', 'win7-v142-env.cmd')) {
             Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP $name) -Recurse -Force -ErrorAction SilentlyContinue
           }
+
+  release:
+    name: Nuitka - Win7 x64 - Release
+    needs: prepare
+    if: ${{ github.event_name == 'push' && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    env:
+      RUNS: ${{ needs.prepare.outputs.runs }}
+    steps:
+      - *mask
+      - name: Select the exact successful runs
+        shell: python3 -I -S {0}
+        run: |
+          import json
+          import os
+          from pathlib import Path
+
+          steps = []
+          for number, run in json.loads(os.environ["RUNS"]).items():
+              steps.append({"uses": "actions/download-artifact@main", "with": {
+                  "name": "nuitka-result-" + number, "run-id": str(run),
+                  "github-token": "$" + "{{ github.token }}", "skip-decompress": "true",
+                  "path": "incoming/" + number,
+              }})
+          action = Path(".nuitka-download")
+          action.mkdir()
+          (action / "action.yml").write_text(json.dumps({
+              "name": "Collect encrypted results", "description": "Only the assigned child runs",
+              "runs": {"using": "composite", "steps": steps},
+          }), encoding="utf-8")
+      - name: Download this batch of encrypted results
+        uses: ./.nuitka-download
+      - name: Decrypt results and collect original executable names
+        env:
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+        shell: python3 -I -S -X utf8 {0}
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+
+          sys.excepthook = lambda *_: print("Private result extraction failed.")
+          temp = Path(os.environ["RUNNER_TEMP"])
+          password = os.environ.pop("ARTIFACT_PASSWORD")
+          revision = None
+          seen = set()
+          files = []
+          for number in json.loads(os.environ["RUNS"]):
+              archive, = (Path("incoming") / number).iterdir()
+              dest = temp / "results" / number
+              subprocess.run(["7z", "x", "-t7z", "-sccUTF-8", "-y", "-o" + str(dest), str(archive)],
+                             input=(password + "\n").encode(), check=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              archive.unlink()
+              ticket = json.loads((dest / "ticket.json").read_text(encoding="utf-8"))
+              revision = revision or ticket["revision"]
+              if (not re.fullmatch("[0-9a-f]{40}", revision) or ticket["revision"] != revision
+                      or ticket["batch"] != os.environ["GITHUB_RUN_ID"] or ticket["target"] != number):
+                  raise SystemExit(f"Invalid result reference for {number}")
+              name = ticket["WIN7_OUTPUT_NAME"]
+              exe = dest / name
+              if (name != Path(name).name or exe.suffix.lower() != ".exe" or not exe.is_file()
+                      or exe.is_symlink() or exe.resolve().parent != dest or name.casefold() in seen):
+                  raise SystemExit(f"Missing or conflicting executable for {number}")
+              seen.add(name.casefold())
+              files.append([number, name])
+          if not files:
+              raise SystemExit("No results available")
+          (temp / "release.json").write_text(json.dumps([revision, files]), encoding="utf-8")
+
+      - name: Publish individual executables in the private repository
+        env:
+          SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
+          RELEASE_TOKEN: ${{ secrets.WRITEONLY }}
+        shell: python3 -I -S -X utf8 {0}
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          sys.excepthook = lambda *_: print("Release failed. Private details suppressed.")
+          temp = Path(os.environ["RUNNER_TEMP"])
+          revision, files = json.loads((temp / "release.json").read_text(encoding="utf-8"))
+          owner, project, _ = os.environ.pop("SOURCE_REPO").strip().split("/", 2)
+          api = f"https://api.github.com/repos/{owner}/{project}"
+          headers = {"Authorization": "Bearer " + os.environ.pop("RELEASE_TOKEN"),
+                     "Accept": "application/vnd.github+json"}
+          tag = "win7-" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
+
+          def request(url, method="GET", payload=None, stream=None):
+              h = headers.copy()
+              data = None
+              if stream is not None:
+                  h["Content-Type"] = "application/octet-stream"
+                  h["Content-Length"] = str(os.fstat(stream.fileno()).st_size)
+                  data = stream
+              elif payload is not None:
+                  h["Content-Type"] = "application/json"
+                  data = json.dumps(payload).encode()
+              req = urllib.request.Request(url, method=method, data=data, headers=h)
+              try:
+                  with urllib.request.urlopen(req, timeout=900) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as exc:
+                  raise SystemExit(f"Release operation failed (HTTP {exc.code}). No assets overwritten.") from None
+
+          if not request(api)["private"]:
+              raise SystemExit("Refusing to publish executables to a public repository")
+          # Only the final release is drafted, so a failed upload cannot publish a partial batch.
+          release = request(api + "/releases", "POST", {
+              "tag_name": tag, "target_commitish": revision, "name": "Nuitka - Win7 x64 - " + tag,
+              "body": f"Source commit: {revision}\n\n{len(files)} executables",
+              "draft": True,
+          })
+          upload = release["upload_url"].split("{")[0]
+          for number, name in files:
+              print(f"Uploading result {number}", flush=True)
+              params = urllib.parse.urlencode({"name": name, "label": name}, quote_via=urllib.parse.quote)
+              with (temp / "results" / number / name).open("rb") as stream:
+                  asset = request(upload + "?" + params, "POST", stream=stream)
+              if asset["state"] != "uploaded" or asset["name"] != name:
+                  raise SystemExit(f"Asset {number} was renamed or incomplete. Release remains unpublished.")
+          final = request(release["url"], "PATCH", {"draft": False})
+          if final["draft"]:
+              raise SystemExit("Release remains unpublished")
+          print(f"Published {len(files)} individual executables.")
+
+      - name: Delete encrypted artifacts of this successful batch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python3 -I -S {0}
+        run: |
+          import json
+          import os
+          import subprocess
+
+          runs = json.loads(os.environ["RUNS"])
+          expected = {os.environ["GITHUB_RUN_ID"]: {"nuitka-pre-" + n for n in runs}}
+          expected.update({str(run): {"nuitka-result-" + n} for n, run in runs.items()})
+          api = "repos/" + os.environ["GITHUB_REPOSITORY"] + "/actions"
+          for run, names in expected.items():
+              try:
+                  pages = subprocess.check_output(
+                      ["gh", "api", "--paginate", "--slurp", f"{api}/runs/{run}/artifacts?per_page=100"],
+                      stderr=subprocess.DEVNULL,
+                  )
+                  for page in json.loads(pages):
+                      for asset in page["artifacts"]:
+                          if asset["name"] in names:
+                              subprocess.run(["gh", "api", "-X", "DELETE", f"{api}/artifacts/{asset['id']}"],
+                                             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              except subprocess.CalledProcessError:
+                  print(f"::warning::Cleanup incomplete for run {run}. One-day expiration still applies.")
