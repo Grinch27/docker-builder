@@ -1,9 +1,9 @@
 # Install as .github/workflows/(nuitka)build_for_win7(dev).yml in the builder repository.
 # A push prepares encrypted per-entry inputs and dispatches one Windows run per entry.
-# Only the final Linux job uploads individual executables to the private repository.
+# Linux publishes immediately and exits after dispatch. Each Windows run owns one EXE.
 name: Nuitka - Win7 x64
 
-run-name: Nuitka - Win7 x64 - ${{ inputs.target || 'Prepare' }}
+run-name: Nuitka - Win7 x64 - ${{ inputs.target || 'Prepare and dispatch' }}
 
 on:
   push:
@@ -34,7 +34,7 @@ env:
 
 jobs:
   prepare:
-    name: Nuitka - Win7 x64 - Prepare
+    name: Nuitka - Win7 x64 - Prepare and dispatch
     if: ${{ github.event_name == 'push' && github.event.repository.private == false && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
@@ -43,8 +43,6 @@ jobs:
     defaults:
       run:
         shell: bash
-    outputs:
-      runs: ${{ steps.dispatch.outputs.runs }}
     steps:
       - &password
         name: Require artifact password
@@ -133,9 +131,6 @@ jobs:
           for value in sorted(masks):
               escaped = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
               print("::add-mask::" + escaped)
-          names = [Path(e).with_suffix(".exe").name.casefold() for e in entries]
-          if len(set(names)) != len(names):
-              raise SystemExit("Duplicate executable names across directories. Release assets must be unique.")
           print(f"Discovered {len(entries)} Python entries recursively")
           folder = Path(folder)
           stage = temp / "win7-staged"
@@ -315,6 +310,35 @@ jobs:
           for index, entry in enumerate(entries, 1):
               package(f"{index:03d}", Path(entry))
 
+      - name: Select or publish the private release
+        env:
+          # Leave empty for a new release per batch. Set a fixed tag to reuse that release.
+          RELEASE_TAG: ''
+          SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
+          GH_TOKEN: ${{ secrets.WRITEONLY }}
+        run: |
+          set -euo pipefail
+          exec 2>/dev/null
+          repo=$(cut -d/ -f1,2 <<< "$SOURCE_REPO")
+          [[ $(gh api "repos/$repo" --jq .private) == true ]] ||
+            { echo '::error::A private destination is required'; exit 1; }
+          revision=$(<"$RUNNER_TEMP/win7-revision")
+          tag=${RELEASE_TAG:-win7-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT}
+          api="repos/$repo/releases"
+          ticket="$RUNNER_TEMP/win7-release.json"
+          if [[ -n $RELEASE_TAG ]] && gh api "$api/tags/$(jq -rn --arg t "$tag" '$t | @uri')" \
+            --jq '{id,tag_name,immutable,draft}' > "$ticket"; then
+            echo 'Using the configured release'
+          else
+            gh api "$api" -f tag_name="$tag" -f target_commitish="$revision" \
+              -f name="Nuitka - Win7 x64 - $tag" -F draft=false \
+              --jq '{id,tag_name,immutable,draft}' > "$ticket" ||
+              { echo '::error::Release creation failed'; exit 1; }
+          fi
+          jq -e --arg tag "$tag" '.tag_name == $tag and .draft == false and .immutable != true and (.id|type) == "number"' \
+            "$ticket" >/dev/null || { echo '::error::This release cannot accept uploads'; exit 1; }
+          echo 'Windows jobs will upload executables independently.'
+
       - name: Encrypt one input per target
         env:
           ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
@@ -324,6 +348,7 @@ jobs:
           for work in "$RUNNER_TEMP"/win7-packages/*; do
             number=$(basename "$work")
             [[ $number =~ ^[0-9]{3,}$ ]] || exit 1
+            cp "$RUNNER_TEMP/win7-release.json" "$work/"
             (
               cd "$work" || exit 1
               printf '%s\n%s\n' "$ARTIFACT_PASSWORD" "$ARTIFACT_PASSWORD" |
@@ -340,8 +365,7 @@ jobs:
       - name: Upload encrypted inputs
         uses: ./.nuitka-upload
 
-      - name: Dispatch independent Windows runs and await completion
-        id: dispatch
+      - name: Dispatch Windows builds without waiting
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -349,7 +373,6 @@ jobs:
           api="repos/$GITHUB_REPOSITORY/actions"
           workflow=$(gh api "$api/runs/$GITHUB_RUN_ID" --jq .workflow_id)
           [[ $workflow =~ ^[1-9][0-9]*$ ]] || { echo '::error::Missing workflow ID'; exit 1; }
-          runs='{}'
           for input in nuitka-pre-*; do
             number=${input##*-}
             id=$(jq -cn --arg batch "$GITHUB_RUN_ID" --arg target "$number" \
@@ -357,24 +380,9 @@ jobs:
               gh api "$api/workflows/$workflow/dispatches" -H 'X-GitHub-Api-Version: 2026-03-10' \
                 --input - --jq .workflow_run_id)
             [[ $id =~ ^[1-9][0-9]*$ ]] || { echo "::error::No run ID for $number"; exit 1; }
-            runs=$(jq -c --arg n "$number" --arg id "$id" '.[$n]=$id' <<< "$runs")
             echo "Entry $number $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
             sleep 1.5
           done
-
-          # All children have already been dispatched. Wait only on unfinished runs.
-          failed=0
-          while read -r number id; do
-            while true; do
-              status=$(gh api "$api/runs/$id" --jq 'if .status=="completed" then .conclusion else "pending" end')
-              [[ $status == pending ]] || break
-              sleep 30
-            done
-            echo "Entry $number $status"
-            if [[ $status != success ]]; then failed=1; fi
-          done < <(jq -r 'to_entries[] | [.key,.value] | @tsv' <<< "$runs")
-          (( failed == 0 )) || { echo '::error::Release withheld because builds failed'; exit 1; }
-          echo "runs=$runs" >> "$GITHUB_OUTPUT"
 
   build:
     name: Nuitka - Win7 x64 - ${{ inputs.target }}
@@ -546,144 +554,64 @@ jobs:
             } *> $null
           } catch { throw "Build failed at $phase" }
 
-      - name: Encrypt the executable and task metadata
-        env:
-          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $OutputEncoding = [Text.UTF8Encoding]::new($false)
-          try {
-            if (!$env:ARTIFACT_PASSWORD) { throw 'Missing password' }
-            $state = Get-Content -LiteralPath "$env:RUNNER_TEMP\win7-private-state.json" -Raw |
-              ConvertFrom-Json -AsHashtable
-            $work = Join-Path $env:RUNNER_TEMP 'win7-result'
-            $dist = Join-Path $env:RUNNER_TEMP 'win7-cli-dist'
-            $exe = Get-Item -LiteralPath (Join-Path $dist $state.WIN7_BUILD_NAME)
-            $name = $state.WIN7_OUTPUT_NAME
-            if ($exe.DirectoryName -ne $dist -or $exe.LinkType -or $exe.Extension -ne '.exe' -or
-                $name -cne [IO.Path]::GetFileName($name) -or [IO.Path]::GetExtension($name) -ne '.exe') {
-              throw 'Unexpected executable'
-            }
-            New-Item -ItemType Directory -Path $work | Out-Null
-            Move-Item -LiteralPath $exe.FullName -Destination (Join-Path $work $name)
-            @{
-              batch = $env:BATCH
-              target = $env:WIN7_TARGET
-              revision = $state.revision
-              WIN7_OUTPUT_NAME = $name
-            } | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $work 'ticket.json') -Encoding utf8NoBOM
-            $archive = Join-Path $env:GITHUB_WORKSPACE "nuitka-result-$env:WIN7_TARGET"
-            Push-Location -LiteralPath $work
-            try {
-              $env:ARTIFACT_PASSWORD, $env:ARTIFACT_PASSWORD |
-                & "$env:ProgramFiles\7-Zip\7z.exe" a -t7z -sae -mx=0 -mhe=on -sccUTF-8 -p $archive . *> $null
-              if ($LASTEXITCODE) { throw '7-Zip failed' }
-            } finally { Pop-Location }
-          } catch { throw 'Private result packaging failed' }
-      - name: Upload encrypted result
-        uses: actions/upload-artifact@main
-        with:
-          path: nuitka-result-${{ inputs.target }}
-          archive: false
-          retention-days: 1
-          if-no-files-found: error
-          overwrite: true
-
-  release:
-    name: Nuitka - Win7 x64 - Release
-    needs: prepare
-    if: ${{ github.event_name == 'push' && needs.prepare.result == 'success' }}
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        shell: bash
-    permissions:
-      actions: read
-      contents: read
-    env:
-      RUNS: ${{ needs.prepare.outputs.runs }}
-    steps:
-      - *password
-      - *mask
-      - name: Select successful child runs
-        run: |
-          set -euo pipefail
-          mkdir .nuitka-download
-          jq -e '
-            select(length > 0) |
-            {name:"Collect results",description:"Download only this batch",
-             runs:{using:"composite",steps:[to_entries[] | {
-               uses:"actions/download-artifact@main",
-               with:{name:("nuitka-result-" + .key),"run-id":.value,
-                     "github-token":("$" + "{{ github.token }}"),"skip-decompress":"true",
-                     path:("incoming/" + .key)}
-             }]}}' <<< "$RUNS" > .nuitka-download/action.yml
-
-      - name: Download encrypted results
-        uses: ./.nuitka-download
-
-      - name: Decrypt and collect individual executables
-        env:
-          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
-        run: |
-          set -euo pipefail
-          exec 2>/dev/null
-          revision=''
-          mkdir -p "$RUNNER_TEMP/results"
-          for number in $(jq -r 'keys[]' <<< "$RUNS"); do
-            [[ $number =~ ^[0-9]{3,}$ ]] || exit 1
-            echo "Collecting result $number"
-            dir="$RUNNER_TEMP/results/$number"
-            files=("incoming/$number/"*)
-            [[ ${#files[@]} == 1 && -f ${files[0]} ]] || exit 1
-            printf '%s\n' "$ARTIFACT_PASSWORD" |
-              7z x -t7z -sccUTF-8 -y "-o$dir" "${files[0]}" >/dev/null
-            ticket="$dir/ticket.json"
-            jq -e --arg n "$number" --arg batch "$GITHUB_RUN_ID" '
-              .batch==$batch and .target==$n and (.revision|test("^[0-9a-f]{40}$"))
-              and (.WIN7_OUTPUT_NAME|test("^[^/\\\\\r\n]+\\.exe$"))
-            ' "$ticket" >/dev/null
-            sha=$(jq -r .revision "$ticket")
-            if [[ -z $revision ]]; then revision=$sha; fi
-            [[ $revision == "$sha" ]] || { echo '::error::Mixed source revisions'; exit 1; }
-            name=$(jq -r .WIN7_OUTPUT_NAME "$ticket")
-            [[ -f $dir/$name && ! -L $dir/$name ]] || { echo "::error::Missing result $number"; exit 1; }
-          done
-          [[ -n $revision ]] || exit 1
-          printf '%s' "$revision" > "$RUNNER_TEMP/revision"
-
-      - name: Publish individual executables to the private repository
+      - name: Prepare original EXE and confirm the private release
+        id: destination
         env:
           SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
           GH_TOKEN: ${{ secrets.WRITEONLY }}
         run: |
-          set -euo pipefail
-          exec 2>/dev/null
-          repo=$(cut -d/ -f1,2 <<< "$SOURCE_REPO")
-          [[ $repo =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]] || exit 1
-          [[ $(gh api "repos/$repo" --jq .private) == true ]] ||
-            { echo '::error::A private destination is required'; exit 1; }
-          revision=$(<"$RUNNER_TEMP/revision")
-          tag="win7-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          count=$(jq length <<< "$RUNS")
-          api="repos/$repo/releases"
-          release=$(gh api "$api" -f tag_name="$tag" -f target_commitish="$revision" \
-            -f name="Nuitka - Win7 x64 - $tag" -f body="Source commit $revision · $count executables" \
-            -F draft=true --jq .id)
-          [[ $release =~ ^[1-9][0-9]*$ ]] || exit 1
-          uploaded=0
-          for dir in "$RUNNER_TEMP"/results/*; do
-            echo "Uploading result $(basename "$dir")"
-            name=$(jq -r .WIN7_OUTPUT_NAME "$dir/ticket.json")
-            encoded=$(jq -rn --arg name "$name" '$name|@uri')
-            url="https://uploads.github.com/repos/$repo/releases/$release/assets?name=$encoded&label=$encoded"
-            printf 'Authorization: Bearer %s\n' "$GH_TOKEN" |
-              curl --silent --fail --header @- --header 'Content-Type: application/octet-stream' \
-                --request POST --upload-file "$dir/$name" "$url" |
-              jq -e --arg name "$name" '.state=="uploaded" and .name==$name' >/dev/null ||
-              { echo '::error::Upload failed or name changed. Release remains a draft.'; exit 1; }
-            ((uploaded+=1))
-          done
-          (( uploaded == count )) || exit 1
-          gh api -X PATCH "$api/$release" -F draft=false | jq -e '.draft==false' >/dev/null
-          echo "Published $count individual executables."
+          $ErrorActionPreference = 'Stop'
+          $phase = 'read upload metadata'
+          try {
+            $state = Get-Content -LiteralPath "$env:RUNNER_TEMP\win7-private-state.json" -Raw | ConvertFrom-Json
+            $ticket = Get-Content -LiteralPath "$env:RUNNER_TEMP\win7-release.json" -Raw | ConvertFrom-Json
+            $owner, $repo, $folder = $env:SOURCE_REPO.Trim().Split('/', 3)
+            $tag = $ticket.tag_name
+            $name = $state.WIN7_OUTPUT_NAME
+            $build = $state.WIN7_BUILD_NAME
+            if ($owner -notmatch '^[A-Za-z0-9-]+$' -or $repo -notmatch '^[A-Za-z0-9_.-]+$' -or
+                !$folder -or !$tag -or $tag -match '[\r\n]' -or $ticket.id -notmatch '^[1-9][0-9]*$' -or
+                $state.batch -cne $env:BATCH -or $state.target -cne $env:WIN7_TARGET -or
+                $name -cne ([IO.Path]::GetFileNameWithoutExtension($state.WIN7_ENTRY) + '.exe') -or
+                $name -match '[:\\/\r\n]' -or ($build -cne $name -and $build -cne 'win7_entry.exe')) {
+              throw 'Invalid upload metadata'
+            }
+            foreach ($value in @($owner, $repo, $tag, $name, [uri]::EscapeDataString($name), [uri]::EscapeDataString($tag))) {
+              Write-Output ('::add-mask::' + $value.Replace('%', '%25'))
+            }
+
+            $phase = 'confirm private destination'
+            $api = "repos/$owner/$repo"
+            $private = gh api $api --jq '.private' 2>$null
+            if ($LASTEXITCODE -ne 0 -or $private -cne 'true') { throw 'Private repository required' }
+            $release = gh api "$api/releases/$($ticket.id)" --jq '{tag_name,draft,immutable}' 2>$null | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $release.tag_name -cne $tag -or $release.draft -or $release.immutable) {
+              throw 'Release unavailable'
+            }
+
+            $phase = 'stage executable'
+            $dist = Get-Item -LiteralPath "$env:RUNNER_TEMP\win7-cli-dist"
+            $file = Get-Item -LiteralPath (Join-Path $dist.FullName $build)
+            if ($dist.LinkType -or $file.LinkType -or $file.PSIsContainer -or !$file.Length) { throw 'Invalid EXE' }
+            # A clean directory keeps private names out of action inputs and glob expressions.
+            $stage = New-Item -ItemType Directory -Path "$env:GITHUB_WORKSPACE\win7-upload"
+            Move-Item -LiteralPath $file.FullName -Destination (Join-Path $stage.FullName $name)
+            @("owner=$owner", "repo=$repo", "tag=$tag") | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
+          } catch { throw "Release preparation failed at $phase" }
+
+      - name: Upload executable to the published release
+        uses: ncipollo/release-action@main
+        with:
+          token: ${{ secrets.WRITEONLY }}
+          owner: ${{ steps.destination.outputs.owner }}
+          repo: ${{ steps.destination.outputs.repo }}
+          tag: ${{ steps.destination.outputs.tag }}
+          artifacts: 'win7-upload/*.exe'
+          allowUpdates: true
+          replacesArtifacts: true
+          removeArtifacts: false
+          artifactErrorsFailBuild: true
+          omitNameDuringUpdate: true
+          omitBodyDuringUpdate: true
+          omitDraftDuringUpdate: true
+          omitPrereleaseDuringUpdate: true
