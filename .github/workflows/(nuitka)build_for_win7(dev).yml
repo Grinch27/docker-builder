@@ -1,8 +1,8 @@
 # One pinned source tree, one fresh hosted Windows VM per tracked Python entry.
 # Publish one ZIP with the original relative paths and .exe suffixes. Never run the binaries in CI.
-name: Nuitka - build for Win7 (dev)
+name: Nuitka - Win7 x64
 
-run-name: ${{ inputs.target && format('Win7 batch {0} / {1}', inputs.batch, inputs.target) || 'Win7 recursive build and release' }}
+run-name: Nuitka - Win7 x64 - ${{ inputs.target || 'Publish' }}
 
 on:
   push:
@@ -17,7 +17,7 @@ on:
         required: true
       target:
         description: Entry number
-        type: string
+        type: number
         required: true
       draft:
         description: Destination draft ID
@@ -37,13 +37,12 @@ defaults:
     shell: pwsh
 
 env:
-  PATH_TO_NUITKA: Browser
   PYTHONUTF8: "1"
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
 jobs:
   runner-image:
-    name: Recursively discover, dispatch and publish
+    name: Nuitka - Win7 x64 - Publish
     if: ${{ github.event_name == 'push' && github.event.repository.private == false && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
@@ -72,7 +71,7 @@ jobs:
         uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
         with:
           os: windows
-      - name: Pin source, enumerate entries and create draft
+      - name: Clone main, scan the configured directory and create the draft
         id: source
         env:
           SOURCE_TOKEN: ${{ secrets.WRITEONLY }}
@@ -91,12 +90,21 @@ jobs:
           import urllib.parse
           import urllib.error
 
-          repo = os.environ.pop("SOURCE_REPO", "").strip()
+          spec = os.environ.pop("SOURCE_REPO", "").strip().rstrip("/")
+          parts = spec.split("/", 2)
+          if len(parts) != 3:
+              raise SystemExit("Set REPO_TO_NUITKA to owner/repository/path")
+          owner, project, folder = parts
+          repo = owner + "/" + project
+          if (not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo) or project in (".", "..")
+                  or any(p in ("", ".", "..", ".git") for p in folder.split("/"))
+                  or any(c in folder for c in "\\:\r\n")):
+              raise SystemExit("Expected a repository and a relative source directory")
+          for value in (owner, project, repo, folder, *folder.split("/")):
+              print("::add-mask::" + value.replace("%", "%25"))
           token = os.environ.pop("SOURCE_TOKEN", "").strip()
           if not token:
               raise SystemExit("WRITEONLY is missing or unavailable to this run")
-          if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo) or repo.split("/")[1] in (".", ".."):
-              raise SystemExit("Set REPO_TO_NUITKA to owner/repository")
 
           url = f"https://github.com/{repo}.git"
           auth = base64.b64encode(("x-access-token:" + token).encode()).decode("ascii")
@@ -106,7 +114,7 @@ jobs:
               "GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic " + auth,
           }
           temp = Path(os.environ["RUNNER_TEMP"])
-          root = str(temp / "win7-private-source")
+          root = temp / "win7-private-source"
           discover = os.environ["GITHUB_JOB"] == "runner-image"
 
           def git(*args, env=None):
@@ -116,10 +124,12 @@ jobs:
               ).stdout
 
           try:
-              Path(root).mkdir()
-              git("init", "--quiet")
-              ref = "refs/heads/main"
-              if not discover:
+              root.mkdir()
+              if discover:
+                  # Full working tree, no history beyond the tip of main.
+                  git("clone", "--quiet", "--depth=1", "--single-branch", "--branch=main",
+                      "--no-tags", "--no-recurse-submodules", url, ".", env=git_env)
+              else:
                   release_id = int(os.environ["RELEASE_ID"])
                   request = urllib.request.Request(
                       f"https://api.github.com/repos/{repo}/releases/{release_id}",
@@ -129,21 +139,33 @@ jobs:
                       draft = json.load(response)
                   if not draft["draft"] or not draft["tag_name"].startswith("win7-" + os.environ["BATCH"] + "-"):
                       raise SystemExit("Batch draft unavailable")
-                  ref = draft["target_commitish"]
-              git("fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules",
-                  url, ref, env=git_env)
-              revision = git("rev-parse", "FETCH_HEAD").decode("ascii").strip()
-              folder = os.environ["PATH_TO_NUITKA"].strip("/")
-              tree = git("ls-tree", "-rz", revision, "--", folder + "/")
-              entries = []
-              for record in tree.split(b"\0"):
-                  if record.startswith((b"100644 ", b"100755 ")):
-                      name = record.split(b"\t", 1)[1].decode("utf-8")
-                      if name.lower().endswith(".py"):
-                          entries.append(name)
-              entries.sort()
+                  # A later push to main must not change which script an entry number selects.
+                  git("init", "--quiet")
+                  git("fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules",
+                      url, draft["target_commitish"], env=git_env)
+                  git("checkout", "--quiet", "--detach", "FETCH_HEAD")
+
+              revision = git("rev-parse", "HEAD").decode("ascii").strip()
+              target = root / folder
+              if not target.is_dir() or target.resolve() != target.absolute():
+                  raise SystemExit("Configured directory missing or redirected")
+              entries = sorted(
+                  path.relative_to(root).as_posix() for path in target.rglob("*")
+                  if path.suffix.lower() == ".py" and path.is_file() and not path.is_symlink()
+              )
               if not entries:
-                  raise SystemExit("No tracked Python scripts found under PATH_TO_NUITKA")
+                  raise SystemExit("No Python scripts in the configured directory")
+              masks = set()
+              for entry in entries:
+                  path = Path(entry)
+                  masks.update((path.name, path.with_suffix(".exe").name, path.stem))
+              for value in sorted(masks):
+                  escaped = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print("::add-mask::" + escaped)
+              notes = [f"Source commit: {revision}", f"Directory: `{folder}`", "",
+                       f"Win7-x64.zip · {len(entries)} executables", ""]
+              notes.extend(f"- `{Path(name).relative_to(folder).with_suffix('.exe').as_posix()}`"
+                           for name in entries)
               if discover:
                   tag = "win7-" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
                   # GitHub normalizes asset names. Temporary draft keys never become ZIP filenames.
@@ -153,8 +175,6 @@ jobs:
                       for name in entries
                   }
                   (temp / "win7-outputs.json").write_text(json.dumps(manifest), encoding="utf-8")
-                  notes = [f"Source commit: {revision}", "", f"Win7-x64.zip · {len(entries)} executables", ""]
-                  notes.extend(f"- `{output}`" for output in manifest.values())
                   data = dict(tag_name=tag, target_commitish=revision, name="Nuitka Win7 x64 " + tag,
                               body="\n".join(notes), draft=True)
                   # Resume only the previous failed push for this exact source and entry list.
@@ -193,11 +213,13 @@ jobs:
                       print("release_id=" + str(release["id"]), file=output)
                   print(f"Discovered {len(entries)} Python entries recursively")
               else:
-                  git("checkout", "--quiet", "--detach", revision)
-                  if git("rev-parse", "HEAD").decode("ascii").strip() != ref:
-                      raise SystemExit("Unexpected source revision")
-                  entry = entries[int(os.environ["WIN7_TARGET"]) - 1]
-                  (temp / "win7-entry.json").write_text(json.dumps(entry), encoding="utf-8")
+                  if draft["body"].splitlines() != notes:
+                      raise SystemExit("Batch source or entry list changed")
+                  index = int(os.environ["WIN7_TARGET"]) - 1
+                  if index < 0 or index >= len(entries):
+                      raise SystemExit("Invalid entry number")
+                  selection = {"entry": entries[index], "folder": folder}
+                  (temp / "win7-entry.json").write_text(json.dumps(selection), encoding="utf-8")
           except urllib.error.HTTPError as error:
               raise SystemExit(f"Release draft access failed: HTTP {error.code}") from None
           except Exception:
@@ -229,7 +251,7 @@ jobs:
           waiting = {}
           failed = []
           for number in json.loads(env["PENDING"]):
-              inputs = dict(batch=env["BATCH"], target=str(number),
+              inputs = dict(batch=env["BATCH"], target=number,
                             draft=env["DRAFT"], image=env["IMAGE"])
               request = urllib.request.Request(
                   f"{api}/workflows/{workflow}/dispatches", headers=headers,
@@ -289,7 +311,8 @@ jobs:
           temp = Path(os.environ["RUNNER_TEMP"])
           manifest = json.loads((temp / "win7-outputs.json").read_text(encoding="utf-8"))
           archive = temp / "Win7-x64.zip"
-          repo = os.environ["SOURCE_REPO"].strip()
+          owner, project, _ = os.environ["SOURCE_REPO"].strip().rstrip("/").split("/", 2)
+          repo = owner + "/" + project
           release = int(os.environ["RELEASE_ID"])
           url = f"https://api.github.com/repos/{repo}/releases/{release}"
           auth = "Bearer " + os.environ.pop("RELEASE_TOKEN").strip()
@@ -353,7 +376,7 @@ jobs:
               raise SystemExit(f"Release publication failed: HTTP {error.code}") from None
 
   build:
-    name: Win7 x64 - ${{ inputs.target }}
+    name: Nuitka - Win7 x64 - ${{ inputs.target }}
     if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' }}
     runs-on: ${{ inputs.image == 'windows-2025' && 'windows-2025' || inputs.image == 'windows-2022' && 'windows-2022' || 'windows-latest' }}
     env:
@@ -373,117 +396,95 @@ jobs:
           SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
         shell: python -I -S -X utf8 {0}
         run: *private-source
-      - name: Stage tracked CLI sources
+      - name: Stage CLI sources and stamp runtime modules
         shell: python -I -S -X utf8 {0}
         run: |
           import ast
           import json
           import os
+          import re
           import shutil
-          import subprocess
+          import time
           import tokenize
-          from pathlib import Path, PureWindowsPath
+          from pathlib import Path
 
           temp = Path(os.environ["RUNNER_TEMP"])
           root = (temp / "win7-private-source").resolve()
           stage = temp / "win7-cli-src"
-          keepalive = PureWindowsPath(os.environ["PATH_TO_NUITKA"]) / "_dev-keepalive.py"
-
-
-          def select_entry(tracked):
-              requested = PureWindowsPath(json.loads((temp / "win7-entry.json").read_text(encoding="utf-8")))
-              if (requested.anchor or ".." in requested.parts or ":" in str(requested)
-                      or requested.suffix.lower() != ".py" or requested.is_reserved()):
-                  raise SystemExit("Expected a repository-relative Python entry")
-              # Resolve casing and separators against Git before touching the requested file.
-              matches = [path for path in tracked if PureWindowsPath(path) == requested]
-              if len(matches) != 1:
-                  raise SystemExit("Expected one tracked Python entry at the pinned revision")
-              return matches[0]
-
 
           def prepare():
-              names = subprocess.run(
-                  ["git", "ls-files", "-z", "--", ":(icase)*.py"], cwd=root, check=True,
-                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-              ).stdout.decode("utf-8").split("\0")
-              tracked = [Path(name) for name in names if name]
-              relative_entry = select_entry(tracked)
+              selection = json.loads((temp / "win7-entry.json").read_text(encoding="utf-8"))
+              folder = Path(selection["folder"])
+              relative_entry = Path(selection["entry"])
               entry = root / relative_entry
-              entry.resolve().relative_to(root)
-              if not entry.is_file() or entry.is_symlink():
-                  raise SystemExit("Entry must be a regular file")
+              entry.resolve().relative_to(root / folder)
               stage.mkdir()
-              staged = set()
+              stamp = str(int(time.time())).encode("ascii")
+              placeholder = re.compile(rb"(?m)^([ \t]*BUILD_TIMESTAMP[ \t]*=[ \t]*)None(?=[ \t]*(?:#[^\r\n]*)?\r?$)")
+              validator = re.compile(rb"(?m)^[ \t]*def[ \t]+validate_or_exit[ \t]*\(")
               guard = 'if __package__ in (None, ""):'
-              guard_test = ast.dump(
-                  ast.parse('__package__ in (None, "")', mode="eval").body
-              )
 
-              for relative in tracked:
-                  source = root / relative
-                  source.resolve().relative_to(root)
-                  if source.is_symlink() or not source.is_file():
+              for source in root.rglob("*.py"):
+                  relative = source.relative_to(root)
+                  if ".git" in relative.parts or source.is_symlink() or not source.is_file():
                       continue
+                  source.resolve().relative_to(root)
                   dest = stage / relative
                   dest.parent.mkdir(parents=True, exist_ok=True)
                   shutil.copyfile(source, dest)
-                  staged.add(relative)
+                  data = dest.read_bytes()
 
-                  # Only adapt the known source-tree root lookup idiom,
-                  # not arbitrary package guards or business validation.
-                  if guard.encode("ascii") not in dest.read_bytes():
+                  # Only change staged providers at the repository root or configured directory.
+                  # Direct and indirect imports use the same timestamp within this build.
+                  if relative.parent in (Path("."), folder) and placeholder.search(data) and validator.search(data):
+                      updated, count = placeholder.subn(lambda m: m.group(1) + stamp, data)
+                      if count != 1:
+                          raise SystemExit("Ambiguous runtime timestamp declaration")
+                      dest.write_bytes(updated)
+
+                  # Only adapt the legacy parent-directory search for compiled execution.
+                  if guard.encode("ascii") not in data:
                       continue
                   with tokenize.open(str(dest)) as stream:
                       code = stream.read()
                       encoding = stream.encoding
                   try:
-                      tree = ast.parse(code, filename=str(relative))
+                      tree = ast.parse(code)
                   except SyntaxError:
                       if relative == relative_entry:
                           raise
                       continue
                   lines = code.splitlines(keepends=True)
                   changed = False
-                  for node in ast.walk(tree):
-                      if not isinstance(node, ast.If) or ast.dump(node.test) != guard_test:
+                  for node in tree.body:
+                      if not isinstance(node, ast.If) or lines[node.lineno - 1].strip() != guard:
                           continue
-                      if lines[node.lineno - 1].strip() != guard:
-                          continue
-                      children = list(ast.walk(node))
-                      marker = any(
-                          isinstance(child, ast.Constant)
-                          and child.value == "ConfigManager.py"
-                          for child in children
-                      )
-                      lookup = any(
-                          isinstance(child, ast.Call)
-                          and isinstance(child.func, ast.Name)
-                          and child.func.id == "next"
-                          for child in children
-                      )
-                      exists = any(
-                          isinstance(child, ast.Call)
-                          and isinstance(child.func, ast.Attribute)
-                          and child.func.attr == "exists"
-                          for child in children
-                      )
-                      if marker and lookup and exists:
+                      for call in ast.walk(node):
+                          if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                                  and call.func.id == "next" and call.args
+                                  and isinstance(call.args[0], ast.GeneratorExp)):
+                              continue
+                          nodes = list(ast.walk(call.args[0]))
+                          if not any(isinstance(n, ast.Attribute) and n.attr == "parents" for n in nodes):
+                              continue
+                          if not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                                     and n.func.attr == "exists" for n in nodes):
+                              continue
+                          if not any(isinstance(n, ast.Constant) and isinstance(n.value, str)
+                                     and n.value.endswith(".py") and Path(n.value).name == n.value
+                                     and (root / n.value).is_file() for n in nodes):
+                              continue
                           lines[node.lineno - 1] = lines[node.lineno - 1].replace(
-                              guard,
-                              'if "__compiled__" not in globals() and __package__ in (None, ""):',
-                              1,
+                              guard, 'if "__compiled__" not in globals() and __package__ in (None, ""):', 1
                           )
                           changed = True
+                          break
                   if changed:
                       dest.write_text("".join(lines), encoding=encoding)
 
-              if relative_entry not in staged:
-                  raise ValueError("Entry must be a tracked Python file")
               staged_entry = stage / relative_entry
               with tokenize.open(str(staged_entry)) as stream:
                   entry_code = stream.read()
-              ast.parse(entry_code, filename=str(relative_entry))
 
               ancestors = [entry.parent]
               while ancestors[-1] != root:
@@ -543,7 +544,6 @@ jobs:
                       raise FileExistsError("ASCII build entry already exists")
                   shutil.copyfile(staged_entry, stage / build_entry)
               values = {
-                  "WIN7_PROFILE": "keepalive" if PureWindowsPath(relative_entry) == keepalive else "cli",
                   "WIN7_ENTRY": relative_entry.as_posix(),
                   "WIN7_BUILD_ENTRY": build_entry.as_posix(),
                   "WIN7_BUILD_NAME": build_name,
@@ -597,11 +597,10 @@ jobs:
           Set-Location -LiteralPath (Join-Path $env:RUNNER_TEMP 'win7-private-source')
           $statePath = Join-Path $env:RUNNER_TEMP 'win7-private-state.json'
           $state = Get-Content -LiteralPath $statePath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
-          foreach ($key in @('WIN7_PROFILE', 'WIN7_ENTRY', 'WIN7_BUILD_ENTRY', 'WIN7_BUILD_NAME', 'WIN7_OUTPUT_NAME', 'WIN7_SOURCE_PATH', 'WIN7_REQUIREMENTS')) {
+          foreach ($key in @('WIN7_ENTRY', 'WIN7_BUILD_ENTRY', 'WIN7_BUILD_NAME', 'WIN7_OUTPUT_NAME', 'WIN7_SOURCE_PATH', 'WIN7_REQUIREMENTS')) {
               if (-not $state.ContainsKey($key)) { throw 'Private build state incomplete' }
               [Environment]::SetEnvironmentVariable($key, [string]$state[$key], 'Process')
           }
-          if ($env:WIN7_PROFILE -cnotin @('keepalive', 'cli')) { throw 'Unknown CLI profile' }
           $phase = 'dependency installation'
           python -m pip install --upgrade pip setuptools wheel
           if ($LASTEXITCODE -ne 0) { throw 'pip bootstrap failed' }
@@ -688,37 +687,6 @@ jobs:
             "--output-filename=$($env:WIN7_BUILD_NAME)"
             "--report=$output\compilation-report.xml"
           )
-          if ($env:WIN7_PROFILE -ceq 'keepalive') {
-            $phase = 'RuntimeManager timestamp injection'
-            @'
-          import ast
-          import os
-          import re
-          import time
-          from pathlib import Path
-
-          stage = Path(os.environ["RUNNER_TEMP"]) / "win7-cli-src"
-          paths = [stage / "RuntimeManager.py", stage / os.environ["PATH_TO_NUITKA"] / "RuntimeManager.py"]
-          original = paths[0].read_bytes()
-          if paths[1].read_bytes() != original:
-              raise RuntimeError("RuntimeManager copies differ")
-          for name in (b"MAC_WHITELIST", b"IP_WHITELIST", b"PASSWORD_WHITELIST"):
-              if len(re.findall(rb"(?m)^    " + name + rb" = set\(\)\r?$", original)) != 1:
-                  raise RuntimeError("RuntimeManager whitelist must be empty")
-          timestamp = int(time.time())
-          modified, count = re.subn(
-              rb"(?m)^    BUILD_TIMESTAMP = None(?=\r?$)",
-              b"    BUILD_TIMESTAMP = " + str(timestamp).encode("ascii"),
-              original,
-          )
-          if count != 1:
-              raise RuntimeError("Expected one unconfigured build timestamp")
-          ast.parse(modified)
-          for path in paths:
-              path.write_bytes(modified)
-          '@ | python -I -S -X utf8 -
-            if ($LASTEXITCODE -ne 0) { throw 'RuntimeManager timestamp injection failed' }
-          }
           $phase = 'Nuitka compilation'
           python -m nuitka @options "./$($env:WIN7_BUILD_ENTRY)"
           if ($LASTEXITCODE -ne 0) { throw 'Nuitka compilation failed' }
@@ -791,7 +759,6 @@ jobs:
                   return path if below(path, stage) or below(path, checkout) else None
 
               found_entry = False
-              found_runtime = False
               count = 0
               print("=== Local module kinds ===")
               for module in report.findall("module"):
@@ -808,11 +775,6 @@ jobs:
                   count += 1
                   if source == entry and kind == "PythonMainModule":
                       found_entry = True
-                  if (module.get("name") == "RuntimeManager"
-                          and source in (stage / "RuntimeManager.py", stage / os.environ["PATH_TO_NUITKA"] / "RuntimeManager.py")):
-                      found_runtime = True
-              if os.environ["WIN7_PROFILE"] == "keepalive" and not found_runtime:
-                  raise RuntimeError("Native RuntimeManager missing from compilation report")
               if not found_entry:
                   raise RuntimeError("Native entry missing from compilation report")
 
@@ -889,7 +851,8 @@ jobs:
               exe = exe.rename(dist / state["WIN7_OUTPUT_NAME"])
           asset = hashlib.sha256(state["WIN7_ENTRY"].encode("utf-8")).hexdigest() + ".part"
           query = urlencode({"name": asset, "label": exe.name})
-          repo = os.environ["SOURCE_REPO"].strip()
+          owner, project, _ = os.environ["SOURCE_REPO"].strip().rstrip("/").split("/", 2)
+          repo = owner + "/" + project
           release = int(os.environ["RELEASE_ID"])
           endpoint = f"/repos/{repo}/releases/{release}/assets?{query}"
           headers = {
