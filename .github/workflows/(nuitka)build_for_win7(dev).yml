@@ -347,8 +347,8 @@ jobs:
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY/actions"
-          workflow=$(basename "$GITHUB_WORKFLOW_REF" | cut -d '@' -f1)
-          workflow=$(jq -rn --arg name "$workflow" '$name | @uri')
+          workflow=$(gh api "$api/runs/$GITHUB_RUN_ID" --jq .workflow_id)
+          [[ $workflow =~ ^[1-9][0-9]*$ ]] || { echo '::error::Missing workflow ID'; exit 1; }
           runs='{}'
           for input in nuitka-pre-*; do
             number=${input##*-}
