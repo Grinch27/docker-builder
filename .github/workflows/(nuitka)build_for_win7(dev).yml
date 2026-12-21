@@ -1,5 +1,5 @@
 # One pinned source tree, one fresh hosted Windows VM per tracked Python entry.
-# Upload Onefile executables only to the source repository. Never run them in CI.
+# Publish one ZIP with the original relative paths and .exe suffixes. Never run the binaries in CI.
 name: Nuitka - build for Win7 (dev)
 
 run-name: ${{ inputs.target && format('Win7 batch {0} / {1}', inputs.batch, inputs.target) || 'Win7 recursive build and release' }}
@@ -81,6 +81,7 @@ jobs:
         shell: python3 -I -S -X utf8 {0}
         run: &private-source |
           import base64
+          import hashlib
           import json
           import os
           from pathlib import Path
@@ -145,9 +146,15 @@ jobs:
                   raise SystemExit("No tracked Python scripts found under PATH_TO_NUITKA")
               if discover:
                   tag = "win7-" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
-                  notes = [f"Source commit: {revision}", "", "Executable | Script", "--- | ---"]
-                  for index, name in enumerate(entries, 1):
-                      notes.append(f"{index}-win7-x64.exe | `{name}`")
+                  # GitHub normalizes asset names. Temporary draft keys never become ZIP filenames.
+                  manifest = {
+                      hashlib.sha256(name.encode("utf-8")).hexdigest() + ".part":
+                          Path(name).relative_to(folder).with_suffix(".exe").as_posix()
+                      for name in entries
+                  }
+                  (temp / "win7-outputs.json").write_text(json.dumps(manifest), encoding="utf-8")
+                  notes = [f"Source commit: {revision}", "", f"Win7-x64.zip · {len(entries)} executables", ""]
+                  notes.extend(f"- `{output}`" for output in manifest.values())
                   data = dict(tag_name=tag, target_commitish=revision, name="Nuitka Win7 x64 " + tag,
                               body="\n".join(notes), draft=True)
                   # Resume only the previous failed push for this exact source and entry list.
@@ -177,9 +184,10 @@ jobs:
                       request = urllib.request.Request(releases, data=json.dumps(data).encode(), headers=headers)
                       with urllib.request.urlopen(request, timeout=60) as response:
                           release = json.load(response)
-                  pending = [i for i in range(1, len(entries) + 1) if f"{i}-win7-x64.exe" not in done]
+                  pending = [i for i, key in enumerate(manifest, 1) if key not in done]
+                  if "Win7-x64.zip" in done:
+                      pending = []
                   with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                      print("count=" + str(len(entries)), file=output)
                       print("pending=" + json.dumps(pending), file=output)
                       print("batch=" + batch, file=output)
                       print("release_id=" + str(release["id"]), file=output)
@@ -263,44 +271,84 @@ jobs:
           if failed:
               raise SystemExit(f"Draft retained. Failed entries: {sorted(failed)}")
 
-      - name: Publish draft after all uploads succeed
+      - name: Publish a single ZIP with original executable names
         env:
           RELEASE_ID: ${{ steps.source.outputs.release_id }}
-          COUNT: ${{ steps.source.outputs.count }}
           SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
           RELEASE_TOKEN: ${{ secrets.WRITEONLY }}
         shell: python3 -I -S -X utf8 {0}
         run: |
           import json
           import os
+          from pathlib import Path
+          import subprocess
           import urllib.error
           import urllib.request
+          import zipfile
 
+          temp = Path(os.environ["RUNNER_TEMP"])
+          manifest = json.loads((temp / "win7-outputs.json").read_text(encoding="utf-8"))
+          archive = temp / "Win7-x64.zip"
           repo = os.environ["SOURCE_REPO"].strip()
           release = int(os.environ["RELEASE_ID"])
           url = f"https://api.github.com/repos/{repo}/releases/{release}"
-          headers = {"Authorization": "Bearer " + os.environ["RELEASE_TOKEN"].strip(),
-                     "Content-Type": "application/json"}
-          expected = {f"{i}-win7-x64.exe" for i in range(1, int(os.environ["COUNT"]) + 1)}
-          uploaded = set()
+          auth = "Bearer " + os.environ.pop("RELEASE_TOKEN").strip()
+          headers = {"Authorization": auth, "Content-Type": "application/json"}
+          uploaded = {}
           try:
               page = 1
               while True:
                   request = urllib.request.Request(f"{url}/assets?per_page=100&page={page}", headers=headers)
                   with urllib.request.urlopen(request, timeout=60) as response:
                       assets = json.load(response)
-                  uploaded.update(a["name"] for a in assets if a["state"] == "uploaded" and a["size"])
+                  uploaded.update((a["name"], a["url"]) for a in assets if a["state"] == "uploaded" and a["size"])
                   if len(assets) < 100:
                       break
                   page += 1
-              if uploaded != expected:
-                  raise SystemExit("Unexpected release asset set. Draft retained.")
+
+              if archive.name not in uploaded:
+                  if set(uploaded) != set(manifest):
+                      raise SystemExit("Missing or unexpected draft assets. Draft retained.")
+                  with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as bundle:
+                      for key, filename in manifest.items():
+                          # curl drops Authorization on redirects to the asset storage host.
+                          path = temp / "win7-delivery" / filename
+                          path.parent.mkdir(parents=True, exist_ok=True)
+                          result = subprocess.run(
+                              ["curl", "--silent", "--fail", "--location", "--proto", "=https",
+                               "--retry", "3", "--retry-all-errors", "--header", "@-",
+                               "--output", str(path), uploaded[key]],
+                              input=f"Authorization: {auth}\nAccept: application/octet-stream\n".encode(),
+                          )
+                          if result.returncode:
+                              raise SystemExit(f"Draft download failed (curl {result.returncode}). Draft retained.")
+                          bundle.write(path, filename)
+                          path.unlink()
+                  endpoint = f"https://uploads.github.com/repos/{repo}/releases/{release}/assets?name={archive.name}"
+                  with archive.open("rb") as stream:
+                      request = urllib.request.Request(
+                          endpoint, data=stream, headers={
+                              "Authorization": auth, "Content-Type": "application/zip",
+                              "Content-Length": str(archive.stat().st_size),
+                          },
+                      )
+                      with urllib.request.urlopen(request, timeout=900) as response:
+                          if json.load(response)["state"] != "uploaded":
+                              raise SystemExit("ZIP upload incomplete. Draft retained.")
+                  print(f"Uploaded {archive.name} with {len(manifest)} executables")
+
+              # Only remove this batch's private staging parts once the ZIP is stored.
+              for key in manifest:
+                  if key in uploaded:
+                      request = urllib.request.Request(uploaded[key], method="DELETE", headers=headers)
+                      with urllib.request.urlopen(request, timeout=60):
+                          pass
               request = urllib.request.Request(url, method="PATCH", headers=headers,
                                                data=json.dumps({"draft": False}).encode())
               with urllib.request.urlopen(request, timeout=60) as response:
                   if json.load(response)["draft"]:
                       raise SystemExit("Release remains a draft")
-              print(f"Published {len(expected)} Onefile executables")
+              print(f"Published {archive.name} with {len(manifest)} original filenames")
           except urllib.error.HTTPError as error:
               raise SystemExit(f"Release publication failed: HTTP {error.code}") from None
 
@@ -481,18 +529,7 @@ jobs:
               else:
                   print("Empty requirements block. No application packages requested.")
 
-              stem = entry.stem
-              if stem.startswith("_dev-"):
-                  stem = stem[len("_dev-"):]
-                  # Disambiguate same-name development entries across directories.
-                  duplicates = [p for p in staged if p.stem.startswith("_dev-")
-                                and p.stem[len("_dev-"):].casefold() == stem.casefold()]
-                  if len(duplicates) > 1:
-                      prefix = "__".join(relative_entry.parent.parts) or "root"
-                      stem = prefix + "__" + stem
-              if not stem or PureWindowsPath(stem + ".exe").is_reserved():
-                  raise SystemExit("Invalid executable name")
-              output_name = stem + ".exe"
+              output_name = relative_entry.with_suffix(".exe").name
               build_entry = relative_entry
               build_name = output_name
               # Win7 build compatibility: avoid MSVC v142 response-file encoding failures.
@@ -827,12 +864,13 @@ jobs:
           } catch {
               throw "build: FAILED at $phase; private diagnostic output not published"
           }
-      - name: Upload Onefile EXE directly to the destination release draft
+      - name: Stage original-name executable in the destination draft
         env:
           SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
           RELEASE_TOKEN: ${{ secrets.WRITEONLY }}
         shell: python -I -S -X utf8 {0}
         run: |
+          import hashlib
           import http.client
           import json
           import os
@@ -846,9 +884,11 @@ jobs:
           exe = dist / state["WIN7_BUILD_NAME"]
           if exe.resolve().parent != dist or exe.is_symlink() or exe.suffix.lower() != ".exe" or not exe.is_file():
               raise SystemExit("Missing or invalid Onefile output")
-          # Stable ASCII download names, original Unicode executable names as display labels.
-          asset = os.environ["WIN7_TARGET"] + "-win7-x64.exe"
-          query = urlencode({"name": asset, "label": state["WIN7_OUTPUT_NAME"]})
+          # Restore the real filename immediately after the v142 ASCII-only build.
+          if exe.name != state["WIN7_OUTPUT_NAME"]:
+              exe = exe.rename(dist / state["WIN7_OUTPUT_NAME"])
+          asset = hashlib.sha256(state["WIN7_ENTRY"].encode("utf-8")).hexdigest() + ".part"
+          query = urlencode({"name": asset, "label": exe.name})
           repo = os.environ["SOURCE_REPO"].strip()
           release = int(os.environ["RELEASE_ID"])
           endpoint = f"/repos/{repo}/releases/{release}/assets?{query}"
