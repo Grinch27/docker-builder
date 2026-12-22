@@ -1,7 +1,7 @@
 # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
 # Each entry is self-contained and declares its dependencies in its leading comments.
 # One Linux timestamp and parent run ID are shared by all entries in the batch.
-# Only the staged copy receives the batch timestamp in the module-level DATE_COMPILE constant.
+# Linux stamps only staged copies with the batch timestamp and per-file version.
 name: Nuitka - Win7 x64
 
 run-name: Nuitka - Win7 x64 - ${{ inputs.target || 'Prepare and dispatch' }}
@@ -51,7 +51,7 @@ env:
 jobs:
   runner-image:
     name: Nuitka - Win7 x64 - Runner images
-    if: ${{ github.event_name == 'push' && github.event.repository.private == false && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' }}
+    if: github.event_name == 'push' && github.repository == 'Grinch27/docker-builder' && github.event.repository.private == false
     runs-on: ubuntu-latest
     permissions: {}
     outputs:
@@ -100,17 +100,14 @@ jobs:
           [[ $(gh api "repos/$repo" --jq .private) == true ]] || { echo '::error::Private repository required'; exit 1; }
 
           gh auth setup-git --hostname github.com >/dev/null
-          git clone -q --filter=blob:none --no-checkout --depth=1 --branch=main --no-tags \
+          git clone -q --filter=blob:none --no-checkout --single-branch --branch=main --no-tags \
             "https://github.com/$repo.git" "$RUNNER_TEMP/source"
           cd "$RUNNER_TEMP/source"
           git --literal-pathspecs checkout -q HEAD -- "$folder"
           epoch=$(date +%s)
-          revision=$(git rev-parse HEAD)
           notes="$RUNNER_TEMP/notes.md"
-          printf '### Batch %s (attempt %s)\n\nSource commit: `%s`\n\nPrepare workflow commit: `%s`\n\nPrepared: %s\n\n' \
-            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$revision" "$GITHUB_WORKFLOW_SHA" \
+          printf 'Prepared: %s\n\nExecutable | Script\n--- | ---\n' \
             "$(TZ=Asia/Shanghai date -d "@$epoch" '+%F %T %z')" > "$notes"
-          printf 'Executable | Script\n--- | ---\n' >> "$notes"
 
           find "./$folder" -type f -iname '*.py' -print0 | LC_ALL=C sort -z > "$RUNNER_TEMP/entries"
           count=0
@@ -122,9 +119,11 @@ jobs:
             source_path=${source_path//\`/%60}
             printf '`%s.exe` | `%s`\n' "$stem" "${source_path//|/%7C}" >> "$notes"
 
-            # Copy and stamp the entry while collecting its leading requirements.
+            # Use the committer time for this path, independent of the batch timestamp.
+            version=$(TZ=Asia/Shanghai git --literal-pathspecs log -1 \
+              --format=%cd --date=format-local:%Y.%m%d.%H.%M -- "$entry")
             : > "$work/$stem.txt"
-            LC_ALL=C awk -v epoch="$epoch" -v req="$work/$stem.txt" '
+            LC_ALL=C awk -v epoch="$epoch" -v version="$version" -v req="$work/$stem.txt" '
               /^DATE_COMPILE[[:blank:]]*=[[:blank:]]*[0-9]+/ { $0 = "DATE_COMPILE = " epoch }
               { print }
               body { next }
@@ -135,11 +134,12 @@ jobs:
               $0 == "# requirements.txt" { block=1; next }
               $0 == "# /requirements.txt" { body=1; next }
               block { sub(/^#[[:space:]]*/, ""); if (length($0) && !/^#/) print > req }
+              END { print "# nuitka-project: --file-version=" version }
             ' "$entry" > "$work/src/$stem.py"
           done < "$RUNNER_TEMP/entries"
           echo "Prepared $count scripts"
 
-          gh release create "$RELEASE_TAG" -R "$repo" --target "$revision" \
+          gh release create "$RELEASE_TAG" -R "$repo" \
             --title "Nuitka - Win7 x64 - $RELEASE_TAG" --notes-file "$notes" >/dev/null
 
       - name: Encrypt each input
@@ -182,7 +182,7 @@ jobs:
 
   build:
     name: Nuitka - Win7 x64 - ${{ inputs.target }}
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' }}
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
     runs-on: windows-${{ inputs.windows }}
     permissions:
       actions: read
