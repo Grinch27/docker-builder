@@ -1,6 +1,7 @@
+# https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
 # Each entry is self-contained and declares its dependencies in its leading comments.
-# A push prepares encrypted per-entry inputs and dispatches one Windows run per entry.
-# Linux publishes immediately and exits after dispatch. Each Windows run owns one EXE.
+# One Linux timestamp and parent run ID are shared by all entries in the batch.
+# Only the staged copy receives the batch timestamp in the module-level DATE_COMPILE constant.
 name: Nuitka - Win7 x64
 
 run-name: Nuitka - Win7 x64 - ${{ inputs.target || 'Prepare and dispatch' }}
@@ -20,6 +21,10 @@ on:
         description: Entry number
         type: string
         required: true
+      windows:
+        description: Windows runner version supplied by Prepare
+        type: string
+        default: latest
 
 permissions:
   contents: read
@@ -29,14 +34,43 @@ defaults:
     shell: pwsh
 
 env:
+  RELEASE_TAG: win7-${{ inputs.batch || github.run_id }}
+
+  VERSION_PYTHON: "3.8.10"
+  VERSION_NUITKA: "2.7.7"
+  VERSION_ZSTANDARD: "0.23.0"
+  # Keep the Visual Studio toolset and vcvars version paired.
+  VERSION_MSVC_TOOLSET: "142"
+  VERSION_MSVC: "14.29"
+  # Apply the Nuitka compatibility rule below this certifi release year.
+  VERSION_CERTIFI_CUTOFF: "2025"
+
   PYTHONUTF8: "1"
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
 jobs:
-  prepare:
-    name: Nuitka - Win7 x64 - Prepare and dispatch
+  runner-image:
+    name: Nuitka - Win7 x64 - Runner images
     if: ${{ github.event_name == 'push' && github.event.repository.private == false && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      RUNNER_IMAGE: ${{ steps.linux.outputs.RUNNER_IMAGE }}
+      windows: ${{ steps.windows.outputs.RUNNER_IMAGE }}
+    steps:
+      - id: linux
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+        with:
+          os: ubuntu
+      - id: windows
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+        with:
+          os: windows
+
+  prepare:
+    name: Nuitka - Win7 x64 - Prepare and dispatch
+    needs: runner-image
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     permissions:
       actions: write
       contents: read
@@ -44,318 +78,194 @@ jobs:
       run:
         shell: bash
     steps:
-      - &password
-        name: Require artifact password
-        shell: pwsh
+      - name: Prepare scripts and publish the private release
         env:
-          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:ARTIFACT_PASSWORD) -or $env:ARTIFACT_PASSWORD -match '[\r\n]') {
-            throw 'ARTIFACT_PASSWORD is missing, blank or multiline. Stopping before any private work.'
-          }
-      - &mask
-        name: Mask original keywords and both ASCII case variants
-        env:
-          HIDE: ${{ secrets.HIDE }}
-        shell: pwsh
-        run: |
-          $masks = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-          foreach ($line in $env:HIDE -split '[\r\n]+') {
-            $word = $line.Trim()
-            if (!$word) { continue }
-            [void]$masks.Add($word)
-            [void]$masks.Add(($word -creplace '[a-z]', { $_.Value.ToUpperInvariant() }))
-            [void]$masks.Add(($word -creplace '[A-Z]', { $_.Value.ToLowerInvariant() }))
-          }
-          if (!$masks.Count) { throw 'HIDE is missing or empty' }
-          foreach ($value in $masks) {
-            Write-Output ('::add-mask::' + $value.Replace('%', '%25'))
-          }
-
-      - name: Prepare one self-contained script per target
-        env:
-          SOURCE_TOKEN: ${{ secrets.WRITEONLY }}
-          SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
-        run: |
-          set -euo pipefail
-          exec 2>/dev/null
-          trap 'echo "::error::Private source preparation failed"' ERR
-          [[ -n $SOURCE_TOKEN && $SOURCE_REPO =~ ^([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/(.+)$ ]] || exit 1
-          repo=${BASH_REMATCH[1]}
-          folder=${BASH_REMATCH[2]%/}
-          [[ -n $folder && /$folder/ != *'/../'* && /$folder/ != *'/./'* && /$folder/ != *'/.git/'* &&
-             /$folder/ != *'//'* && $folder != *$'\n'* && $folder != *$'\r'* ]] || exit 1
-          printf '::add-mask::%s\n' "$repo" "${repo%/*}" "${repo#*/}" "${folder//%/%25}"
-          root="$RUNNER_TEMP/win7-private-source"
-          auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0)
-          unset SOURCE_TOKEN
-          printf '::add-mask::%s\n' "$auth"
-          (
-            export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1
-            export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
-            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
-            git clone -q --filter=blob:none --no-checkout --depth=1 --single-branch --branch=main --no-tags \
-              "https://github.com/$repo.git" "$root"
-            git -C "$root" --literal-pathspecs checkout -q HEAD -- "$folder"
-          ) >/dev/null
-          unset auth
-          cd "$root"
-          [[ -d $folder && $(realpath -- "$folder") == "$root/$folder" ]] || exit 1
-          revision=$(git rev-parse HEAD)
-          printf '%s\n' "$revision" > "$RUNNER_TEMP/win7-revision"
-          find "./$folder" -type f -iname '*.py' -print0 | LC_ALL=C sort -z > "$RUNNER_TEMP/win7-entries"
-
-          notes="$RUNNER_TEMP/win7-notes.md"
-          printf 'Source commit: %s\n\nExecutable | Script\n--- | ---\n' "$revision" > "$notes"
-          count=0
-          while IFS= read -r -d '' entry; do
-            printf -v number '%03d' "$((++count))"
-            name=${entry##*/}
-            [[ $entry != *$'\n'* && $entry != *$'\r'* ]] || exit 1
-            # The numbered names belong to this release, independent of dispatch order.
-            source_path=${entry#./}
-            source_path=${source_path//\`/%60}
-            printf '%d-win7-x64.exe | `%s`\n' "$count" "${source_path//|/%7C}" >> "$notes"
-            work="$RUNNER_TEMP/win7-packages/$number"
-            mkdir -p "$work/win7-cli-src"
-            # A fixed ASCII path keeps private names out of MSVC response files.
-            cp -- "$entry" "$work/win7-cli-src/win7_entry.py"
-            jq -n --arg batch "$GITHUB_RUN_ID" --arg target "$number" --arg name "$name" \
-              '{batch:$batch,target:$target,entry:$name}' > "$work/win7-private-state.json"
-
-            # Only the leading comment block is read. The script itself is never rewritten.
-            LC_ALL=C awk '
-              NR == 1 { sub(/^\357\273\277/, "") }
-              { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
-              length($0) == 0 { next }
-              $0 == "# requirements.txt" { if (seen++) exit 1; block=1; next }
-              $0 == "# /requirements.txt" { if (!block) exit 1; block=0; next }
-              !/^#/ { exit }
-              block { sub(/^#[[:space:]]*/, ""); if (length($0) && !/^#/) print }
-              END { if (block) exit 1 }
-            ' "$entry" > "$work/win7-private-requirements.txt"
-          done < "$RUNNER_TEMP/win7-entries"
-          ((count > 0)) || { echo '::error::No Python entries found'; exit 1; }
-          echo "Discovered $count independent Python entries"
-
-      - name: Select or publish the private release
-        env:
-          # Leave empty for a new release per batch. Set a fixed tag to reuse that release.
-          RELEASE_TAG: ''
-          SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
           GH_TOKEN: ${{ secrets.WRITEONLY }}
+          SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+          HIDE: ${{ secrets.HIDE }}
         run: |
-          set -euo pipefail
+          [[ $ARTIFACT_PASSWORD =~ [^[:space:]] ]] || { echo '::error::ARTIFACT_PASSWORD is required'; exit 1; }
+          unset ARTIFACT_PASSWORD
+          LC_ALL=C awk '
+            { gsub(/^[[:space:]]+|[[:space:]]+$/, "") }
+            NF { masks[$0] = masks[tolower($0)] = masks[toupper($0)] = 1 }
+            END { for (word in masks) { gsub(/%/, "%25", word); print "::add-mask::" word } }
+          ' <<< "$HIDE"
+          unset HIDE
           exec 2>/dev/null
           repo=$(cut -d/ -f1,2 <<< "$SOURCE_REPO")
-          [[ $(gh api "repos/$repo" --jq .private) == true ]] ||
-            { echo '::error::A private destination is required'; exit 1; }
-          revision=$(<"$RUNNER_TEMP/win7-revision")
-          tag=${RELEASE_TAG:-win7-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT}
-          api="repos/$repo/releases"
-          ticket="$RUNNER_TEMP/win7-release.json"
-          if [[ -n $RELEASE_TAG ]] && gh api "$api/tags/$(jq -rn --arg t "$tag" '$t | @uri')" \
-            --jq '{id,tag_name,immutable,draft}' > "$ticket"; then
-            echo 'Using the configured release'
-          else
-            gh api "$api" -f tag_name="$tag" -f target_commitish="$revision" \
-              -f name="Nuitka - Win7 x64 - $tag" -F draft=false -F "body=@$RUNNER_TEMP/win7-notes.md" \
-              --jq '{id,tag_name,immutable,draft}' > "$ticket" ||
-              { echo '::error::Release creation failed'; exit 1; }
-          fi
-          jq -e --arg tag "$tag" '.tag_name == $tag and .draft == false and .immutable != true and (.id|type) == "number"' \
-            "$ticket" >/dev/null || { echo '::error::This release cannot accept uploads'; exit 1; }
-          echo 'Windows jobs will upload executables independently.'
+          folder=$(cut -d/ -f3- <<< "$SOURCE_REPO")
+          printf '::add-mask::%s\n' "$repo" "${repo%/*}" "${repo#*/}" "${folder//%/%25}"
+          [[ $(gh api "repos/$repo" --jq .private) == true ]] || { echo '::error::Private repository required'; exit 1; }
 
-      - name: Encrypt one input per target
+          gh auth setup-git --hostname github.com >/dev/null
+          git clone -q --filter=blob:none --no-checkout --depth=1 --branch=main --no-tags \
+            "https://github.com/$repo.git" "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          git --literal-pathspecs checkout -q HEAD -- "$folder"
+          epoch=$(date +%s)
+          revision=$(git rev-parse HEAD)
+          notes="$RUNNER_TEMP/notes.md"
+          printf '### Batch %s (attempt %s)\n\nSource commit: `%s`\n\nPrepare workflow commit: `%s`\n\nPrepared: %s\n\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$revision" "$GITHUB_WORKFLOW_SHA" \
+            "$(TZ=Asia/Shanghai date -d "@$epoch" '+%F %T %z')" > "$notes"
+          printf 'Executable | Script\n--- | ---\n' >> "$notes"
+
+          find "./$folder" -type f -iname '*.py' -print0 | LC_ALL=C sort -z > "$RUNNER_TEMP/entries"
+          count=0
+          while IFS= read -r -d '' entry; do
+            printf -v stem 'nuitka-%s-%03d' "$GITHUB_RUN_ID" "$((++count))"
+            work="$RUNNER_TEMP/packages/$stem"
+            mkdir -p "$work/src"
+            source_path=${entry#./}
+            source_path=${source_path//\`/%60}
+            printf '`%s.exe` | `%s`\n' "$stem" "${source_path//|/%7C}" >> "$notes"
+
+            # Copy and stamp the entry while collecting its leading requirements.
+            : > "$work/$stem.txt"
+            LC_ALL=C awk -v epoch="$epoch" -v req="$work/$stem.txt" '
+              /^DATE_COMPILE[[:blank:]]*=[[:blank:]]*[0-9]+/ { $0 = "DATE_COMPILE = " epoch }
+              { print }
+              body { next }
+              NR == 1 { sub(/^\357\273\277/, "") }
+              { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+              !length($0) { next }
+              !/^#/ { body=1; next }
+              $0 == "# requirements.txt" { block=1; next }
+              $0 == "# /requirements.txt" { body=1; next }
+              block { sub(/^#[[:space:]]*/, ""); if (length($0) && !/^#/) print > req }
+            ' "$entry" > "$work/src/$stem.py"
+          done < "$RUNNER_TEMP/entries"
+          echo "Prepared $count scripts"
+
+          gh release create "$RELEASE_TAG" -R "$repo" --target "$revision" \
+            --title "Nuitka - Win7 x64 - $RELEASE_TAG" --notes-file "$notes" >/dev/null
+
+      - name: Encrypt each input
         env:
           ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
         run: |
-          set -euo pipefail
-          mkdir .nuitka-upload
-          for work in "$RUNNER_TEMP"/win7-packages/*; do
-            number=$(basename "$work")
-            [[ $number =~ ^[0-9]{3,}$ ]] || exit 1
-            cp "$RUNNER_TEMP/win7-release.json" "$work/"
+          for work in "$RUNNER_TEMP"/packages/*; do
             (
-              cd "$work" || exit 1
+              cd "$work"
               printf '%s\n%s\n' "$ARTIFACT_PASSWORD" "$ARTIFACT_PASSWORD" |
-                7z a -t7z -sae -mx=0 -mhe=on -sccUTF-8 -p "$GITHUB_WORKSPACE/nuitka-pre-$number" . >/dev/null 2>&1
-            ) || { echo "::error::Encryption failed for $number"; exit 1; }
+                7z a -t7z -sae -mx=0 -mhe=on -sccUTF-8 -p "$GITHUB_WORKSPACE/${work##*/}" . >/dev/null 2>&1
+            )
           done
-          printf '%s\n' nuitka-pre-* | jq -Rn '
-            {name:"Upload inputs",description:"One encrypted file per target",
-             runs:{using:"composite",steps:[inputs | {
-               uses:"actions/upload-artifact@main",
-               with:{path:.,archive:"false","retention-days":"1","if-no-files-found":"error",overwrite:"true"}
-             }]}}' > .nuitka-upload/action.yml
 
-      - name: Upload encrypted inputs
-        uses: ./.nuitka-upload
+      - name: Upload encrypted inputs as one artifact
+        uses: actions/upload-artifact@main
+        with:
+          name: nuitka-${{ github.run_id }}
+          path: nuitka-${{ github.run_id }}-*
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
 
-      - name: Dispatch Windows builds without waiting
+      - name: Dispatch larger inputs first
         env:
           GH_TOKEN: ${{ github.token }}
+          WINDOWS_IMAGE: ${{ needs.runner-image.outputs.windows }}
         run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY/actions"
-          workflow=$(gh api "$api/runs/$GITHUB_RUN_ID" --jq .workflow_id)
-          [[ $workflow =~ ^[1-9][0-9]*$ ]] || { echo '::error::Missing workflow ID'; exit 1; }
-          # Keep the path-based numbering. Start larger packages first, without a final delay.
-          find . -maxdepth 1 -type f -name 'nuitka-pre-*' -printf '%s %f\n' |
-            LC_ALL=C sort -k1,1nr -k2,2 > "$RUNNER_TEMP/win7-order"
-          delay=0
-          while read -r _ input; do
-            if ((delay)); then sleep 1.5; fi
-            delay=1
-            number=${input##*-}
-            id=$(jq -cn --arg batch "$GITHUB_RUN_ID" --arg target "$number" \
-              '{ref:"main",inputs:{batch:$batch,target:$target}}' |
-              gh api "$api/workflows/$workflow/dispatches" -H 'X-GitHub-Api-Version: 2026-03-10' \
-                --input - --jq .workflow_run_id)
-            [[ $id =~ ^[1-9][0-9]*$ ]] || { echo "::error::No run ID for $number"; exit 1; }
-            echo "Entry $number $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
-          done < "$RUNNER_TEMP/win7-order"
+          workflow=${GITHUB_WORKFLOW_REF%@*}
+          sent=
+          find . -maxdepth 1 -type f -name "nuitka-$GITHUB_RUN_ID-*" -printf '%s %f\n' |
+            LC_ALL=C sort -k1,1nr -k2,2 |
+            while read -r _ input; do
+              if [[ -n $sent ]]; then sleep 1.5; fi
+              sent=1
+              gh workflow run "${workflow##*/}" -R "$GITHUB_REPOSITORY" --ref main \
+                -f batch="$GITHUB_RUN_ID" -f target="${input##*-}" -f windows="${WINDOWS_IMAGE#windows-}" </dev/null
+            done
 
   build:
     name: Nuitka - Win7 x64 - ${{ inputs.target }}
     if: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' }}
-    runs-on: windows-2025
+    runs-on: windows-${{ inputs.windows }}
     permissions:
       actions: read
       contents: read
     env:
-      WIN7_TARGET: ${{ inputs.target }}
-      BATCH: ${{ inputs.batch }}
+      STEM: nuitka-${{ inputs.batch }}-${{ inputs.target }}
     steps:
-      - *password
-      - name: Check numeric routing inputs
-        run: |
-          if ($env:BATCH -notmatch '^[1-9][0-9]*$' -or $env:WIN7_TARGET -notmatch '^[0-9]{3,}$') {
-            throw 'Invalid batch or target'
-          }
-      - *mask
-      - name: Setup Python
-        uses: actions/setup-python@main
-        with:
-          python-version: "3.8.10"
-          architecture: x64
-      - name: Download assigned encrypted input
+      - name: Download encrypted batch
         uses: actions/download-artifact@main
         with:
-          name: nuitka-pre-${{ inputs.target }}
+          name: nuitka-${{ inputs.batch }}
           github-token: ${{ github.token }}
           run-id: ${{ inputs.batch }}
           path: incoming
-          skip-decompress: true
-      - name: Extract assigned package
+
+      - name: Decrypt only the assigned input
         env:
           ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
         run: |
-          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:ARTIFACT_PASSWORD)) { throw 'ARTIFACT_PASSWORD is required' }
+          $PSNativeCommandUseErrorActionPreference = $true
           $OutputEncoding = [Text.UTF8Encoding]::new($false)
-          try {
-            $files = @(Get-ChildItem -LiteralPath incoming -File)
-            if ($files.Count -ne 1 -or !$env:ARTIFACT_PASSWORD) { throw 'Missing input' }
-            $env:ARTIFACT_PASSWORD | & "$env:ProgramFiles\7-Zip\7z.exe" x -t7z -sccUTF-8 -y "-o$env:RUNNER_TEMP" $files[0].FullName *> $null
-            if ($LASTEXITCODE) { throw '7-Zip failed' }
-            $state = Get-Content -LiteralPath "$env:RUNNER_TEMP\win7-private-state.json" -Raw |
-              ConvertFrom-Json -AsHashtable
-            if ($state.batch -cne $env:BATCH -or $state.target -cne $env:WIN7_TARGET) { throw 'Mismatched task' }
-            foreach ($path in @($state.entry, [IO.Path]::ChangeExtension($state.entry, '.exe'))) {
-              foreach ($value in @($path, [IO.Path]::GetFileName($path), [IO.Path]::GetFileNameWithoutExtension($path))) {
-                Write-Output ('::add-mask::' + $value.Replace('%','%25').Replace([string][char]13,'%0D').Replace([string][char]10,'%0A'))
-              }
-            }
-          } catch { throw 'Private input extraction failed' }
+          $env:ARTIFACT_PASSWORD | & "$env:ProgramFiles\7-Zip\7z.exe" x -t7z -sccUTF-8 -y "-o$env:RUNNER_TEMP" "incoming\$env:STEM" *> $null
 
-      - name: Install MSVC v142 toolset
+      - name: Setup Python
+        uses: actions/setup-python@main
+        with:
+          python-version: ${{ env.VERSION_PYTHON }}
+          architecture: x64
+
+      - name: Select MSVC v${{ env.VERSION_MSVC_TOOLSET }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $installerDir = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
-          $vswhere = Join-Path $installerDir 'vswhere.exe'
-          $vs = & $vswhere -latest -products '*' -property installationPath
-          if (-not $vs) { throw 'Visual Studio not found' }
-          $toolset = Join-Path $vs 'VC\Tools\MSVC'
-          if (-not (Get-ChildItem -LiteralPath $toolset -Directory -Filter '14.29.*' -ErrorAction SilentlyContinue)) {
-            $installerArgs = "modify --installPath `"$vs`" --add Microsoft.VisualStudio.ComponentGroup.VC.Tools.142.x86.x64 --quiet --norestart"
-            $process = Start-Process -FilePath (Join-Path $installerDir 'setup.exe') -ArgumentList $installerArgs -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
-            if ($process.ExitCode -notin @(0, 3010)) { throw "v142 installation failed: $($process.ExitCode)" }
+          $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+          $vs = & "$installer\vswhere.exe" -latest -products '*' -property installationPath
+          if (!(Test-Path "$vs\VC\Tools\MSVC\${env:VERSION_MSVC}.*")) {
+            $installArgs = "modify --installPath `"$vs`" --add Microsoft.VisualStudio.ComponentGroup.VC.Tools.${env:VERSION_MSVC_TOOLSET}.x86.x64 --quiet --norestart"
+            Start-Process "$installer\setup.exe" -ArgumentList $installArgs -WorkingDirectory $env:RUNNER_TEMP -Wait
           }
-          if (-not (Get-ChildItem -LiteralPath $toolset -Directory -Filter '14.29.*' -ErrorAction SilentlyContinue)) {
-            throw 'MSVC 14.29 toolset missing'
-          }
-          "WIN7_VS_PATH=$vs" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
+          "WIN7_VS_PATH=$vs" >> $env:GITHUB_ENV
+
       - name: Compile Win7 Onefile CLI
         run: |
-          $ErrorActionPreference = 'Stop'
-          $ProgressPreference = 'SilentlyContinue'
-          $PSNativeCommandUseErrorActionPreference = $false
-          $phase = 'load build state'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $phase = 'dependency installation'
           try {
             . {
-              # Keep private names and tool output out of the workflow log and command files.
               foreach ($key in @('GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STEP_SUMMARY', 'ACTIONS_RUNTIME_TOKEN')) {
                 Remove-Item "Env:$key" -ErrorAction SilentlyContinue
               }
-              $stage = Join-Path $env:RUNNER_TEMP 'win7-cli-src'
-              $output = Join-Path $env:RUNNER_TEMP 'win7-cli-dist'
-              $req = Join-Path $env:RUNNER_TEMP 'win7-private-requirements.txt'
-              $phase = 'dependency installation'
               python -m pip install --upgrade pip setuptools wheel
-              if ($LASTEXITCODE) { throw 'pip bootstrap failed' }
-              $packages = @('Nuitka==2.7.7', 'zstandard==0.23.0')
-              if (Test-Path -LiteralPath $req) { $packages += @('-r', $req) }
-              python -m pip install @packages
-              if ($LASTEXITCODE) { throw 'Dependency installation failed' }
+              python -m pip install "Nuitka==$env:VERSION_NUITKA" "zstandard==$env:VERSION_ZSTANDARD" -r "$env:RUNNER_TEMP\${env:STEM}.txt"
               $phase = 'Nuitka compatibility patches'
               @'
-          # R5-F1 (Win7 compatibility): backport Nuitka 2.7.12's certifi Anti-Bloat version guard.
-          # Pending: verify certifi resource access on the real Win7 target.
+          import os
           from pathlib import Path
           import nuitka
 
-          config = Path(nuitka.__file__).resolve().parent / "plugins" / "standard" / "standard.nuitka-package.config.yml"
+          root = Path(nuitka.__file__).resolve().parent
+          config = root / "plugins" / "standard" / "standard.nuitka-package.config.yml"
           old = "- module-name: 'certifi.core' # checksum: 40d902d3\n  anti-bloat:\n    - description: 'avoid using importlib.resources without need'\n      replacements_plain:\n        # Make sure to use fallback to file using code, old ones use import attempts,\n        # now ones check versions first.\n        'from importlib.resources import path as get_path, read_text': 'raise ImportError'\n        'sys.version_info': '(0,)'\n"
-          condition = "      when: 'version(\"certifi\") < (2025,)'\n"
-          content = config.read_text(encoding="utf-8")
-          if content.count(old) != 1:
-              raise RuntimeError("Unexpected Nuitka 2.7.7 certifi Anti-Bloat rule")
-          config.write_text(content.replace(old, old + condition, 1), encoding="utf-8")
+          cutoff = int(os.environ["VERSION_CERTIFI_CUTOFF"])
+          condition = f"      when: 'version(\"certifi\") < ({cutoff},)'\n"
+          prefix, suffix = config.read_text(encoding="utf-8").split(old, 1)
+          config.write_text(prefix + old + condition + suffix, encoding="utf-8")
 
-
-          # R9-B-F2: preserve empty argv entries in the Windows Onefile child.
-          # Evidence: Run 49237213644 exit 41; Nuitka 2.7.7 OnefileBootstrap.c.
-          bootstrap = Path(nuitka.__file__).resolve().parent / "build" / "static_src" / "OnefileBootstrap.c"
+          # Preserve empty command-line arguments in the Onefile child.
+          bootstrap = root / "build" / "static_src" / "OnefileBootstrap.c"
           old = r'bool needs_quote = containsWStringAny(argv[i], L" \t\n\v\"");'
           new = r'bool needs_quote = argv[i][0] == 0 || containsWStringAny(argv[i], L" \t\n\v\"");'
-          content = bootstrap.read_text(encoding="utf-8")
-          if content.count(old) != 1:
-              raise RuntimeError("Unexpected Nuitka 2.7.7 Onefile quote rule")
-          bootstrap.write_text(content.replace(old, new, 1), encoding="utf-8")
-
+          prefix, suffix = bootstrap.read_text(encoding="utf-8").split(old, 1)
+          bootstrap.write_text(prefix + new + suffix, encoding="utf-8")
           '@ | python -I -
-              if ($LASTEXITCODE) { throw 'Patching failed' }
 
               $phase = 'MSVC initialization'
               $vcvars = Join-Path $env:WIN7_VS_PATH 'VC\Auxiliary\Build\vcvarsall.bat'
-              $batch = Join-Path $env:RUNNER_TEMP 'win7-v142-env.cmd'
-              @(
-                '@echo off'
-                "call `"$vcvars`" amd64 -vcvars_ver=14.29 >nul"
-                'if errorlevel 1 exit /b 1'
-                'set'
-              ) | Set-Content -LiteralPath $batch -Encoding ascii
-              $variables = & cmd.exe /d /c $batch
-              if ($LASTEXITCODE -ne 0) { throw 'v142 environment initialization failed' }
+              $variables = cmd.exe /d /c "call `"$vcvars`" amd64 -vcvars_ver=$env:VERSION_MSVC >nul && set"
               foreach ($line in $variables) {
                 if ($line -match '^([^=]+)=(.*)$') {
                   [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
                 }
               }
-              $cl = (Get-Command cl.exe -ErrorAction Stop).Source
-              if ($cl -notmatch '[\\/]14\.29\.[^\\/]+[\\/]') { throw 'Unexpected compiler toolset' }
-              Set-Location -LiteralPath $stage
+              Set-Location -LiteralPath "$env:RUNNER_TEMP\src"
+              $output = Join-Path $env:RUNNER_TEMP 'win7-cli-dist'
               $options = @(
                 '--mode=onefile'
                 '--onefile-no-dll'
@@ -372,78 +282,22 @@ jobs:
                 '--windows-console-mode=force'
                 '--assume-yes-for-downloads'
                 "--output-dir=$output"
-                '--output-filename=win7_entry.exe'
+                "--output-filename=${env:STEM}.exe"
               )
               $phase = 'Nuitka compilation'
-              python -m nuitka @options './win7_entry.py'
-              if ($LASTEXITCODE -ne 0) { throw 'Nuitka compilation failed' }
-
-              if (-not (Test-Path -LiteralPath (Join-Path $output 'win7_entry.exe') -PathType Leaf)) {
-                throw 'Expected executable missing'
-              }
+              python -m nuitka @options "./${env:STEM}.py"
             } *> $null
           } catch { throw "Build failed at $phase" }
 
-      - name: Upload numbered EXE with original display name
-        uses: actions/github-script@main
+      - name: Upload EXE with GitHub CLI
         env:
+          GH_TOKEN: ${{ secrets.WRITEONLY }}
           SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
-        with:
-          github-token: ${{ secrets.WRITEONLY }}
-          debug: 'false'
-          script: |
-            const fs = require('node:fs')
-            const path = require('node:path')
-            const { RUNNER_TEMP: temp, BATCH, WIN7_TARGET: target, SOURCE_REPO } = process.env
-            const read = file => JSON.parse(fs.readFileSync(path.join(temp, file), 'utf8'))
-            let phase = 'load input metadata'
-            try {
-              const state = read('win7-private-state.json')
-              const ticket = read('win7-release.json')
-              const [owner, repo, folder] = SOURCE_REPO.split('/')
-              if (!owner || !repo || !folder || !ticket.tag_name || !Number.isSafeInteger(ticket.id) ||
-                  state.batch !== BATCH || state.target !== target || !/^[0-9]{3,}$/.test(target) ||
-                  !Number.isSafeInteger(Number(target)) || Number(target) < 1 ||
-                  typeof state.entry !== 'string' || !/^[^:/\\\r\n]+\.py$/i.test(state.entry)) {
-                throw new Error()
-              }
-              const name = Number(target) + '-win7-x64.exe'
-              const label = state.entry.slice(0, -3) + '.exe'
-              for (const value of [owner, repo, ticket.tag_name, label]) {
-                core.setSecret(value)
-                core.setSecret(encodeURIComponent(value))
-              }
-
-              phase = 'read compiled EXE'
-              const dir = path.join(temp, 'win7-cli-dist')
-              const exe = path.join(dir, 'win7_entry.exe')
-              if (!fs.lstatSync(dir).isDirectory() || !fs.lstatSync(exe).isFile()) throw new Error()
-              const data = fs.readFileSync(exe)
-              if (!data.length) throw new Error()
-
-              phase = 'confirm private release'
-              const { repos } = github.rest
-              const destination = { owner, repo, release_id: ticket.id }
-              if (!(await repos.get({ owner, repo })).data.private) throw new Error()
-              const { data: release } = await repos.getRelease(destination)
-              if (release.tag_name !== ticket.tag_name || release.draft || release.immutable) throw new Error()
-
-              // A rerun may replace its own attachment, never a different script at that number.
-              const previous = release.assets.find(asset => asset.name === name)
-              if (previous) {
-                phase = 'check existing attachment label'
-                if (previous.label !== label) throw new Error()
-                phase = 'replace previous attachment'
-                await repos.deleteReleaseAsset({ owner, repo, asset_id: previous.id })
-              }
-              phase = 'upload EXE'
-              const { data: asset } = await repos.uploadReleaseAsset({
-                ...destination, name, label, data,
-                headers: { 'content-type': 'application/octet-stream', 'content-length': data.length }
-              })
-              if (asset.state !== 'uploaded' || asset.name !== name || asset.label !== label ||
-                  asset.size !== data.length) core.setFailed('Unexpected asset metadata after upload')
-            } catch (error) {
-              const status = Number.isInteger(error.status) ? ' (HTTP ' + error.status + ')' : ''
-              core.setFailed('Release failed at ' + phase + status)
-            }
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          try {
+            $repo = ($env:SOURCE_REPO -split '/', 3)[0,1] -join '/'
+            if ((gh api "repos/$repo" --jq .private 2>$null) -ne 'true') { throw }
+            $exe = "$env:RUNNER_TEMP\win7-cli-dist\${env:STEM}.exe"
+            gh release upload "$env:RELEASE_TAG" "$exe" --repo "$repo" --clobber *> $null
+          } catch { throw 'Private release upload failed' }
