@@ -101,14 +101,21 @@ jobs:
           unset auth
           cd "$root"
           [[ -d $folder && $(realpath -- "$folder") == "$root/$folder" ]] || exit 1
-          git rev-parse HEAD > "$RUNNER_TEMP/win7-revision"
+          revision=$(git rev-parse HEAD)
+          printf '%s\n' "$revision" > "$RUNNER_TEMP/win7-revision"
           find "./$folder" -type f -iname '*.py' -print0 | LC_ALL=C sort -z > "$RUNNER_TEMP/win7-entries"
 
+          notes="$RUNNER_TEMP/win7-notes.md"
+          printf 'Source commit: %s\n\nExecutable | Script\n--- | ---\n' "$revision" > "$notes"
           count=0
           while IFS= read -r -d '' entry; do
             printf -v number '%03d' "$((++count))"
             name=${entry##*/}
-            [[ $name != *$'\n'* && $name != *$'\r'* ]] || exit 1
+            [[ $entry != *$'\n'* && $entry != *$'\r'* ]] || exit 1
+            # The numbered names belong to this release, independent of dispatch order.
+            source_path=${entry#./}
+            source_path=${source_path//\`/%60}
+            printf '%d-win7-x64.exe | `%s`\n' "$count" "${source_path//|/%7C}" >> "$notes"
             work="$RUNNER_TEMP/win7-packages/$number"
             mkdir -p "$work/win7-cli-src"
             # A fixed ASCII path keeps private names out of MSVC response files.
@@ -152,7 +159,7 @@ jobs:
             echo 'Using the configured release'
           else
             gh api "$api" -f tag_name="$tag" -f target_commitish="$revision" \
-              -f name="Nuitka - Win7 x64 - $tag" -F draft=false \
+              -f name="Nuitka - Win7 x64 - $tag" -F draft=false -F "body=@$RUNNER_TEMP/win7-notes.md" \
               --jq '{id,tag_name,immutable,draft}' > "$ticket" ||
               { echo '::error::Release creation failed'; exit 1; }
           fi
@@ -377,62 +384,66 @@ jobs:
             } *> $null
           } catch { throw "Build failed at $phase" }
 
-      - name: Prepare original EXE and confirm the private release
-        id: destination
+      - name: Upload numbered EXE with original display name
+        uses: actions/github-script@main
         env:
           SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
-          GH_TOKEN: ${{ secrets.WRITEONLY }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $phase = 'read upload metadata'
-          try {
-            $state = Get-Content -LiteralPath "$env:RUNNER_TEMP\win7-private-state.json" -Raw | ConvertFrom-Json
-            $ticket = Get-Content -LiteralPath "$env:RUNNER_TEMP\win7-release.json" -Raw | ConvertFrom-Json
-            $owner, $repo, $folder = $env:SOURCE_REPO.Trim().Split('/', 3)
-            $tag = $ticket.tag_name
-            $name = [IO.Path]::ChangeExtension($state.entry, '.exe')
-            if ($owner -notmatch '^[A-Za-z0-9-]+$' -or $repo -notmatch '^[A-Za-z0-9_.-]+$' -or
-                !$folder -or !$tag -or $tag -match '[\r\n]' -or $ticket.id -notmatch '^[1-9][0-9]*$' -or
-                $state.batch -cne $env:BATCH -or $state.target -cne $env:WIN7_TARGET -or
-                $state.entry -notmatch '^.+\.py$' -or $state.entry -match '[:\\/\r\n]') {
-              throw 'Invalid upload metadata'
-            }
-            foreach ($value in @($owner, $repo, $tag, $name, [uri]::EscapeDataString($name), [uri]::EscapeDataString($tag))) {
-              Write-Output ('::add-mask::' + $value.Replace('%', '%25'))
-            }
-
-            $phase = 'confirm private destination'
-            $api = "repos/$owner/$repo"
-            $private = gh api $api --jq '.private' 2>$null
-            if ($LASTEXITCODE -ne 0 -or $private -cne 'true') { throw 'Private repository required' }
-            $release = gh api "$api/releases/$($ticket.id)" --jq '{tag_name,draft,immutable}' 2>$null | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 0 -or $release.tag_name -cne $tag -or $release.draft -or $release.immutable) {
-              throw 'Release unavailable'
-            }
-
-            $phase = 'stage executable'
-            $dist = Get-Item -LiteralPath "$env:RUNNER_TEMP\win7-cli-dist"
-            $file = Get-Item -LiteralPath (Join-Path $dist.FullName $build)
-            if ($dist.LinkType -or $file.LinkType -or $file.PSIsContainer -or !$file.Length) { throw 'Invalid EXE' }
-            # A clean directory keeps private names out of action inputs and glob expressions.
-            $stage = New-Item -ItemType Directory -Path "$env:GITHUB_WORKSPACE\win7-upload"
-            Move-Item -LiteralPath $file.FullName -Destination (Join-Path $stage.FullName $name)
-            @("owner=$owner", "repo=$repo", "tag=$tag") | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8
-          } catch { throw "Release preparation failed at $phase" }
-
-      - name: Upload executable to the published release
-        uses: ncipollo/release-action@main
         with:
-          token: ${{ secrets.WRITEONLY }}
-          owner: ${{ steps.destination.outputs.owner }}
-          repo: ${{ steps.destination.outputs.repo }}
-          tag: ${{ steps.destination.outputs.tag }}
-          artifacts: 'win7-upload/*.exe'
-          allowUpdates: true
-          replacesArtifacts: true
-          removeArtifacts: false
-          artifactErrorsFailBuild: true
-          omitNameDuringUpdate: true
-          omitBodyDuringUpdate: true
-          omitDraftDuringUpdate: true
-          omitPrereleaseDuringUpdate: true
+          github-token: ${{ secrets.WRITEONLY }}
+          debug: 'false'
+          script: |
+            const fs = require('node:fs')
+            const path = require('node:path')
+            const { RUNNER_TEMP: temp, BATCH, WIN7_TARGET: target, SOURCE_REPO } = process.env
+            const read = file => JSON.parse(fs.readFileSync(path.join(temp, file), 'utf8'))
+            let phase = 'load input metadata'
+            try {
+              const state = read('win7-private-state.json')
+              const ticket = read('win7-release.json')
+              const [owner, repo, folder] = SOURCE_REPO.split('/')
+              if (!owner || !repo || !folder || !ticket.tag_name || !Number.isSafeInteger(ticket.id) ||
+                  state.batch !== BATCH || state.target !== target || !/^[0-9]{3,}$/.test(target) ||
+                  !Number.isSafeInteger(Number(target)) || Number(target) < 1 ||
+                  typeof state.entry !== 'string' || !/^[^:/\\\r\n]+\.py$/i.test(state.entry)) {
+                throw new Error()
+              }
+              const name = Number(target) + '-win7-x64.exe'
+              const label = state.entry.slice(0, -3) + '.exe'
+              for (const value of [owner, repo, ticket.tag_name, label]) {
+                core.setSecret(value)
+                core.setSecret(encodeURIComponent(value))
+              }
+
+              phase = 'read compiled EXE'
+              const dir = path.join(temp, 'win7-cli-dist')
+              const exe = path.join(dir, 'win7_entry.exe')
+              if (!fs.lstatSync(dir).isDirectory() || !fs.lstatSync(exe).isFile()) throw new Error()
+              const data = fs.readFileSync(exe)
+              if (!data.length) throw new Error()
+
+              phase = 'confirm private release'
+              const { repos } = github.rest
+              const destination = { owner, repo, release_id: ticket.id }
+              if (!(await repos.get({ owner, repo })).data.private) throw new Error()
+              const { data: release } = await repos.getRelease(destination)
+              if (release.tag_name !== ticket.tag_name || release.draft || release.immutable) throw new Error()
+
+              // A rerun may replace its own attachment, never a different script at that number.
+              const previous = release.assets.find(asset => asset.name === name)
+              if (previous) {
+                phase = 'check existing attachment label'
+                if (previous.label !== label) throw new Error()
+                phase = 'replace previous attachment'
+                await repos.deleteReleaseAsset({ owner, repo, asset_id: previous.id })
+              }
+              phase = 'upload EXE'
+              const { data: asset } = await repos.uploadReleaseAsset({
+                ...destination, name, label, data,
+                headers: { 'content-type': 'application/octet-stream', 'content-length': data.length }
+              })
+              if (asset.state !== 'uploaded' || asset.name !== name || asset.label !== label ||
+                  asset.size !== data.length) core.setFailed('Unexpected asset metadata after upload')
+            } catch (error) {
+              const status = Number.isInteger(error.status) ? ' (HTTP ' + error.status + ')' : ''
+              core.setFailed('Release failed at ' + phase + status)
+            }
