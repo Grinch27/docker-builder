@@ -1,4 +1,4 @@
-# Install as .github/workflows/(nuitka)build_for_win7(dev).yml in the builder repository.
+# Each entry is self-contained and declares its dependencies in its leading comments.
 # A push prepares encrypted per-entry inputs and dispatches one Windows run per entry.
 # Linux publishes immediately and exits after dispatch. Each Windows run owns one EXE.
 name: Nuitka - Win7 x64
@@ -72,243 +72,64 @@ jobs:
             Write-Output ('::add-mask::' + $value.Replace('%', '%25'))
           }
 
-      - name: Clone the private source and discover Python entries
+      - name: Prepare one self-contained script per target
         env:
           SOURCE_TOKEN: ${{ secrets.WRITEONLY }}
           SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
         run: |
           set -euo pipefail
-          fail() { echo "::error::$1"; exit 1; }
-          [[ -n $SOURCE_TOKEN ]] || fail 'Missing source token'
-          [[ $SOURCE_REPO =~ ^([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/(.+)$ ]] || fail 'Invalid source configuration'
+          exec 2>/dev/null
+          trap 'echo "::error::Private source preparation failed"' ERR
+          [[ -n $SOURCE_TOKEN && $SOURCE_REPO =~ ^([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/(.+)$ ]] || exit 1
           repo=${BASH_REMATCH[1]}
           folder=${BASH_REMATCH[2]%/}
           [[ -n $folder && /$folder/ != *'/../'* && /$folder/ != *'/./'* && /$folder/ != *'/.git/'* &&
-             /$folder/ != *'//'* && $folder != *$'\n'* && $folder != *$'\r'* ]] || fail 'Invalid source path'
+             /$folder/ != *'//'* && $folder != *$'\n'* && $folder != *$'\r'* ]] || exit 1
           printf '::add-mask::%s\n' "$repo" "${repo%/*}" "${repo#*/}" "${folder//%/%25}"
           root="$RUNNER_TEMP/win7-private-source"
           auth=$(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 -w0)
           unset SOURCE_TOKEN
           printf '::add-mask::%s\n' "$auth"
-          GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
-            git clone -q --depth=1 --single-branch --branch=main --no-tags --no-recurse-submodules \
-              "https://github.com/$repo.git" "$root" >/dev/null 2>&1 || fail 'Source checkout failed'
+          (
+            export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+            git clone -q --filter=blob:none --no-checkout --depth=1 --single-branch --branch=main --no-tags \
+              "https://github.com/$repo.git" "$root"
+            git -C "$root" --literal-pathspecs checkout -q HEAD -- "$folder"
+          ) >/dev/null
           unset auth
           cd "$root"
-          [[ -d $folder && $(realpath -- "$folder" 2>/dev/null) == "$root/$folder" ]] || fail 'Source path unavailable'
-          printf '%s' "$folder" > "$RUNNER_TEMP/win7-folder"
+          [[ -d $folder && $(realpath -- "$folder") == "$root/$folder" ]] || exit 1
           git rev-parse HEAD > "$RUNNER_TEMP/win7-revision"
-          find "./$folder" -type f -iname '*.py' -printf '%P\0' 2>/dev/null |
-            LC_ALL=C sort -z > "$RUNNER_TEMP/win7-entries"
-          [[ -s $RUNNER_TEMP/win7-entries ]] || fail 'No Python entries found'
+          find "./$folder" -type f -iname '*.py' -print0 | LC_ALL=C sort -z > "$RUNNER_TEMP/win7-entries"
 
-      - name: Resolve Python imports, dependencies and Win7 compatibility
-        shell: python3 -I -S -X utf8 {0}
-        run: |
-          import ast
-          import json
-          import os
-          from pathlib import Path
-          import re
-          import shutil
-          import sys
-          import time
-          import tokenize
+          count=0
+          while IFS= read -r -d '' entry; do
+            printf -v number '%03d' "$((++count))"
+            name=${entry##*/}
+            [[ $name != *$'\n'* && $name != *$'\r'* ]] || exit 1
+            work="$RUNNER_TEMP/win7-packages/$number"
+            mkdir -p "$work/win7-cli-src"
+            # A fixed ASCII path keeps private names out of MSVC response files.
+            cp -- "$entry" "$work/win7-cli-src/win7_entry.py"
+            jq -n --arg batch "$GITHUB_RUN_ID" --arg target "$number" --arg name "$name" \
+              '{batch:$batch,target:$target,entry:$name}' > "$work/win7-private-state.json"
 
-          sys.excepthook = lambda *_: print("Private source preparation failed.")
-          temp = Path(os.environ["RUNNER_TEMP"])
-          root = temp / "win7-private-source"
-          folder = (temp / "win7-folder").read_text(encoding="utf-8")
-          revision = (temp / "win7-revision").read_text().strip()
-          entries = [f"{folder}/{name}" for name in
-                     (temp / "win7-entries").read_text(encoding="utf-8").split("\0") if name]
-          masks = {folder, *folder.split("/")}
-          for entry in entries:
-              path = Path(entry)
-              masks.update((entry, path.name, path.with_suffix(".exe").name, path.stem))
-          for value in sorted(masks):
-              escaped = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-              print("::add-mask::" + escaped)
-          print(f"Discovered {len(entries)} Python entries recursively")
-          folder = Path(folder)
-          stage = temp / "win7-staged"
-          stage.mkdir()
-          stamp = str(int(time.time())).encode("ascii")
-          placeholder = re.compile(rb"(?m)^([ \t]*BUILD_TIMESTAMP[ \t]*=[ \t]*)None(?=[ \t]*(?:#[^\r\n]*)?\r?$)")
-          validator = re.compile(rb"(?m)^[ \t]*def[ \t]+validate_or_exit[ \t]*\(")
-          guard = 'if __package__ in (None, ""):'
-
-          for source in root.rglob("*"):
-              if source.suffix.lower() != ".py":
-                  continue
-              relative = source.relative_to(root)
-              if ".git" in relative.parts or source.is_symlink() or not source.is_file():
-                  continue
-              source.resolve().relative_to(root)
-              dest = stage / relative
-              dest.parent.mkdir(parents=True, exist_ok=True)
-              shutil.copyfile(source, dest)
-              data = dest.read_bytes()
-
-              # Only change staged providers at the repository root or configured directory.
-              # Direct and indirect imports use the same timestamp within this build.
-              if relative.parent in (Path("."), folder) and placeholder.search(data) and validator.search(data):
-                  updated, count = placeholder.subn(lambda m: m.group(1) + stamp, data)
-                  if count != 1:
-                      raise SystemExit("Ambiguous runtime timestamp declaration")
-                  dest.write_bytes(updated)
-
-              # Only adapt the legacy parent-directory search for compiled execution.
-              if guard.encode("ascii") not in data:
-                  continue
-              with tokenize.open(str(dest)) as stream:
-                  code = stream.read()
-                  encoding = stream.encoding
-              try:
-                  tree = ast.parse(code)
-              except SyntaxError:
-                  continue
-              lines = code.splitlines(keepends=True)
-              changed = False
-              for node in tree.body:
-                  if not isinstance(node, ast.If) or lines[node.lineno - 1].strip() != guard:
-                      continue
-                  for call in ast.walk(node):
-                      if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-                              and call.func.id == "next" and call.args
-                              and isinstance(call.args[0], ast.GeneratorExp)):
-                          continue
-                      nodes = list(ast.walk(call.args[0]))
-                      if not any(isinstance(n, ast.Attribute) and n.attr == "parents" for n in nodes):
-                          continue
-                      if not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-                                 and n.func.attr == "exists" for n in nodes):
-                          continue
-                      if not any(isinstance(n, ast.Constant) and isinstance(n.value, str)
-                                 and n.value.endswith(".py") and Path(n.value).name == n.value
-                                 and (root / n.value).is_file() for n in nodes):
-                          continue
-                      lines[node.lineno - 1] = lines[node.lineno - 1].replace(
-                          guard, 'if "__compiled__" not in globals() and __package__ in (None, ""):', 1
-                      )
-                      changed = True
-                      break
-              if changed:
-                  dest.write_text("".join(lines), encoding=encoding)
-
-
-          def package(number, relative_entry):
-              entry = root / relative_entry
-              work = temp / "win7-packages" / number
-              work.mkdir(parents=True)
-              src = work / "win7-cli-src"
-              src.mkdir()
-              staged_entry = stage / relative_entry
-              with tokenize.open(str(staged_entry)) as stream:
-                  entry_code = stream.read()
-
-              ancestors = [entry.parent]
-              while ancestors[-1] != root:
-                  ancestors.append(ancestors[-1].parent)
-
-              # Read only the leading comments. Never import the entry to discover packages.
-              inline = None
-              in_block = False
-              for line in entry_code.splitlines():
-                  line = line.strip()
-                  if not line:
-                      continue
-                  if not line.startswith("#"):
-                      break
-                  if line == "# requirements.txt":
-                      if inline is not None:
-                          raise SystemExit("Duplicate requirements block")
-                      inline = []
-                      in_block = True
-                  elif line == "# /requirements.txt":
-                      if not in_block:
-                          raise SystemExit("Unexpected end of requirements block")
-                      in_block = False
-                  elif in_block:
-                      item = line[1:].strip()
-                      if item and not item.startswith("#"):
-                          inline.append(item)
-              if in_block:
-                  raise SystemExit("Missing closing requirements marker")
-
-              if inline is None:
-                  candidates = [entry.with_suffix(".requirements.txt")]
-                  for filename in ("requirements-win7.txt", "requirements_win7.txt", "requirements.txt"):
-                      candidates.extend(d / filename for d in ancestors)
-                  requirements = next((p for p in candidates if p.is_file()), None)
-                  if requirements is not None:
-                      requirements.resolve().relative_to(root)
-                      inline = requirements.read_text(encoding="utf-8-sig").splitlines()
-              if inline:
-                  (work / "win7-private-requirements.txt").write_text(
-                      "\n".join(inline) + "\n", encoding="utf-8"
-                  )
-
-              # Follow local imports without importing or executing any private script.
-              pending = [relative_entry]
-              search = [d.relative_to(root) for d in ancestors]
-              while pending:
-                  rel = pending.pop()
-                  path = stage / rel
-                  dest = src / rel
-                  if dest.exists() or not path.is_file():
-                      continue
-                  dest.parent.mkdir(parents=True, exist_ok=True)
-                  os.link(path, dest)
-                  for parent in rel.parents:
-                      pending.append(parent / "__init__.py")
-                  tree = ast.parse(path.read_bytes())
-                  for node in ast.walk(tree):
-                      bases = [rel.parent, *search]
-                      if isinstance(node, ast.Import):
-                          modules = [a.name for a in node.names]
-                      elif isinstance(node, ast.ImportFrom):
-                          if node.level:
-                              bases = [rel.parents[node.level - 1]]
-                          modules = [node.module] if node.module else []
-                          modules.extend(".".join(filter(None, [node.module, a.name]))
-                                         for a in node.names if a.name != "*")
-                      else:
-                          continue
-                      for mod in modules:
-                          for base in bases:
-                              local = base.joinpath(*mod.split("."))
-                              pending.extend([local.with_suffix(".py"), local / "__init__.py"])
-
-              output_name = relative_entry.with_suffix(".exe").name
-              build_entry = relative_entry
-              build_name = output_name
-              # Win7 build compatibility: avoid MSVC v142 response-file encoding failures.
-              # Preserve the source directory and the original entry for requirements and provenance.
-              if (not relative_entry.as_posix().isascii() or not output_name.isascii()
-                      or relative_entry.name.lower() in ("__init__.py", "__main__.py")):
-                  parent = relative_entry.parent if relative_entry.parent.as_posix().isascii() else Path(".")
-                  build_entry = parent / "win7_entry.py"
-                  build_name = "win7_entry.exe"
-                  if (stage / build_entry).exists():
-                      raise FileExistsError("ASCII build entry already exists")
-                  shutil.copyfile(staged_entry, src / build_entry)
-              state = {
-                  "WIN7_ENTRY": relative_entry.as_posix(),
-                  "WIN7_BUILD_ENTRY": build_entry.as_posix(),
-                  "WIN7_BUILD_NAME": build_name,
-                  "WIN7_OUTPUT_NAME": output_name,
-                  "search": [p.as_posix() for p in search],
-                  "batch": os.environ["GITHUB_RUN_ID"],
-                  "target": number,
-                  "revision": revision,
-              }
-              (work / "win7-private-state.json").write_text(json.dumps(state), encoding="utf-8")
-
-          for index, entry in enumerate(entries, 1):
-              package(f"{index:03d}", Path(entry))
+            # Only the leading comment block is read. The script itself is never rewritten.
+            LC_ALL=C awk '
+              NR == 1 { sub(/^\357\273\277/, "") }
+              { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+              length($0) == 0 { next }
+              $0 == "# requirements.txt" { if (seen++) exit 1; block=1; next }
+              $0 == "# /requirements.txt" { if (!block) exit 1; block=0; next }
+              !/^#/ { exit }
+              block { sub(/^#[[:space:]]*/, ""); if (length($0) && !/^#/) print }
+              END { if (block) exit 1 }
+            ' "$entry" > "$work/win7-private-requirements.txt"
+          done < "$RUNNER_TEMP/win7-entries"
+          ((count > 0)) || { echo '::error::No Python entries found'; exit 1; }
+          echo "Discovered $count independent Python entries"
 
       - name: Select or publish the private release
         env:
@@ -373,7 +194,13 @@ jobs:
           api="repos/$GITHUB_REPOSITORY/actions"
           workflow=$(gh api "$api/runs/$GITHUB_RUN_ID" --jq .workflow_id)
           [[ $workflow =~ ^[1-9][0-9]*$ ]] || { echo '::error::Missing workflow ID'; exit 1; }
-          for input in nuitka-pre-*; do
+          # Keep the path-based numbering. Start larger packages first, without a final delay.
+          find . -maxdepth 1 -type f -name 'nuitka-pre-*' -printf '%s %f\n' |
+            LC_ALL=C sort -k1,1nr -k2,2 > "$RUNNER_TEMP/win7-order"
+          delay=0
+          while read -r _ input; do
+            if ((delay)); then sleep 1.5; fi
+            delay=1
             number=${input##*-}
             id=$(jq -cn --arg batch "$GITHUB_RUN_ID" --arg target "$number" \
               '{ref:"main",inputs:{batch:$batch,target:$target}}' |
@@ -381,8 +208,7 @@ jobs:
                 --input - --jq .workflow_run_id)
             [[ $id =~ ^[1-9][0-9]*$ ]] || { echo "::error::No run ID for $number"; exit 1; }
             echo "Entry $number $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
-            sleep 1.5
-          done
+          done < "$RUNNER_TEMP/win7-order"
 
   build:
     name: Nuitka - Win7 x64 - ${{ inputs.target }}
@@ -429,7 +255,7 @@ jobs:
             $state = Get-Content -LiteralPath "$env:RUNNER_TEMP\win7-private-state.json" -Raw |
               ConvertFrom-Json -AsHashtable
             if ($state.batch -cne $env:BATCH -or $state.target -cne $env:WIN7_TARGET) { throw 'Mismatched task' }
-            foreach ($path in @($state.WIN7_ENTRY, $state.WIN7_BUILD_ENTRY, $state.WIN7_BUILD_NAME, $state.WIN7_OUTPUT_NAME)) {
+            foreach ($path in @($state.entry, [IO.Path]::ChangeExtension($state.entry, '.exe'))) {
               foreach ($value in @($path, [IO.Path]::GetFileName($path), [IO.Path]::GetFileNameWithoutExtension($path))) {
                 Write-Output ('::add-mask::' + $value.Replace('%','%25').Replace([string][char]13,'%0D').Replace([string][char]10,'%0A'))
               }
@@ -465,8 +291,6 @@ jobs:
               foreach ($key in @('GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STEP_SUMMARY', 'ACTIONS_RUNTIME_TOKEN')) {
                 Remove-Item "Env:$key" -ErrorAction SilentlyContinue
               }
-              $state = Get-Content -LiteralPath "$env:RUNNER_TEMP\win7-private-state.json" -Raw |
-                ConvertFrom-Json -AsHashtable
               $stage = Join-Path $env:RUNNER_TEMP 'win7-cli-src'
               $output = Join-Path $env:RUNNER_TEMP 'win7-cli-dist'
               $req = Join-Path $env:RUNNER_TEMP 'win7-private-requirements.txt'
@@ -525,7 +349,6 @@ jobs:
               $cl = (Get-Command cl.exe -ErrorAction Stop).Source
               if ($cl -notmatch '[\\/]14\.29\.[^\\/]+[\\/]') { throw 'Unexpected compiler toolset' }
               Set-Location -LiteralPath $stage
-              $env:PYTHONPATH = ($state.search | ForEach-Object { Join-Path $stage $_ }) -join [IO.Path]::PathSeparator
               $options = @(
                 '--mode=onefile'
                 '--onefile-no-dll'
@@ -542,13 +365,13 @@ jobs:
                 '--windows-console-mode=force'
                 '--assume-yes-for-downloads'
                 "--output-dir=$output"
-                "--output-filename=$($state.WIN7_BUILD_NAME)"
+                '--output-filename=win7_entry.exe'
               )
               $phase = 'Nuitka compilation'
-              python -m nuitka @options "./$($state.WIN7_BUILD_ENTRY)"
+              python -m nuitka @options './win7_entry.py'
               if ($LASTEXITCODE -ne 0) { throw 'Nuitka compilation failed' }
 
-              if (-not (Test-Path -LiteralPath (Join-Path $output $state.WIN7_BUILD_NAME) -PathType Leaf)) {
+              if (-not (Test-Path -LiteralPath (Join-Path $output 'win7_entry.exe') -PathType Leaf)) {
                 throw 'Expected executable missing'
               }
             } *> $null
@@ -567,13 +390,11 @@ jobs:
             $ticket = Get-Content -LiteralPath "$env:RUNNER_TEMP\win7-release.json" -Raw | ConvertFrom-Json
             $owner, $repo, $folder = $env:SOURCE_REPO.Trim().Split('/', 3)
             $tag = $ticket.tag_name
-            $name = $state.WIN7_OUTPUT_NAME
-            $build = $state.WIN7_BUILD_NAME
+            $name = [IO.Path]::ChangeExtension($state.entry, '.exe')
             if ($owner -notmatch '^[A-Za-z0-9-]+$' -or $repo -notmatch '^[A-Za-z0-9_.-]+$' -or
                 !$folder -or !$tag -or $tag -match '[\r\n]' -or $ticket.id -notmatch '^[1-9][0-9]*$' -or
                 $state.batch -cne $env:BATCH -or $state.target -cne $env:WIN7_TARGET -or
-                $name -cne ([IO.Path]::GetFileNameWithoutExtension($state.WIN7_ENTRY) + '.exe') -or
-                $name -match '[:\\/\r\n]' -or ($build -cne $name -and $build -cne 'win7_entry.exe')) {
+                $state.entry -notmatch '^.+\.py$' -or $state.entry -match '[:\\/\r\n]') {
               throw 'Invalid upload metadata'
             }
             foreach ($value in @($owner, $repo, $tag, $name, [uri]::EscapeDataString($name), [uri]::EscapeDataString($tag))) {
