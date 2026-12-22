@@ -1,7 +1,6 @@
 # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
 # Each entry is self-contained and declares its dependencies in its leading comments.
-# One Linux timestamp and parent run ID are shared by all entries in the batch.
-# Linux stamps only staged copies with the batch timestamp and per-file version.
+# Each staged script's DATE_COMPILE and file version use its last commit minute in Beijing time.
 name: Nuitka - Win7 x64
 
 run-name: Nuitka - Win7 x64 - ${{ inputs.target || 'Prepare and dispatch' }}
@@ -14,17 +13,21 @@ on:
   workflow_dispatch:
     inputs:
       batch:
-        description: Parent run ID
+        description: Parent run ID (leave both fields blank for a new batch)
         type: string
-        required: true
       target:
-        description: Entry number
+        description: Entry number within that batch (e.g. 001)
         type: string
+  workflow_call:
+    secrets:
+      WRITEONLY:
         required: true
-      windows:
-        description: Windows runner version supplied by Prepare
-        type: string
-        default: latest
+      REPO_TO_NUITKA:
+        required: true
+      ARTIFACT_PASSWORD:
+        required: true
+      HIDE:
+        required: false
 
 permissions:
   contents: read
@@ -34,7 +37,7 @@ defaults:
     shell: pwsh
 
 env:
-  RELEASE_TAG: win7-${{ inputs.batch || github.run_id }}
+  RELEASE_TAG: nuitika-win7-${{ inputs.batch || github.run_id }}
 
   VERSION_PYTHON: "3.8.10"
   VERSION_NUITKA: "2.7.7"
@@ -45,32 +48,33 @@ env:
   # Apply the Nuitka compatibility rule below this certifi release year.
   VERSION_CERTIFI_CUTOFF: "2025"
 
-  PYTHONUTF8: "1"
-  PIP_DISABLE_PIP_VERSION_CHECK: "1"
-
 jobs:
   runner-image:
     name: Nuitka - Win7 x64 - Runner images
-    if: github.event_name == 'push' && github.repository == 'Grinch27/docker-builder' && github.event.repository.private == false
+    if: >-
+      github.repository == 'Grinch27/docker-builder' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.private == false
     runs-on: ubuntu-latest
     permissions: {}
     outputs:
-      RUNNER_IMAGE: ${{ steps.linux.outputs.RUNNER_IMAGE }}
-      windows: ${{ steps.windows.outputs.RUNNER_IMAGE }}
+      RUNNER_LINUX: ${{ steps.linux.outputs.RUNNER_IMAGE }}
+      RUNNER_WINDOWS: ${{ steps.windows.outputs.RUNNER_IMAGE }}
     steps:
       - id: linux
+        if: ${{ !inputs.batch && !inputs.target }}
         uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
-        with:
-          os: ubuntu
       - id: windows
+        if: inputs.batch && inputs.target
         uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
         with:
           os: windows
 
   prepare:
     name: Nuitka - Win7 x64 - Prepare and dispatch
+    if: ${{ !inputs.batch && !inputs.target }}
     needs: runner-image
-    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_LINUX }}
     permissions:
       actions: write
       contents: read
@@ -78,15 +82,10 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Prepare scripts and publish the private release
+      - name: Prepare scripts and release notes
         env:
-          GH_TOKEN: ${{ secrets.WRITEONLY }}
-          SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
-          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
           HIDE: ${{ secrets.HIDE }}
         run: |
-          [[ $ARTIFACT_PASSWORD =~ [^[:space:]] ]] || { echo '::error::ARTIFACT_PASSWORD is required'; exit 1; }
-          unset ARTIFACT_PASSWORD
           LC_ALL=C awk '
             { gsub(/^[[:space:]]+|[[:space:]]+$/, "") }
             NF { masks[$0] = masks[tolower($0)] = masks[toupper($0)] = 1 }
@@ -94,20 +93,22 @@ jobs:
           ' <<< "$HIDE"
           unset HIDE
           exec 2>/dev/null
-          repo=$(cut -d/ -f1,2 <<< "$SOURCE_REPO")
-          folder=$(cut -d/ -f3- <<< "$SOURCE_REPO")
-          printf '::add-mask::%s\n' "$repo" "${repo%/*}" "${repo#*/}" "${folder//%/%25}"
-          [[ $(gh api "repos/$repo" --jq .private) == true ]] || { echo '::error::Private repository required'; exit 1; }
+          IFS=/ read -r owner name folder <<'END_SOURCE_REPO'
+          ${{ secrets.REPO_TO_NUITKA }}
+          END_SOURCE_REPO
+          repo="$owner/$name"
+          printf '::add-mask::%s\n' "$repo" "$owner" "$name" "${folder//%/%25}"
 
+          export GH_TOKEN='${{ secrets.WRITEONLY }}'
           gh auth setup-git --hostname github.com >/dev/null
           git clone -q --filter=blob:none --no-checkout --single-branch --branch=main --no-tags \
             "https://github.com/$repo.git" "$RUNNER_TEMP/source"
           cd "$RUNNER_TEMP/source"
           git --literal-pathspecs checkout -q HEAD -- "$folder"
-          epoch=$(date +%s)
+          export TZ=Asia/Shanghai
           notes="$RUNNER_TEMP/notes.md"
           printf 'Prepared: %s\n\nExecutable | Script\n--- | ---\n' \
-            "$(TZ=Asia/Shanghai date -d "@$epoch" '+%F %T %z')" > "$notes"
+            "$(date '+%F %T %z')" > "$notes"
 
           find "./$folder" -type f -iname '*.py' -print0 | LC_ALL=C sort -z > "$RUNNER_TEMP/entries"
           count=0
@@ -119,11 +120,9 @@ jobs:
             source_path=${source_path//\`/%60}
             printf '`%s.exe` | `%s`\n' "$stem" "${source_path//|/%7C}" >> "$notes"
 
-            # Use the committer time for this path, independent of the batch timestamp.
-            version=$(TZ=Asia/Shanghai git --literal-pathspecs log -1 \
-              --format=%cd --date=format-local:%Y.%m%d.%H.%M -- "$entry")
-            : > "$work/$stem.txt"
-            LC_ALL=C awk -v epoch="$epoch" -v version="$version" -v req="$work/$stem.txt" '
+            epoch=$(git --literal-pathspecs log -1 --format=%ct -- "$entry")
+            : > "$work/src/requirements.txt"
+            LC_ALL=C awk -v epoch="$((epoch / 60 * 60))" -v req="$work/src/requirements.txt" '
               /^DATE_COMPILE[[:blank:]]*=[[:blank:]]*[0-9]+/ { $0 = "DATE_COMPILE = " epoch }
               { print }
               body { next }
@@ -134,22 +133,21 @@ jobs:
               $0 == "# requirements.txt" { block=1; next }
               $0 == "# /requirements.txt" { body=1; next }
               block { sub(/^#[[:space:]]*/, ""); if (length($0) && !/^#/) print > req }
-              END { print "# nuitka-project: --file-version=" version }
+              END { print "# nuitka-project: --file-version=" strftime("%Y.%m%d.%H.%M", epoch) }
             ' "$entry" > "$work/src/$stem.py"
           done < "$RUNNER_TEMP/entries"
           echo "Prepared $count scripts"
 
-          gh release create "$RELEASE_TAG" -R "$repo" \
-            --title "Nuitka - Win7 x64 - $RELEASE_TAG" --notes-file "$notes" >/dev/null
-
       - name: Encrypt each input
-        env:
-          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
         run: |
+          IFS= read -r password <<'END_7Z_PASSWORD'
+          ${{ secrets.ARTIFACT_PASSWORD }}
+          END_7Z_PASSWORD
+          [[ $password =~ [^[:space:]] ]] || { echo '::error::ARTIFACT_PASSWORD is required'; exit 1; }
           for work in "$RUNNER_TEMP"/packages/*; do
             (
               cd "$work"
-              printf '%s\n%s\n' "$ARTIFACT_PASSWORD" "$ARTIFACT_PASSWORD" |
+              printf '%s\n%s\n' "$password" "$password" |
                 7z a -t7z -sae -mx=0 -mhe=on -sccUTF-8 -p "$GITHUB_WORKSPACE/${work##*/}" . >/dev/null 2>&1
             )
           done
@@ -164,26 +162,30 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
-      - name: Dispatch larger inputs first
+      - name: Create release
+        working-directory: ${{ runner.temp }}/source
+        run: |
+          GH_TOKEN='${{ secrets.WRITEONLY }}' gh release create "$RELEASE_TAG" \
+            --title "Nuitka - Win7 x64 - $RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md" >/dev/null 2>&1
+
+      - name: Dispatch Windows builds
         env:
           GH_TOKEN: ${{ github.token }}
-          WINDOWS_IMAGE: ${{ needs.runner-image.outputs.windows }}
         run: |
-          workflow=${GITHUB_WORKFLOW_REF%@*}
+          workflow='${{ job.workflow_file_path }}'
           sent=
-          find . -maxdepth 1 -type f -name "nuitka-$GITHUB_RUN_ID-*" -printf '%s %f\n' |
-            LC_ALL=C sort -k1,1nr -k2,2 |
-            while read -r _ input; do
-              if [[ -n $sent ]]; then sleep 1.5; fi
-              sent=1
-              gh workflow run "${workflow##*/}" -R "$GITHUB_REPOSITORY" --ref main \
-                -f batch="$GITHUB_RUN_ID" -f target="${input##*-}" -f windows="${WINDOWS_IMAGE#windows-}" </dev/null
-            done
+          for input in "nuitka-$GITHUB_RUN_ID-"*; do
+            if [[ -n $sent ]]; then sleep 1.5; fi
+            sent=1
+            gh workflow run "${workflow##*/}" -R "$GITHUB_REPOSITORY" --ref main \
+              -f batch="$GITHUB_RUN_ID" -f target="${input##*-}"
+          done
 
   build:
     name: Nuitka - Win7 x64 - ${{ inputs.target }}
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
-    runs-on: windows-${{ inputs.windows }}
+    if: inputs.batch && inputs.target
+    needs: runner-image
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_WINDOWS }}
     permissions:
       actions: read
       contents: read
@@ -199,13 +201,14 @@ jobs:
           path: incoming
 
       - name: Decrypt only the assigned input
-        env:
-          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:ARTIFACT_PASSWORD)) { throw 'ARTIFACT_PASSWORD is required' }
+          $password = @'
+          ${{ secrets.ARTIFACT_PASSWORD }}
+          '@
+          if ([string]::IsNullOrWhiteSpace($password)) { throw 'ARTIFACT_PASSWORD is required' }
           $PSNativeCommandUseErrorActionPreference = $true
           $OutputEncoding = [Text.UTF8Encoding]::new($false)
-          $env:ARTIFACT_PASSWORD | & "$env:ProgramFiles\7-Zip\7z.exe" x -t7z -sccUTF-8 -y "-o$env:RUNNER_TEMP" "incoming\$env:STEM" *> $null
+          $password | & "$env:ProgramFiles\7-Zip\7z.exe" x -t7z -sccUTF-8 -y "-o$env:RUNNER_TEMP" "incoming\$env:STEM" *> $null
 
       - name: Setup Python
         uses: actions/setup-python@main
@@ -213,38 +216,38 @@ jobs:
           python-version: ${{ env.VERSION_PYTHON }}
           architecture: x64
 
-      - name: Select MSVC v${{ env.VERSION_MSVC_TOOLSET }}
-        run: |
-          $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
-          $vs = & "$installer\vswhere.exe" -latest -products '*' -property installationPath
-          if (!(Test-Path "$vs\VC\Tools\MSVC\${env:VERSION_MSVC}.*")) {
-            $installArgs = "modify --installPath `"$vs`" --add Microsoft.VisualStudio.ComponentGroup.VC.Tools.${env:VERSION_MSVC_TOOLSET}.x86.x64 --quiet --norestart"
-            Start-Process "$installer\setup.exe" -ArgumentList $installArgs -WorkingDirectory $env:RUNNER_TEMP -Wait
-          }
-          "WIN7_VS_PATH=$vs" >> $env:GITHUB_ENV
-
       - name: Compile Win7 Onefile CLI
+        env:
+          PYTHONUTF8: "1"
+          PIP_DISABLE_PIP_VERSION_CHECK: "1"
+        working-directory: ${{ runner.temp }}/src
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $phase = 'dependency installation'
+          $phase = 'MSVC selection'
           try {
             . {
               foreach ($key in @('GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STEP_SUMMARY', 'ACTIONS_RUNTIME_TOKEN')) {
                 Remove-Item "Env:$key" -ErrorAction SilentlyContinue
               }
+              $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+              $vs = & "$installer\vswhere.exe" -latest -products '*' -property installationPath
+              if (!(Test-Path "$vs\VC\Tools\MSVC\${{ env.VERSION_MSVC }}.*")) {
+                $installArgs = "modify --installPath `"$vs`" --add Microsoft.VisualStudio.ComponentGroup.VC.Tools.${{ env.VERSION_MSVC_TOOLSET }}.x86.x64 --quiet --norestart"
+                Start-Process "$installer\setup.exe" -ArgumentList $installArgs -WorkingDirectory $env:RUNNER_TEMP -Wait
+              }
+
+              $phase = 'dependency installation'
               python -m pip install --upgrade pip setuptools wheel
-              python -m pip install "Nuitka==$env:VERSION_NUITKA" "zstandard==$env:VERSION_ZSTANDARD" -r "$env:RUNNER_TEMP\${env:STEM}.txt"
+              python -m pip install "Nuitka==${{ env.VERSION_NUITKA }}" "zstandard==${{ env.VERSION_ZSTANDARD }}" -r requirements.txt
               $phase = 'Nuitka compatibility patches'
               @'
-          import os
           from pathlib import Path
           import nuitka
 
           root = Path(nuitka.__file__).resolve().parent
           config = root / "plugins" / "standard" / "standard.nuitka-package.config.yml"
           old = "- module-name: 'certifi.core' # checksum: 40d902d3\n  anti-bloat:\n    - description: 'avoid using importlib.resources without need'\n      replacements_plain:\n        # Make sure to use fallback to file using code, old ones use import attempts,\n        # now ones check versions first.\n        'from importlib.resources import path as get_path, read_text': 'raise ImportError'\n        'sys.version_info': '(0,)'\n"
-          cutoff = int(os.environ["VERSION_CERTIFI_CUTOFF"])
-          condition = f"      when: 'version(\"certifi\") < ({cutoff},)'\n"
+          condition = "      when: 'version(\"certifi\") < (${{ env.VERSION_CERTIFI_CUTOFF }},)'\n"
           prefix, suffix = config.read_text(encoding="utf-8").split(old, 1)
           config.write_text(prefix + old + condition + suffix, encoding="utf-8")
 
@@ -257,20 +260,16 @@ jobs:
           '@ | python -I -
 
               $phase = 'MSVC initialization'
-              $vcvars = Join-Path $env:WIN7_VS_PATH 'VC\Auxiliary\Build\vcvarsall.bat'
-              $variables = cmd.exe /d /c "call `"$vcvars`" amd64 -vcvars_ver=$env:VERSION_MSVC >nul && set"
+              $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+              $variables = cmd.exe /d /c "call `"$vcvars`" amd64 -vcvars_ver=${{ env.VERSION_MSVC }} >nul && set"
               foreach ($line in $variables) {
                 if ($line -match '^([^=]+)=(.*)$') {
                   [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
                 }
               }
-              Set-Location -LiteralPath "$env:RUNNER_TEMP\src"
-              $output = Join-Path $env:RUNNER_TEMP 'win7-cli-dist'
               $options = @(
                 '--mode=onefile'
                 '--onefile-no-dll'
-                '--onefile-cache-mode=temporary'
-                '--onefile-tempdir-spec={TEMP}/onefile_{PID}_{TIME}'
                 '--lto=yes'
                 '--python-flag=no_docstrings'
                 '--python-flag=isolated'
@@ -279,10 +278,7 @@ jobs:
                 '--noinclude-data-files=selenium/webdriver/common/linux/*'
                 '--noinclude-data-files=selenium/webdriver/common/macos/*'
                 '--noinclude-dlls=selenium/webdriver/common/windows/selenium-manager.exe'
-                '--windows-console-mode=force'
                 '--assume-yes-for-downloads'
-                "--output-dir=$output"
-                "--output-filename=${env:STEM}.exe"
               )
               $phase = 'Nuitka compilation'
               python -m nuitka @options "./${env:STEM}.py"
@@ -290,14 +286,14 @@ jobs:
           } catch { throw "Build failed at $phase" }
 
       - name: Upload EXE with GitHub CLI
-        env:
-          GH_TOKEN: ${{ secrets.WRITEONLY }}
-          SOURCE_REPO: ${{ secrets.REPO_TO_NUITKA }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          $source = @'
+          ${{ secrets.REPO_TO_NUITKA }}
+          '@
           try {
-            $repo = ($env:SOURCE_REPO -split '/', 3)[0,1] -join '/'
-            if ((gh api "repos/$repo" --jq .private 2>$null) -ne 'true') { throw }
-            $exe = "$env:RUNNER_TEMP\win7-cli-dist\${env:STEM}.exe"
+            $repo = ($source -split '/', 3)[0,1] -join '/'
+            $exe = "$env:RUNNER_TEMP\src\${env:STEM}.exe"
+            $env:GH_TOKEN = '${{ secrets.WRITEONLY }}'
             gh release upload "$env:RELEASE_TAG" "$exe" --repo "$repo" --clobber *> $null
-          } catch { throw 'Private release upload failed' }
+          } catch { throw 'Release upload failed' }
