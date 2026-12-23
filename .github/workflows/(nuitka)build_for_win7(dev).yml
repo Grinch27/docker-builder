@@ -1,6 +1,6 @@
 # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
 # Each entry is self-contained and declares its dependencies in its leading comments.
-# Each staged script's DATE_COMPILE and file version use its last commit minute in Beijing time.
+# Use the parent run's start minute for DATE_COMPILE and every EXE version in the batch.
 name: Nuitka - Win7 x64
 
 run-name: Nuitka - Win7 x64 - ${{ inputs.target || 'Prepare and dispatch' }}
@@ -92,6 +92,12 @@ jobs:
             END { for (word in masks) { gsub(/%/, "%25", word); print "::add-mask::" word } }
           ' <<< "$HIDE"
           unset HIDE
+
+          export TZ=Asia/Shanghai
+          epoch=$(GH_TOKEN='${{ github.token }}' gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --jq '.run_started_at | fromdateiso8601 | . - (. % 60)')
+          printf -v version '%(%Y.%m%d.%H.%M)T' "$epoch"
+
           exec 2>/dev/null
           IFS=/ read -r owner name folder <<'END_SOURCE_REPO'
           ${{ secrets.REPO_TO_NUITKA }}
@@ -101,11 +107,10 @@ jobs:
 
           export GH_TOKEN='${{ secrets.WRITEONLY }}'
           gh auth setup-git --hostname github.com >/dev/null
-          git clone -q --filter=blob:none --no-checkout --single-branch --branch=main --no-tags \
+          git clone -q --depth=1 --filter=blob:none --no-checkout --branch=main --no-tags \
             "https://github.com/$repo.git" "$RUNNER_TEMP/source"
           cd "$RUNNER_TEMP/source"
           git --literal-pathspecs checkout -q HEAD -- "$folder"
-          export TZ=Asia/Shanghai
           notes="$RUNNER_TEMP/notes.md"
           printf 'Prepared: %s\n\nExecutable | Script\n--- | ---\n' \
             "$(date '+%F %T %z')" > "$notes"
@@ -120,9 +125,8 @@ jobs:
             source_path=${source_path//\`/%60}
             printf '`%s.exe` | `%s`\n' "$stem" "${source_path//|/%7C}" >> "$notes"
 
-            epoch=$(git --literal-pathspecs log -1 --format=%ct -- "$entry")
             : > "$work/src/requirements.txt"
-            LC_ALL=C awk -v epoch="$((epoch / 60 * 60))" -v req="$work/src/requirements.txt" '
+            LC_ALL=C awk -v epoch="$epoch" -v version="$version" -v req="$work/src/requirements.txt" '
               /^DATE_COMPILE[[:blank:]]*=[[:blank:]]*[0-9]+/ { $0 = "DATE_COMPILE = " epoch }
               { print }
               body { next }
@@ -133,7 +137,7 @@ jobs:
               $0 == "# requirements.txt" { block=1; next }
               $0 == "# /requirements.txt" { body=1; next }
               block { sub(/^#[[:space:]]*/, ""); if (length($0) && !/^#/) print > req }
-              END { print "# nuitka-project: --file-version=" strftime("%Y.%m%d.%H.%M", epoch) }
+              END { print "# nuitka-project: --file-version=" version }
             ' "$entry" > "$work/src/$stem.py"
           done < "$RUNNER_TEMP/entries"
           echo "Prepared $count scripts"
