@@ -35,6 +35,21 @@ env:
   GIT_TERMINAL_PROMPT: "0"
   # Docker/BuildKit
   DOCKER_BUILDKIT: "1"
+  # R0 DNSCrypt Proxy
+  DNS_TEST_DOMAIN: connectivity.cloudflareclient.com
+  DNS_LOOPBACK: "127.0.0.1"
+  DNS_PORT_SYSTEM: "53"
+  DNS_PORT_ALI: "15311"
+  DNS_PORT_CISCO: "15321"
+  DNS_PORT_QUAD9: "15331"
+  DNS_PORT_GOOGLE: "15332"
+  DNS_PORT_ECS: "15341"
+  DNS_PORT_DALLAS: "15342"
+  DNS_BOOTSTRAP_ALI_PRIMARY: "223.5.5.5:53"
+  DNS_BOOTSTRAP_ALI_SECONDARY: "223.6.6.6:53"
+  DNS_ALI_IMAGE: grinch27/dnscrypt-proxy:latest
+  DNS_ALI_IP: "127.53.1.1"
+  DNS_ALI_ALT: "127.0.0.151"
 
 jobs:
   runner-image:
@@ -57,10 +72,11 @@ jobs:
     timeout-minutes: 45
     env:
       MAC_CONTAINER: "02:00:00:00:81:19"
-      # R4-N6 and R4-B1 each create and remove the bridge named by Compose networks.warp_net.
+      # R0 owns the external warp_net bridge for both R4 experiments.
       WARP_NETWORK: warp-cli_net
       WARP_SUBNET_V4: 10.53.0.0/24
       WARP_GATEWAY_V4: 10.53.0.1
+      WARP_DNS_V4: 10.53.0.53
       WARP_SUBNET_V6: fd53::/64
       WARP_GATEWAY_V6: fd53::1
       TOTP_PY: |
@@ -96,17 +112,20 @@ jobs:
             --tag local/dnscrypt-proxy:latest application/dnscrypt-proxy
           docker run --rm local/dnscrypt-proxy:latest --version
 
-      - name: (R0) Deploy DNSCrypt Proxy ECS and configure Docker DNS
+      - name: (R0) Deploy DNSCrypt Proxy via Compose before WARP and AdGuard
         id: ecs_deploy
         if: ${{ !cancelled() && steps.ecs_build.outcome == 'success' }}
         timeout-minutes: 9
         run: |
           set -euo pipefail
-          # Requirement: five existing bootstrap/ECS instances, no ECS Dallas or ECS injection.
+          # Requirement: AliDNS first. Its explicit EDNS subnets and cache apply only to Stage 1.
           # Risk: Docker daemon restart and cross-bridge access; only on an empty hosted Runner.
           # Verification: native DNS queries, no global firewall or VPN route changes.
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test -z "$(docker ps -q)"
+          test "$DNS_PORT_SYSTEM" = 53
+          docker pull --platform linux/amd64 python:3-alpine
+          docker pull --platform linux/amd64 "$DNS_ALI_IMAGE"
           if ! command -v dig >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends dnsutils
@@ -139,12 +158,39 @@ jobs:
           printf '%s\n' "$builder"
           grep -Eq '^Driver:[[:space:]]+docker[[:space:]]*$' <<< "$builder"
           printf 'ECS_DNS_IP=%s\n' "$dns_ip" >> "$GITHUB_ENV"
-          python3 - "$config_dir" "$dns_ip" <<'PY'
+          # .github/workflows/(dnscrypt-proxy)test.yml, blob 59c03788b659142732e7a18bb3d60597a22badd4
+          # R0 TOML, R1/R2 evidence, R3 Compose, R4 clients and R10 system DNS.
+          # Test each service in Compose once. Do not run a second stack on the same ports.
+          echo "config_dir=$config_dir" >> "$GITHUB_ENV"
+          # Reserve the ECS address in IPAM and bind it on the host side of the bridge.
+          warp_bridge=br-warp-ecs
+          if docker network inspect "$WARP_NETWORK" >/dev/null 2>&1 || ip link show dev "$warp_bridge" >/dev/null 2>&1; then
+            echo '::error::R0 WARP network or bridge already exists. Existing resources left untouched.'
+            exit 1
+          fi
+          warp_network_id="$(docker network create --driver bridge --ipv6 \
+            --opt "com.docker.network.bridge.name=$warp_bridge" \
+            --subnet "$WARP_SUBNET_V4" --gateway "$WARP_GATEWAY_V4" --aux-address "ecs=$WARP_DNS_V4" \
+            --subnet "$WARP_SUBNET_V6" --gateway "$WARP_GATEWAY_V6" "$WARP_NETWORK")"
+          printf 'WARP_NETWORK_ID=%s\n' "$warp_network_id" >> "$GITHUB_ENV"
+          sudo ip -4 address add "$WARP_DNS_V4/32" dev "$warp_bridge"
+          docker network create --driver bridge dnscrypt-client-test
+          bridge_gateway="$dns_ip"
+          custom_gateway="$(docker network inspect --format '{{range .IPAM.Config}}{{if .Gateway}}{{println .Gateway}}{{end}}{{end}}' dnscrypt-client-test | grep -m1 -E '^[0-9.]+$')"
+          printf 'bridge_gateway=%s\ncustom_gateway=%s\n' "$bridge_gateway" "$custom_gateway" >> "$GITHUB_ENV"
+          python3 - "$config_dir" "$bridge_gateway" "$custom_gateway" "$WARP_DNS_V4" <<'PY'
+          import os
           import base64
           import sys
           from pathlib import Path
 
+          dns_loopback = os.environ['DNS_LOOPBACK']
+          system_port = os.environ['DNS_PORT_SYSTEM']
+          def endpoint(port):
+              return f'{dns_loopback}:{os.environ[port]}'
+
           def doh_stamp(host):
+              # DoH protocol, no property claims, no fixed IP, no certificate pin.
               host_bytes = host.encode('ascii')
               path = b'/dns-query'
               data = (b'\x02' + bytes(8) + b'\x00\x00' + bytes([len(host_bytes)])
@@ -152,12 +198,12 @@ jobs:
               return 'sdns://' + base64.urlsafe_b64encode(data).decode().rstrip('=')
 
           stages = [
-              ('bootstrap_google_ali', 15311,
-               ['8.8.8.8:53', '1.1.1.1:53', '223.5.5.5:53', '223.6.6.6:53'], 'google_ali'),
-              ('bootstrap_cisco', 15321, ['127.0.0.1:15311'], 'cisco'),
-              ('bootstrap_quad9', 15331, ['127.0.0.1:15321'], 'quad9'),
-              ('bootstrap_google', 15332, ['127.0.0.1:15321'], 'google'),
-              ('ecs', 15341, ['127.0.0.1:15332', '127.0.0.1:15331'], 'google'),
+              ('bootstrap_ali', os.environ['DNS_PORT_ALI'], [os.environ['DNS_BOOTSTRAP_ALI_PRIMARY'], '[2400:3200::1]:53', os.environ['DNS_BOOTSTRAP_ALI_SECONDARY'], '[2400:3200:baba::1]:53'], 'ali'),
+              ('bootstrap_cisco', os.environ['DNS_PORT_CISCO'], [f"{os.environ['DNS_ALI_IP']}:{system_port}"], 'cisco'),
+              ('bootstrap_quad9', os.environ['DNS_PORT_QUAD9'], [endpoint('DNS_PORT_CISCO')], 'quad9'),
+              ('bootstrap_google', os.environ['DNS_PORT_GOOGLE'], [endpoint('DNS_PORT_CISCO')], 'google'),
+              ('ecs', os.environ['DNS_PORT_ECS'], [endpoint('DNS_PORT_GOOGLE'), endpoint('DNS_PORT_QUAD9')], 'google'),
+              ('ecs_dallas', os.environ['DNS_PORT_DALLAS'], [endpoint('DNS_PORT_GOOGLE'), endpoint('DNS_PORT_QUAD9')], 'google'),
           ]
           sources = {
               'cisco': (['cisco'], 'public-resolvers',
@@ -171,17 +217,78 @@ jobs:
                         'RWTp2E4t64BrL651lEiDLNon+DqzPG4jhZ97pfdNkcq1VDdocLKvl5FW', 'quad9-'),
           }
           for instance, port, bootstrap, provider in stages:
+              if provider == 'ali':
+                  # Stage 1 retains the requested dual stamps, listeners, ECS, cache and loopback UI.
+                  address = os.environ['DNS_ALI_IP']
+                  listeners = [f'{address}:{system_port}', f'[::1]:{port}', f"{os.environ['DNS_ALI_ALT']}:{system_port}"]
+                  config = f'''server_names = ['alidns-number', 'alidns']
+          listen_addresses = {listeners!r}
+          max_clients = 1024
+          ipv4_servers = true
+          ipv6_servers = true
+          dnscrypt_servers = true
+          doh_servers = true
+          odoh_servers = true
+          require_dnssec = false
+          require_nolog = false
+          require_nofilter = false
+          disabled_server_names = []
+          force_tcp = false
+          http3 = false
+          http3_probe = false
+          timeout = 10000
+          keepalive = 30
+          edns_client_subnet = ['14.120.113.0/24', '240e:3b4:d030:7500::/56']
+          tls_disable_session_tickets = true
+          dnscrypt_ephemeral_keys = false
+          bootstrap_resolvers = {bootstrap!r}
+          ignore_system_dns = true
+          netprobe_timeout = -1
+          netprobe_address = '{bootstrap[0]}'
+          block_ipv6 = false
+          block_unqualified = false
+          block_undelegated = true
+          reject_ttl = 600
+          cache = true
+          cache_size = 8192
+          cache_min_ttl = 10800
+          cache_max_ttl = 86400
+          cache_neg_min_ttl = 10800
+          cache_neg_max_ttl = 86400
+          log_level = 2
+          log_file = ""
+          use_syslog = false
+          [query_log]
+          file = '/dev/stdout'
+          format = 'ltsv'
+          [sources]
+          [monitoring_ui]
+          enabled = true
+          listen_address = "{address}:80"
+          username = "admin"
+          password = "password"
+          tls_certificate = ""
+          tls_key = ""
+          enable_query_log = true
+          privacy_level = 0
+          max_query_log_entries = 1000
+          max_memory_mb = 1
+          [static]
+            [static.'alidns']
+            stamp = '{doh_stamp('dns.alidns.com')}'
+            [static.'alidns-number']
+            stamp = '{doh_stamp('223.5.5.5')}'
+          '''
+                  (Path(sys.argv[1]) / f'{instance}.toml').write_text(config, encoding='utf-8')
+                  continue
               is_dnscrypt = provider in sources
               if is_dnscrypt:
                   names, source, urls, key, prefix = sources[provider]
               else:
-                  names = [
-                      'google-doh',
-                      # 'alidns',
-                  ]
-              listeners = [f'127.0.0.1:{port}']
+                  names = ['google-doh']
+              listeners = [f'{dns_loopback}:{port}']
               if instance == 'ecs':
-                  listeners += ['127.0.0.1:53', f'{sys.argv[2]}:53']
+                  listeners += [f'{dns_loopback}:{system_port}', *(f'{ip}:{system_port}' for ip in sys.argv[2:])]
               config = f'''server_names = {names!r}
           listen_addresses = {listeners!r}
           max_clients = 128
@@ -204,11 +311,7 @@ jobs:
           block_ipv6 = false
           log_level = 2
           use_syslog = false
-          '''
-              if provider == 'google_ali':
-                  # first selects the lowest RTT, not the first configured name.
-                  config += "lb_strategy = 'first'\nlb_estimator = true\n"
-              config += '''[query_log]
+          [query_log]
           file = '/dev/stdout'
           format = 'ltsv'
           '''
@@ -221,52 +324,299 @@ jobs:
           prefix = '{prefix}'
           '''
               else:
-                  for name in names:
-                      host = 'dns.alidns.com' if name == 'alidns' else 'dns.google'
-                      config += f"[static.'{name}']\nstamp = '{doh_stamp(host)}'\n"
+                  host = 'dns.google'
+                  config += f"[static.'{names[0]}']\nstamp = '{doh_stamp(host)}'\n"
               (Path(sys.argv[1]) / f'{instance}.toml').write_text(config, encoding='utf-8')
           PY
-          query() {
-            local address="$1" port="$2" type="$3" transport="$4" reply
-            reply="$(dig "@$address" -p "$port" example.com "$type" "$transport" \
-              +time=3 +tries=1 +noall +comments +answer)" || return 1
+          cat > "$config_dir/test-functions.sh" <<'BASH'
+          query_dns() {
+            local type="$1" transport="$2" reply
+            shift 2
+            reply="$(dig "$@" "$DNS_TEST_DOMAIN" "$type" "$transport" \
+              +time=3 +tries=1 +noall +comments +answer +stats)" || return 1
             printf '%s\n' "$reply"
-            grep -q 'status: NOERROR' <<< "$reply" && \
-              awk -v type="$type" '$4 == type {found=1} END {exit !found}' <<< "$reply"
+            grep -q 'status: NOERROR' <<< "$reply" || return 1
+            awk -v type="$type" '$3 == "IN" && $4 == type {found=1} END {exit !found}' <<< "$reply"
           }
-          for entry in bootstrap_google_ali:15311 bootstrap_cisco:15321 bootstrap_quad9:15331 bootstrap_google:15332 ecs:15341; do
-            instance="${entry%:*}"
-            port="${entry#*:}"
-            name="vpn-dnscrypt-$instance"
-            capabilities=()
-            if [[ "$instance" == ecs ]]; then
-              capabilities=(--cap-add NET_BIND_SERVICE)
-            fi
-            docker run --detach --name "$name" --platform linux/amd64 \
-              --network host --cap-drop ALL "${capabilities[@]}" \
-              --security-opt no-new-privileges:true \
-              --mount "type=bind,src=$config_dir/$instance.toml,dst=/etc/dnscrypt-proxy/dnscrypt-proxy.toml,readonly" \
-              local/dnscrypt-proxy:latest --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
-            deadline=$((SECONDS + 65))
-            until query 127.0.0.1 "$port" A +notcp >/dev/null 2>&1; do
-              if (( SECONDS >= deadline )) || [[ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]]; then
-                docker logs --timestamps "$name" 2>&1 | awk -F '\t' '$1 !~ /(^| )time:[0-9]+$/'
-                exit 1
+          verify_instance() {
+            local instance="$1" port="$2" name="$3" address="${4:-$DNS_LOOPBACK}" ready=0
+            local transport type
+            echo "::group::$instance ($address port $port)"
+            local deadline=$((SECONDS + 65))
+            while (( SECONDS < deadline )); do
+              if query_dns A +notcp @"$address" -p "$port" >/dev/null 2>&1; then
+                ready=1
+                break
               fi
+              [[ "$(docker inspect -f '{{.State.Running}}' "$name")" == true ]] || break
               sleep 2
             done
-            docker logs --timestamps "$name" 2>&1 | awk -F '\t' '$1 !~ /(^| )time:[0-9]+$/'
+            if (( ! ready )); then
+              echo "::error::$instance did not become ready"
+              return 1
+            fi
             for transport in +notcp +tcp; do
               for type in A AAAA; do
-                query 127.0.0.1 "$port" "$type" "$transport"
+                query_dns "$type" "$transport" @"$address" -p "$port" || return 1
+              done
+            done
+            echo "::endgroup::"
+          }
+          # Adapt the reference TSV checks to the LTSV stdout contract used by WARP and 3proxy.
+          # Keep private names out of public logs. Count only exact bootstrap targets.
+          bootstrap_count() {
+            docker logs "$1" 2>&1 | awk -F '\t' -v pattern="$2" '
+              $3 ~ /^message:/ && $4 ~ /^type:(A|AAAA)$/ {
+                q = tolower(substr($3,9)); sub(/\.$/, "", q)
+                if (q ~ pattern) hits++
+              }
+              END {print hits+0}'
+          }
+          test_stage4() {
+            local instance="$1" port="$2" upstream after attempt observed=0
+            local -A before=()
+            for upstream in bootstrap_google bootstrap_quad9; do
+              before[$upstream]="$(bootstrap_count "vpn-dnscrypt-$upstream" '^dns[.]google$')"
+            done
+            docker compose -f "$compose_file" up -d --pull never "dnscrypt-proxy_$instance"
+            verify_instance "$instance" "$port" "vpn-dnscrypt-$instance"
+            for attempt in 1 2 3 4 5; do
+              for upstream in bootstrap_google bootstrap_quad9; do
+                after="$(bootstrap_count "vpn-dnscrypt-$upstream" '^dns[.]google$')"
+                if (( after > before[$upstream] )); then
+                  echo "$instance: bootstrap query observed at $upstream"
+                  observed=1
+                fi
+              done
+              (( observed )) && break
+              sleep 1
+            done
+            if (( ! observed )); then
+              echo "::error::$instance bootstrap query not observed"
+              return 1
+            fi
+          }
+          BASH
+          cat > "$config_dir/dns-probe.py" <<'PY'
+          # Unique public test name: NXDOMAIN is acceptable, transport failure is not.
+          import socket
+          import sys
+
+          try:
+              print(socket.getaddrinfo(sys.argv[1], None, socket.AF_UNSPEC))
+          except socket.gaierror as exc:
+              if exc.errno not in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", -5)):
+                  raise
+              print('NXDOMAIN/no address:', sys.argv[1])
+          PY
+          cat > "$config_dir/dns-client-functions.sh" <<'BASH'
+          probe_name() {
+            printf 'dnscrypt-%s-%s-%s.example.com\n' "$1" "$GITHUB_RUN_ID" "$(date +%s%N)"
+          }
+          require_local_query() {
+            local name="$1" attempt matches
+            for attempt in 1 2 3 4 5; do
+              if matches="$(docker logs vpn-dnscrypt-ecs 2>&1 | awk -F '\t' -v name="$name" '
+                { q = tolower($3); sub(/^message:/, "", q); sub(/\.$/, "", q) }
+                q == tolower(name) && $4 ~ /^type:(A|AAAA)$/ &&
+                $5 ~ /^return:(PASS|NXDOMAIN)$/ && $8 == "server:google-doh" {
+                  print q, $4, $5, $8; found=1
+                }
+                END {exit !found}')"; then
+                printf '%s\n' "$matches"
+                return 0
+              fi
+              sleep 1
+            done
+            echo "::error::DNSCrypt query not observed: $name"
+            return 1
+          }
+          BASH
+          docker compose version
+          source "$config_dir/test-functions.sh"
+          compose_file="$config_dir/docker-compose.yml"
+          # Embed only the public R0 configuration; no configuration mounts are needed.
+          {
+            cat <<'COMPOSE'
+          name: vpn-dnscrypt
+          x-service: &service
+            image: local/dnscrypt-proxy:latest
+            platform: linux/amd64
+            pull_policy: never
+            restart: "no"
+            network_mode: host
+            privileged: false
+            security_opt:
+              - no-new-privileges:true
+            cap_drop:
+              - ALL
+            logging:
+              driver: local
+              options:
+                max-size: "256k"
+                max-file: "2"
+            environment:
+              TZ: Etc/UTC
+            stdin_open: false
+            tty: false
+            entrypoint: []
+          services:
+          COMPOSE
+            cat <<'COMPOSE'
+            # Stage 1 / Priority 1
+            dnscrypt-proxy_bootstrap_ali:
+              <<: *service
+              container_name: dnscrypt-proxy_bootstrap_ali
+              image: ${DNS_ALI_IMAGE}
+              restart: always
+              cap_add: [NET_BIND_SERVICE]
+              environment:
+                TZ: Asia/Shanghai
+              command:
+                - /bin/sh
+                - -euxc
+                - |
+                  uname -a
+                  mkdir -p /etc/dnscrypt-proxy
+                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+          COMPOSE
+            sed 's/^/        /' "$config_dir/bootstrap_ali.toml"
+            cat <<'COMPOSE'
+                  EOF
+                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml --loglevel 0
+          COMPOSE
+            cat <<'COMPOSE'
+            # Stage 2 / Priority 1
+            dnscrypt-proxy_bootstrap_cisco:
+              <<: *service
+              container_name: vpn-dnscrypt-bootstrap_cisco
+              command:
+                - /bin/sh
+                - -euxc
+                - |
+                  uname -a
+                  mkdir -p /etc/dnscrypt-proxy
+                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+          COMPOSE
+            sed 's/^/        /' "$config_dir/bootstrap_cisco.toml"
+            cat <<'COMPOSE'
+                  EOF
+                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+          COMPOSE
+            cat <<'COMPOSE'
+            # Stage 3 / Priority 1
+            dnscrypt-proxy_bootstrap_quad9:
+              <<: *service
+              container_name: vpn-dnscrypt-bootstrap_quad9
+              command:
+                - /bin/sh
+                - -euxc
+                - |
+                  uname -a
+                  mkdir -p /etc/dnscrypt-proxy
+                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+          COMPOSE
+            sed 's/^/        /' "$config_dir/bootstrap_quad9.toml"
+            cat <<'COMPOSE'
+                  EOF
+                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+          COMPOSE
+            cat <<'COMPOSE'
+            # Stage 3 / Priority 2
+            dnscrypt-proxy_bootstrap_google:
+              <<: *service
+              container_name: vpn-dnscrypt-bootstrap_google
+              command:
+                - /bin/sh
+                - -euxc
+                - |
+                  uname -a
+                  mkdir -p /etc/dnscrypt-proxy
+                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+          COMPOSE
+            sed 's/^/        /' "$config_dir/bootstrap_google.toml"
+            cat <<'COMPOSE'
+                  EOF
+                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+          COMPOSE
+            cat <<'COMPOSE'
+            # Stage 4 / Priority 1
+            dnscrypt-proxy_ecs:
+              <<: *service
+              container_name: vpn-dnscrypt-ecs
+              cap_add:
+                - NET_BIND_SERVICE
+              command:
+                - /bin/sh
+                - -euxc
+                - |
+                  uname -a
+                  mkdir -p /etc/dnscrypt-proxy
+                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+          COMPOSE
+            sed 's/^/        /' "$config_dir/ecs.toml"
+            cat <<'COMPOSE'
+                  EOF
+                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+          COMPOSE
+            cat <<'COMPOSE'
+            # Stage 4 / Priority 2
+            dnscrypt-proxy_ecs_dallas:
+              <<: *service
+              container_name: vpn-dnscrypt-ecs_dallas
+              command:
+                - /bin/sh
+                - -euxc
+                - |
+                  uname -a
+                  mkdir -p /etc/dnscrypt-proxy
+                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+          COMPOSE
+            sed 's/^/        /' "$config_dir/ecs_dallas.toml"
+            cat <<'COMPOSE'
+                  EOF
+                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+          COMPOSE
+          } > "$compose_file"
+          docker compose -f "$compose_file" config --quiet
+          # Explicit stage order; ready DNS responses, not just container start, gate the next service.
+          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_ali
+          verify_instance bootstrap_ali "$DNS_PORT_SYSTEM" dnscrypt-proxy_bootstrap_ali "$DNS_ALI_IP"
+          verify_instance bootstrap_ali "$DNS_PORT_ALI" dnscrypt-proxy_bootstrap_ali ::1
+          verify_instance bootstrap_ali "$DNS_PORT_SYSTEM" dnscrypt-proxy_bootstrap_ali "$DNS_ALI_ALT"
+          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_cisco
+          verify_instance bootstrap_cisco "$DNS_PORT_CISCO" vpn-dnscrypt-bootstrap_cisco
+          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_quad9
+          verify_instance bootstrap_quad9 "$DNS_PORT_QUAD9" vpn-dnscrypt-bootstrap_quad9
+          echo 'quad9_ready=true' >> "$GITHUB_OUTPUT"
+          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_google
+          verify_instance bootstrap_google "$DNS_PORT_GOOGLE" vpn-dnscrypt-bootstrap_google
+          echo 'bootstrap_ready=true' >> "$GITHUB_OUTPUT"
+          test_stage4 ecs "$DNS_PORT_ECS"
+          test_stage4 ecs_dallas "$DNS_PORT_DALLAS"
+          # R2: validate cold-start resolution without requesting any resolver failure.
+          require_bootstrap() {
+            local hits
+            hits="$(bootstrap_count "$1" "$2")"
+            if (( hits == 0 )); then
+              echo "::error::Missing $3 bootstrap query at $1"
+              return 1
+            fi
+            echo "R0 $1: $3 bootstrap queries=$hits"
+          }
+          require_bootstrap dnscrypt-proxy_bootstrap_ali '^(raw[.]githubusercontent[.]com|download[.]dnscrypt[.]info)$' Cisco
+          require_bootstrap vpn-dnscrypt-bootstrap_cisco '^(raw[.]githubusercontent[.]com|quad9[.]net)$' Quad9
+          require_bootstrap vpn-dnscrypt-bootstrap_cisco '^dns[.]google$' Google
+          echo 'R0 bootstrap chain observed. No failover claim.'
+          for address in "$DNS_LOOPBACK" "$bridge_gateway" "$custom_gateway" "$WARP_DNS_V4"; do
+            for transport in +notcp +tcp; do
+              for type in A AAAA; do
+                query_dns "$type" "$transport" @"$address" -p "$DNS_PORT_SYSTEM"
               done
             done
           done
-          for address in 127.0.0.1 "$dns_ip"; do
-            for transport in +notcp +tcp; do
-              query "$address" 53 A "$transport"
-            done
-          done
+          echo 'ecs_ready=true' >> "$GITHUB_OUTPUT"
+          docker compose -f "$compose_file" ps
 
       - name: (R0) Runner, Docker and BuildKit DNS via ECS
         id: ecs_ready
@@ -274,17 +624,17 @@ jobs:
         timeout-minutes: 4
         run: |
           set -euo pipefail
-          # Requirement: preserve the systemd-resolved stub and native Docker service DNS.
-          # Unknown: competing per-link routes, custom bridge reachability and BuildKit DNS.
-          # Verification: correlate each fresh client probe with ECS native query logs.
           test "$RUNNER_ENVIRONMENT" = github-hosted
           systemctl is-active --quiet systemd-resolved
           test "$(readlink -f /etc/resolv.conf)" = /run/systemd/resolve/stub-resolv.conf
+          source "$config_dir/test-functions.sh"
+          query_dns A +notcp @"$DNS_LOOPBACK" -p "$DNS_PORT_SYSTEM"
+          query_dns AAAA +notcp @"$DNS_LOOPBACK" -p "$DNS_PORT_SYSTEM"
           sudo install -d /run/systemd/resolved.conf.d
-          sudo tee /run/systemd/resolved.conf.d/99-vpn-ecs.conf >/dev/null <<'EOF'
+          sudo tee /run/systemd/resolved.conf.d/99-vpn-ecs.conf >/dev/null <<EOF
           [Resolve]
           DNS=
-          DNS=127.0.0.1
+          DNS=$DNS_LOOPBACK
           FallbackDNS=
           Domains=
           Domains=~.
@@ -293,47 +643,116 @@ jobs:
           sudo systemctl restart systemd-resolved
           sudo resolvectl flush-caches
           resolvectl status
-          count_queries() {
-            docker logs vpn-dnscrypt-ecs 2>&1 | awk -F '\t' '$3 == "message:example.com" || $3 == "message:example.com." {n++} END {print n+0}'
-          }
-          verify_client() {
-            local label="$1" before after attempt
-            shift
-            before="$(count_queries)"
-            "$@"
-            for attempt in 1 2 3 4 5; do
-              after="$(count_queries)"
-              if (( after > before )); then
-                printf '%s ECS queries: %s -> %s\n' "$label" "$before" "$after"
-                return 0
-              fi
-              sleep 1
-            done
-            echo "::error::$label DNS query not observed at ECS"
-            return 1
-          }
-          verify_client Runner getent ahosts example.com
-          verify_client Docker-default docker run --rm --pull never alpine:edge nslookup example.com
-          # Use a disposable Compose project to verify embedded DNS on a real custom bridge.
-          compose_file="$RUNNER_TEMP/vpn-ecs/client.yml"
-          cat > "$compose_file" <<'COMPOSE'
+          cat /etc/resolv.conf
+          getent ahosts "$DNS_TEST_DOMAIN"
+          query_dns A +notcp
+          query_dns AAAA +notcp
+          source "$config_dir/dns-client-functions.sh"
+          name="$(probe_name runner)"
+          python3 "$config_dir/dns-probe.py" "$name"
+          require_local_query "$name"
+          # R4.2-R4.5: host and custom use explicit DNS. Default bridge inherits daemon DNS.
+          name="$(probe_name host)"
+          docker run --rm --platform linux/amd64 --network host --dns "$DNS_LOOPBACK" \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --env DNS_TEST_DOMAIN \
+            python:3-alpine /bin/sh -ec 'cat /etc/resolv.conf; python -c "import os, socket; print(socket.getaddrinfo(os.environ[\"DNS_TEST_DOMAIN\"], 443))"'
+          docker run --rm --platform linux/amd64 --network host --dns "$DNS_LOOPBACK" \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --volume "$config_dir/dns-probe.py:/tmp/dns-probe.py:ro" \
+            python:3-alpine python /tmp/dns-probe.py "$name"
+          require_local_query "$name"
+          name="$(probe_name bridge)"
+          docker run --rm --platform linux/amd64 --network bridge \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --env DNS_TEST_DOMAIN \
+            python:3-alpine /bin/sh -ec 'cat /etc/resolv.conf; python -c "import os, socket; print(socket.getaddrinfo(os.environ[\"DNS_TEST_DOMAIN\"], 443))"'
+          docker run --rm --platform linux/amd64 --network bridge \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --volume "$config_dir/dns-probe.py:/tmp/dns-probe.py:ro" \
+            python:3-alpine python /tmp/dns-probe.py "$name"
+          require_local_query "$name"
+          name="$(probe_name custom-bridge)"
+          docker run --rm --platform linux/amd64 --network dnscrypt-client-test --dns "$custom_gateway" \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --env DNS_TEST_DOMAIN \
+            python:3-alpine /bin/sh -ec 'cat /etc/resolv.conf; python -c "import os, socket; print(socket.getaddrinfo(os.environ[\"DNS_TEST_DOMAIN\"], 443))"'
+          docker run --rm --platform linux/amd64 --network dnscrypt-client-test --dns "$custom_gateway" \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --volume "$config_dir/dns-probe.py:/tmp/dns-probe.py:ro" \
+            python:3-alpine python /tmp/dns-probe.py "$name"
+          require_local_query "$name"
+          name="$(probe_name compose)"
+          cat > "$config_dir/client-compose.yml" <<'COMPOSE'
+          name: dnscrypt-client-r4
+          services:
+            client: &client
+              image: python:3-alpine
+              platform: linux/amd64
+              pull_policy: never
+              cap_drop:
+                - ALL
+              security_opt:
+                - no-new-privileges:true
+              dns:
+                - "${custom_gateway}"
+              volumes:
+                - "${config_dir}/dns-probe.py:/tmp/dns-probe.py:ro"
+              networks:
+                - client
+            warp_client:
+              <<: *client
+              dns: ["${WARP_DNS_V4}"]
+              networks: [warp_net]
+          networks:
+            client:
+              external: true
+              name: dnscrypt-client-test
+            warp_net:
+              name: "${WARP_NETWORK}"
+              external: true
+          COMPOSE
+          docker compose -f "$config_dir/client-compose.yml" run --rm --no-deps -e DNS_TEST_DOMAIN client \
+            /bin/sh -ec 'cat /etc/resolv.conf; python -c "import os, socket; print(socket.getaddrinfo(os.environ[\"DNS_TEST_DOMAIN\"], 443))"'
+          docker compose -f "$config_dir/client-compose.yml" run --rm --no-deps client \
+            python /tmp/dns-probe.py "$name"
+          require_local_query "$name"
+          # Verify the numeric listener directly, then trace a fresh name through Docker DNS.
+          name="$(probe_name warp-bridge)"
+          docker compose -f "$config_dir/client-compose.yml" run --rm -T --no-deps warp_client \
+            nslookup "$DNS_TEST_DOMAIN" "$WARP_DNS_V4"
+          docker compose -f "$config_dir/client-compose.yml" run --rm -T --no-deps warp_client \
+            python /tmp/dns-probe.py "$name"
+          require_local_query "$name"
+          # Test inherited DNS on a Compose-created network and in a fresh BuildKit layer.
+          name="$(probe_name compose-default)"
+          cat > "$config_dir/default-client.yml" <<'COMPOSE'
           name: vpn-ecs-probe
           services:
             client:
-              image: alpine:edge
+              image: python:3-alpine
               pull_policy: never
-              command: [nslookup, example.com]
+              cap_drop: [ALL]
+              security_opt: ["no-new-privileges:true"]
+              volumes: ["${config_dir}/dns-probe.py:/tmp/dns-probe.py:ro"]
           COMPOSE
-          trap 'docker compose -f "$compose_file" down --volumes' EXIT
-          verify_client Compose docker compose -f "$compose_file" run --rm -T client
-          docker compose -f "$compose_file" down --volumes
+          trap 'docker compose -f "$config_dir/default-client.yml" down --volumes' EXIT
+          docker compose -f "$config_dir/default-client.yml" run --rm -T client nslookup example.com
+          docker compose -f "$config_dir/default-client.yml" run --rm -T client python /tmp/dns-probe.py "$name"
+          require_local_query "$name"
+          docker compose -f "$config_dir/default-client.yml" down --volumes
           trap - EXIT
-          mkdir -p "$RUNNER_TEMP/vpn-ecs/build-context"
-          verify_client BuildKit docker buildx build --no-cache --progress plain --platform linux/amd64 \
-            --output type=cacheonly --file - "$RUNNER_TEMP/vpn-ecs/build-context" <<'DOCKERFILE'
-          FROM alpine:edge
-          RUN nslookup example.com
+          mkdir -p "$config_dir/build-context"
+          cp "$config_dir/dns-probe.py" "$config_dir/build-context/"
+          name="$(probe_name buildkit)"
+          docker buildx build --no-cache --progress plain --platform linux/amd64 \
+            --build-arg PROBE_NAME="$name" --output type=cacheonly --file - "$config_dir/build-context" <<'DOCKERFILE'
+          FROM python:3-alpine
+          ARG PROBE_NAME
+          COPY dns-probe.py /tmp/
+          RUN nslookup example.com && python /tmp/dns-probe.py "$PROBE_NAME"
           DOCKERFILE
+          require_local_query "$name"
           # Keep all DNS instances running for the remainder of the disposable Runner job.
 
       - name: (R0) Build AdGuard VPN CLI image
@@ -1274,7 +1693,7 @@ jobs:
           # Public log: omit public IP response bodies, MDM, raw sockets and packet metadata.
           network="$WARP_NETWORK"
           name=warp-cli-n6
-          network_id=''
+          network_id="${WARP_NETWORK_ID:?Missing R0 WARP bridge}"
           container_id=''
           observation_dir=''
           inner_pid=''
@@ -1293,9 +1712,6 @@ jobs:
               timeout -k 1s 10s docker exec "$container_id" warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
               timeout -k 1s 15s docker rm --force --volumes "$container_id" >/dev/null || cleanup_rc=1
             fi
-            if [[ -n "$network_id" ]]; then
-              timeout -k 1s 15s docker network rm "$network_id" >/dev/null || cleanup_rc=1
-            fi
             if [[ -n "$observation_dir" ]]; then
               rm -f -- "$observation_dir"/{inner,outer}.{out,err}
               rmdir -- "$observation_dir" || cleanup_rc=1
@@ -1303,7 +1719,7 @@ jobs:
             if (( cleanup_rc != 0 )); then
               echo '::error::R4-N6 cleanup failed'
               (( rc != 0 )) || rc=1
-            elif [[ -n "$container_id" || -n "$network_id" ]]; then
+            elif [[ -n "$container_id" ]]; then
               echo 'R4-N6 owned resources cleanup=PASS'
             fi
             exit "$rc"
@@ -1432,13 +1848,14 @@ jobs:
           fi
 
           # Never remove, recreate, or attach to pre-existing resources owned by another task.
-          if docker network inspect "$network" >/dev/null 2>&1 || docker container inspect "$name" >/dev/null 2>&1; then
+          if docker container inspect "$name" >/dev/null 2>&1; then
             echo '::error::R4-N6 resource name collision; existing resources left untouched'
             exit 1
           fi
-          network_id="$(docker network create --driver bridge --ipv6 \
-            --subnet "$WARP_SUBNET_V4" --gateway "$WARP_GATEWAY_V4" \
-            --subnet "$WARP_SUBNET_V6" --gateway "$WARP_GATEWAY_V6" "$network")"
+          [[ "$(docker network inspect --format '{{.Name}}' "$network_id")" == "$network" ]] || {
+            echo '::error::R0 WARP network identity changed'
+            exit 1
+          }
           network_config="$(docker network inspect --format '{{.Driver}} {{.EnableIPv6}} {{.Internal}}' "$network_id")"
           [[ "$network_config" == 'bridge true false' ]]
           for family in 4 6; do
@@ -1449,6 +1866,7 @@ jobs:
             --name "$name" \
             --platform linux/amd64 \
             --network "$network_id" \
+            --dns "$WARP_DNS_V4" \
             --mac-address "$MAC_CONTAINER" \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
@@ -1663,7 +2081,7 @@ jobs:
           network="$WARP_NETWORK"
           warp_name=warp-cli-b1
           adguard_name=adguardvpn-cli-b1
-          network_id=''
+          network_id="${WARP_NETWORK_ID:?Missing R0 WARP bridge}"
           warp_id=''
           adguard_id=''
           work_dir=''
@@ -1689,15 +2107,12 @@ jobs:
             local rc=$? cleanup_rc=0 owned=0
             trap - EXIT
             set +e
-            [[ -n "$network_id$warp_id$adguard_id$work_dir" ]] && owned=1
+            [[ -n "$warp_id$adguard_id$work_dir" ]] && owned=1
             stop_captures
             stop_adguard || cleanup_rc=1
             if [[ -n "$warp_id" ]]; then
               timeout -k 1s 10s docker exec "$warp_id" warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
               timeout -k 1s 15s docker rm --force --volumes "$warp_id" >/dev/null || cleanup_rc=1
-            fi
-            if [[ -n "$network_id" ]]; then
-              timeout -k 1s 15s docker network rm "$network_id" >/dev/null || cleanup_rc=1
             fi
             if [[ -n "$work_dir" ]]; then
               rm -rf -- "$work_dir" || cleanup_rc=1
@@ -1731,15 +2146,12 @@ jobs:
               exit 1
             }
           done
-          if docker network inspect "$network" >/dev/null 2>&1; then
-            echo '::error::R4-B1-F1 network already exists; left untouched'
-            exit 1
-          fi
           umask 077
           work_dir="$(mktemp -d "$RUNNER_TEMP/r4-b1.XXXXXX")"
-          network_id="$(docker network create --driver bridge --ipv6 \
-            --subnet "$WARP_SUBNET_V4" --gateway "$WARP_GATEWAY_V4" \
-            --subnet "$WARP_SUBNET_V6" --gateway "$WARP_GATEWAY_V6" "$network")"
+          [[ "$(docker network inspect --format '{{.Name}}' "$network_id")" == "$network" ]] || {
+            echo '::error::R0 WARP network identity changed'
+            exit 1
+          }
           [[ "$(docker network inspect --format '{{.Driver}} {{.EnableIPv6}} {{.Internal}}' "$network_id")" == 'bridge true false' ]]
           for family in 4 6; do
             mode="$(docker network inspect --format "{{index .Options \"com.docker.network.bridge.gateway_mode_ipv${family}\"}}" "$network_id")"
@@ -1747,6 +2159,7 @@ jobs:
           done
           warp_id="$(docker create \
             --name "$warp_name" --platform linux/amd64 --network "$network_id" \
+            --dns "$WARP_DNS_V4" \
             --publish 127.0.0.1:14664:14664/tcp --mac-address "$MAC_CONTAINER" \
             --cap-drop ALL --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun --cap-add NET_ADMIN --cap-add NET_RAW \
@@ -2650,8 +3063,7 @@ jobs:
           set -euo pipefail
           # Public Actions: emit only allowlisted public DNS records, never arbitrary domain names.
           # Unknown: all application-private DNS paths; preserve raw LTSV for the permitted records.
-          for instance in bootstrap_google_ali bootstrap_cisco bootstrap_quad9 bootstrap_google ecs; do
-            name="vpn-dnscrypt-$instance"
+          for name in dnscrypt-proxy_bootstrap_ali vpn-dnscrypt-bootstrap_cisco vpn-dnscrypt-bootstrap_quad9 vpn-dnscrypt-bootstrap_google vpn-dnscrypt-ecs vpn-dnscrypt-ecs_dallas; do
             if docker container inspect "$name" >/dev/null 2>&1; then
               echo "::group::$name"
               docker logs "$name" 2>&1 | awk -F '\t' '
@@ -2660,7 +3072,7 @@ jobs:
                 $7 ~ /^duration:[0-9]+$/ && $8 ~ /^server:/ {
                   q = tolower(substr($3, 9))
                   if ($8 == "server:google-doh") google++
-                  if ($8 == "server:alidns") ali++
+                  if ($8 == "server:alidns" || $8 == "server:alidns-number") ali++
                   sub(/\.$/, "", q)
                   if (q ~ /^(example\.com|connectivity\.cloudflareclient\.com|dns\.google|dns\.alidns\.com|download\.dnscrypt\.info|raw\.githubusercontent\.com|quad9\.net|github\.com|api\.github\.com|registry-1\.docker\.io|auth\.docker\.io|dl-cdn\.alpinelinux\.org|archive\.ubuntu\.com|security\.ubuntu\.com|packages\.cloudflareclient\.com|r01-warp-[0-9]+-[0-9]+\.example\.com)$/) {
                     print
@@ -2676,3 +3088,13 @@ jobs:
               echo "::endgroup::"
             fi
           done
+
+      - name: (R0) Release the WARP bridge and its ECS address
+        if: ${{ always() }}
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          if [[ -n "${WARP_NETWORK_ID:-}" ]]; then
+            timeout -k 1s 15s docker network rm "$WARP_NETWORK_ID" >/dev/null
+            echo 'R0 WARP bridge cleanup=PASS'
+          fi
