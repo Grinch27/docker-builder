@@ -57,6 +57,12 @@ jobs:
     timeout-minutes: 45
     env:
       MAC_CONTAINER: "02:00:00:00:81:19"
+      # R4-N6 and R4-B1 each create and remove the bridge named by Compose networks.warp_net.
+      WARP_NETWORK: warp-cli_net
+      WARP_SUBNET_V4: 10.53.0.0/24
+      WARP_GATEWAY_V4: 10.53.0.1
+      WARP_SUBNET_V6: fd53::/64
+      WARP_GATEWAY_V6: fd53::1
       TOTP_PY: |
         import base64
         import hmac
@@ -1266,7 +1272,7 @@ jobs:
           # Verify: fixed DNS targets, HTTPS/TLS, tunnel/outer packet metadata, PMTUD, recovery.
           # Keep R4-B1, AdGuard, DNSCrypt, host routing, MTU and Monitor unchanged.
           # Public log: omit public IP response bodies, MDM, raw sockets and packet metadata.
-          network=warp-dualstack
+          network="$WARP_NETWORK"
           name=warp-cli-n6
           network_id=''
           container_id=''
@@ -1430,7 +1436,9 @@ jobs:
             echo '::error::R4-N6 resource name collision; existing resources left untouched'
             exit 1
           fi
-          network_id="$(docker network create --ipv6 "$network")"
+          network_id="$(docker network create --driver bridge --ipv6 \
+            --subnet "$WARP_SUBNET_V4" --gateway "$WARP_GATEWAY_V4" \
+            --subnet "$WARP_SUBNET_V6" --gateway "$WARP_GATEWAY_V6" "$network")"
           network_config="$(docker network inspect --format '{{.Driver}} {{.EnableIPv6}} {{.Internal}}' "$network_id")"
           [[ "$network_config" == 'bridge true false' ]]
           for family in 4 6; do
@@ -1652,7 +1660,7 @@ jobs:
           # Verify: config, business HTTP/TLS, H3 tunnel logs, owned UDP tuple and interface.
           # Limits: correlated metadata is not a direct fd-to-H3 mapping; ambiguous => PARTIAL.
           # Public logs: never emit credentials, response bodies, raw sockets or packet metadata.
-          network=warp-dualstack-b1
+          network="$WARP_NETWORK"
           warp_name=warp-cli-b1
           adguard_name=adguardvpn-cli-b1
           network_id=''
@@ -1729,7 +1737,9 @@ jobs:
           fi
           umask 077
           work_dir="$(mktemp -d "$RUNNER_TEMP/r4-b1.XXXXXX")"
-          network_id="$(docker network create --ipv6 "$network")"
+          network_id="$(docker network create --driver bridge --ipv6 \
+            --subnet "$WARP_SUBNET_V4" --gateway "$WARP_GATEWAY_V4" \
+            --subnet "$WARP_SUBNET_V6" --gateway "$WARP_GATEWAY_V6" "$network")"
           [[ "$(docker network inspect --format '{{.Driver}} {{.EnableIPv6}} {{.Internal}}' "$network_id")" == 'bridge true false' ]]
           for family in 4 6; do
             mode="$(docker network inspect --format "{{index .Options \"com.docker.network.bridge.gateway_mode_ipv${family}\"}}" "$network_id")"
@@ -1914,6 +1924,35 @@ jobs:
               return len(lines), result
 
 
+          def port_candidates(path, local, peer):
+              # Diagnose every UDP row on the observed port, including unconnected
+              # and wildcard sockets. A port hit alone never proves H3 ownership.
+              hits = []
+              for line in path.read_text().splitlines():
+                  fields = line.split(maxsplit=5)
+                  if len(fields) < 5 or fields[3].rpartition(':')[2] != str(local[1]):
+                      continue
+                  state = fields[0] if fields[0] in ('ESTAB', 'UNCONN') else 'other'
+                  names = set(re.findall(r'\("([^"]+)",pid=', fields[5] if len(fields) == 6 else ''))
+                  owner = 'other' if names else 'unknown'
+                  if 'adguardvpn-cli' in names:
+                      owner = 'adguard' if len(names) == 1 else 'shared'
+                  labels = [owner, state]
+                  for value, expected in zip(fields[3:5], (local, peer)):
+                      address, _, port = value.rpartition(':')
+                      address = address.split('%')[0].strip('[]')
+                      if address in ('*', '::', '0.0.0.0') or port == '*':
+                          wrong_family = (address, expected[0].version) in (('0.0.0.0', 6), ('::', 4))
+                          labels.append('other_family' if wrong_family else 'wildcard')
+                          continue
+                      try:
+                          labels.append('exact' if endpoint(f'{address}:{port}') == expected else 'different')
+                      except ValueError:
+                          labels.append('unknown')
+                  hits.append('/'.join(labels))
+              return ','.join(sorted(hits)) or 'none'
+
+
           def field_counts(records, start, end, peer, owned, reverse):
               # Direction is tuple orientation, not capture direction metadata.
               # Outside-window counts include other samples; never use them for PASS.
@@ -2057,6 +2096,23 @@ jobs:
                             f'ipv6_window_pool={ipv6} peer_ip_packets={peer_ip} '
                             f'peer_endpoint_packets={peer_endpoint} peer_local_port_packets={peer_local_port} '
                             f'full_tuple_packets={full} full_tuple_outside_window={outside}')
+
+              # F3 reports only ordinal IDs and owner/state/local/peer classifications.
+              # Keep both phases separate so the original intersection cannot hide a hit.
+              if peer is not None:
+                  for iface, (_, records) in traffic.items():
+                      flows_by_local = {}
+                      for timestamp, src, dst in records:
+                          if start <= timestamp <= end and peer in (src, dst):
+                              local = src if dst == peer else dst
+                              flows_by_local.setdefault(local, [0, 0])[int(src == peer)] += 1
+                      if not flows_by_local:
+                          print(f'R4-B1-F3 sample={sample} capture_interface={iface} flows=0')
+                      for index, (local, (tx, rx)) in enumerate(flows_by_local.items(), 1):
+                          prior = port_candidates(root / f'{sample}.before', local, peer)
+                          later = port_candidates(root / f'{sample}.after', local, peer)
+                          print(f'R4-B1-F3 sample={sample} capture_interface={iface} flow={index} '
+                                f'tx={tx} rx={rx} before={prior} after={later}')
 
           print(' '.join(f'{key}={value}' for key, value in counts.items()))
           PY
