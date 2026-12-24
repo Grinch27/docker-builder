@@ -76,7 +76,6 @@ jobs:
       WARP_NETWORK: warp-cli_net
       WARP_SUBNET_V4: 10.53.0.0/24
       WARP_GATEWAY_V4: 10.53.0.1
-      WARP_DNS_V4: 10.53.0.53
       WARP_SUBNET_V6: fd53::/64
       WARP_GATEWAY_V6: fd53::1
       TOTP_PY: |
@@ -162,23 +161,20 @@ jobs:
           # R0 TOML, R1/R2 evidence, R3 Compose, R4 clients and R10 system DNS.
           # Test each service in Compose once. Do not run a second stack on the same ports.
           echo "config_dir=$config_dir" >> "$GITHUB_ENV"
-          # Reserve the ECS address in IPAM and bind it on the host side of the bridge.
-          warp_bridge=br-warp-ecs
-          if docker network inspect "$WARP_NETWORK" >/dev/null 2>&1 || ip link show dev "$warp_bridge" >/dev/null 2>&1; then
-            echo '::error::R0 WARP network or bridge already exists. Existing resources left untouched.'
+          # Host-mode ECS listens on the IPv4 gateway assigned by Docker.
+          if docker network inspect "$WARP_NETWORK" >/dev/null 2>&1; then
+            echo '::error::R0 WARP network already exists. Existing resources left untouched.'
             exit 1
           fi
           warp_network_id="$(docker network create --driver bridge --ipv6 \
-            --opt "com.docker.network.bridge.name=$warp_bridge" \
-            --subnet "$WARP_SUBNET_V4" --gateway "$WARP_GATEWAY_V4" --aux-address "ecs=$WARP_DNS_V4" \
+            --subnet "$WARP_SUBNET_V4" --gateway "$WARP_GATEWAY_V4" \
             --subnet "$WARP_SUBNET_V6" --gateway "$WARP_GATEWAY_V6" "$WARP_NETWORK")"
           printf 'WARP_NETWORK_ID=%s\n' "$warp_network_id" >> "$GITHUB_ENV"
-          sudo ip -4 address add "$WARP_DNS_V4/32" dev "$warp_bridge"
           docker network create --driver bridge dnscrypt-client-test
           bridge_gateway="$dns_ip"
           custom_gateway="$(docker network inspect --format '{{range .IPAM.Config}}{{if .Gateway}}{{println .Gateway}}{{end}}{{end}}' dnscrypt-client-test | grep -m1 -E '^[0-9.]+$')"
           printf 'bridge_gateway=%s\ncustom_gateway=%s\n' "$bridge_gateway" "$custom_gateway" >> "$GITHUB_ENV"
-          python3 - "$config_dir" "$bridge_gateway" "$custom_gateway" "$WARP_DNS_V4" <<'PY'
+          python3 - "$config_dir" "$bridge_gateway" "$custom_gateway" "$WARP_GATEWAY_V4" <<'PY'
           import os
           import base64
           import sys
@@ -608,7 +604,7 @@ jobs:
           require_bootstrap vpn-dnscrypt-bootstrap_cisco '^(raw[.]githubusercontent[.]com|quad9[.]net)$' Quad9
           require_bootstrap vpn-dnscrypt-bootstrap_cisco '^dns[.]google$' Google
           echo 'R0 bootstrap chain observed. No failover claim.'
-          for address in "$DNS_LOOPBACK" "$bridge_gateway" "$custom_gateway" "$WARP_DNS_V4"; do
+          for address in "$DNS_LOOPBACK" "$bridge_gateway" "$custom_gateway" "$WARP_GATEWAY_V4"; do
             for transport in +notcp +tcp; do
               for type in A AAAA; do
                 query_dns "$type" "$transport" @"$address" -p "$DNS_PORT_SYSTEM"
@@ -702,7 +698,7 @@ jobs:
                 - client
             warp_client:
               <<: *client
-              dns: ["${WARP_DNS_V4}"]
+              dns: ["${WARP_GATEWAY_V4}"]
               networks: [warp_net]
           networks:
             client:
@@ -720,7 +716,7 @@ jobs:
           # Verify the numeric listener directly, then trace a fresh name through Docker DNS.
           name="$(probe_name warp-bridge)"
           docker compose -f "$config_dir/client-compose.yml" run --rm -T --no-deps warp_client \
-            nslookup "$DNS_TEST_DOMAIN" "$WARP_DNS_V4"
+            nslookup "$DNS_TEST_DOMAIN" "$WARP_GATEWAY_V4"
           docker compose -f "$config_dir/client-compose.yml" run --rm -T --no-deps warp_client \
             python /tmp/dns-probe.py "$name"
           require_local_query "$name"
@@ -1866,7 +1862,7 @@ jobs:
             --name "$name" \
             --platform linux/amd64 \
             --network "$network_id" \
-            --dns "$WARP_DNS_V4" \
+            --dns "$WARP_GATEWAY_V4" \
             --mac-address "$MAC_CONTAINER" \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
@@ -2159,7 +2155,7 @@ jobs:
           done
           warp_id="$(docker create \
             --name "$warp_name" --platform linux/amd64 --network "$network_id" \
-            --dns "$WARP_DNS_V4" \
+            --dns "$WARP_GATEWAY_V4" \
             --publish 127.0.0.1:14664:14664/tcp --mac-address "$MAC_CONTAINER" \
             --cap-drop ALL --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun --cap-add NET_ADMIN --cap-add NET_RAW \
@@ -3089,7 +3085,7 @@ jobs:
             fi
           done
 
-      - name: (R0) Release the WARP bridge and its ECS address
+      - name: (R0) Release the WARP bridge
         if: ${{ always() }}
         timeout-minutes: 1
         run: |
