@@ -439,7 +439,7 @@ jobs:
           config_dir="$config_dir/compose"
           mkdir -p "$config_dir"
           docker pull --platform linux/amd64 "$DNS_ALI_IMAGE"
-          # Host-mode ECS listens on the IPv4 gateway assigned by Docker.
+          # Host-mode ECS listens on both Docker bridge gateways.
           if docker network inspect "$WARP_NETWORK" >/dev/null 2>&1; then
             echo '::error::R3 WARP network already exists. Existing resources left untouched.'
             exit 1
@@ -559,6 +559,7 @@ jobs:
               listeners = [f'{dns_loopback}:{port}']
               if instance == 'ecs':
                   listeners += [f'{dns_loopback}:{system_port}', *(f'{ip}:{system_port}' for ip in sys.argv[2:])]
+                  listeners.append(f"[{os.environ['WARP_GATEWAY_V6']}]:{system_port}")
               config = f'''server_names = {names!r}
           listen_addresses = {listeners!r}
           max_clients = 128
@@ -602,7 +603,11 @@ jobs:
           query_dns() {
             local type="$1" transport="$2" reply
             shift 2
-            reply="$(dig "$@" "$DNS_TEST_DOMAIN" "$type" "$transport" \
+            local -a dns_cmd=(dig)
+            if [[ -n "${probe_pid:-}" ]]; then
+              dns_cmd=(sudo nsenter -t "$probe_pid" -n -- dig)
+            fi
+            reply="$("${dns_cmd[@]}" "$@" "$DNS_TEST_DOMAIN" "$type" "$transport" \
               +time=3 +tries=1 +noall +comments +answer +stats)" || return 1
             printf '%s\n' "$reply"
             grep -q 'status: NOERROR' <<< "$reply" || return 1
@@ -846,13 +851,33 @@ jobs:
           require_bootstrap vpn-dnscrypt-bootstrap_cisco '^(raw[.]githubusercontent[.]com|quad9[.]net)$' Quad9
           require_bootstrap vpn-dnscrypt-bootstrap_cisco '^dns[.]google$' Google
           echo 'R3 bootstrap chain observed. No failover claim.'
-          for address in "$DNS_LOOPBACK" "$bridge_gateway" "$custom_gateway" "$WARP_GATEWAY_V4"; do
+          for address in "$DNS_LOOPBACK" "$bridge_gateway" "$custom_gateway" "$WARP_GATEWAY_V4" "$WARP_GATEWAY_V6"; do
             for transport in +notcp +tcp; do
               for type in A AAAA; do
                 query_dns "$type" "$transport" @"$address" -p "$DNS_PORT_SYSTEM"
               done
             done
           done
+          # Issue eight direct DNS queries from a client netns, bypassing Docker's DNS forwarder.
+          (
+            probe_id="$(docker run --detach --rm --pull never --platform linux/amd64 \
+              --network "$warp_network_id" --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
+              --cap-drop ALL --security-opt no-new-privileges:true python:3-alpine sleep 60)"
+            trap 'docker rm -f "$probe_id" >/dev/null' EXIT
+            probe_pid="$(docker inspect --format '{{.State.Pid}}' "$probe_id")"
+            [[ "$probe_pid" =~ ^[1-9][0-9]*$ ]]
+            for family in 4 6; do
+              address="$WARP_GATEWAY_V4"
+              if [[ "$family" == 6 ]]; then address="$WARP_GATEWAY_V6"; fi
+              for transport in +notcp +tcp; do
+                for type in A AAAA; do
+                  echo "ECS IPv$family @$address port 53 $transport $type"
+                  query_dns "$type" "$transport" "-$family" @"$address" -p 53 +ignore
+                done
+              done
+            done
+          )
+          echo 'ECS bridge DNS IPv4+IPv6 UDP+TCP A+AAAA=8/8 PASS'
           echo 'ecs_ready=true' >> "$GITHUB_OUTPUT"
           docker compose -f "$compose_file" ps
           docker compose -f "$compose_file" logs --timestamps
@@ -1032,7 +1057,7 @@ jobs:
                 - client
             warp_client:
               <<: *client
-              dns: ["${WARP_GATEWAY_V4}"]
+              dns: ["${WARP_GATEWAY_V4}", "${WARP_GATEWAY_V6}"]
               networks: [warp_net]
           networks:
             client:
@@ -1105,13 +1130,13 @@ jobs:
           # Ignore earlier probes of the same domain. Use the container's normal resolver.
           since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
           result="$(docker run --rm --pull never --platform linux/amd64 \
-            --network "$WARP_NETWORK" --dns "$WARP_GATEWAY_V4" \
+            --network "$WARP_NETWORK" --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
             --cap-drop ALL --security-opt no-new-privileges:true \
             --entrypoint curl "$image" --disable --noproxy '*' --proto '=https' \
             --fail --silent --show-error --connect-timeout 5 --max-time 20 \
             --output /dev/null --write-out 'http=%{http_code} tls=%{ssl_verify_result} dns_s=%{time_namelookup}' \
             "https://$DNS_TEST_DOMAIN/cdn-cgi/trace")"
-          echo "R4.7 network=$WARP_NETWORK dns=$WARP_GATEWAY_V4 $result"
+          echo "R4.7 network=$WARP_NETWORK dns=$WARP_GATEWAY_V4,$WARP_GATEWAY_V6 $result"
           [[ "$result" == 'http=200 tls=0 dns_s='* ]]
           for attempt in 1 2 3 4 5; do
             if docker logs --since "$since" vpn-dnscrypt-ecs 2>&1 | awk -F '\t' -v name="$DNS_TEST_DOMAIN" '
