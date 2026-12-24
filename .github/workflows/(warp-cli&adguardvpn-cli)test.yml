@@ -332,8 +332,13 @@ jobs:
           PY
           cat > "$config_dir/test-functions.sh" <<'BASH'
           query_dns() {
-            local type="$1" transport="$2" reply rc=0
+            local type="$1" transport="$2" reply rc=0 protocol=TCP
             shift 2
+            # Keep truncated UDP replies on UDP so a TCP retry cannot mask failure.
+            if [[ "$transport" == +notcp ]]; then
+              protocol=UDP
+              set -- "$@" +ignore
+            fi
             local -a dns_cmd=(dig)
             if [[ -n "${probe_pid:-}" ]]; then
               dns_cmd=(sudo nsenter -t "$probe_pid" -n -- dig)
@@ -343,7 +348,11 @@ jobs:
             printf 'dig %s %s %s rc=%d\n%s\n' "$DNS_TEST_DOMAIN" "$type" "$transport" "$rc" "$reply"
             (( rc == 0 )) || return "$rc"
             grep -q 'status: NOERROR' <<< "$reply" || return 1
-            awk -v type="$type" '$3 == "IN" && $4 == type {found=1} END {exit !found}' <<< "$reply"
+            awk -v type="$type" -v protocol="($protocol)" '
+              /^;; flags:.*[[:space:]]tc[;[:space:]]/ {truncated=1}
+              /^;; SERVER:/ {server=1; if ($NF != protocol) mismatch=1}
+              $3 == "IN" && $4 == type {found=1}
+              END {exit !(server && !mismatch && !truncated && found)}' <<< "$reply"
           }
           show_quad9_queries() {
             echo "Quad9 query log ($1, $DNS_TEST_DOMAIN)"
@@ -409,7 +418,7 @@ jobs:
           # Keep private names out of public logs. Count only exact bootstrap targets.
           bootstrap_count() {
             docker logs "$1" 2>&1 | awk -F '\t' -v pattern="$2" '
-              $3 ~ /^message:/ && $4 ~ /^type:(A|AAAA)$/ {
+              NF == 9 && $3 ~ /^message:/ && $4 ~ /^type:(A|AAAA)$/ && $5 == "return:PASS" {
                 q = tolower(substr($3,9)); sub(/\.$/, "", q)
                 if (q ~ pattern) hits++
               }
@@ -427,7 +436,7 @@ jobs:
               for upstream in bootstrap_google bootstrap_quad9; do
                 after="$(bootstrap_count "vpn-dnscrypt-$upstream" '^dns[.]google$')"
                 if (( after > before[$upstream] )); then
-                  echo "$instance: bootstrap query observed at $upstream"
+                  echo "$instance: successful bootstrap query observed at $upstream"
                   observed=1
                 fi
               done
@@ -435,7 +444,7 @@ jobs:
               sleep 1
             done
             if (( ! observed )); then
-              echo "::error::$instance bootstrap query not observed"
+              echo "::error::$instance successful bootstrap query not observed"
               return 1
             fi
           }
@@ -642,10 +651,10 @@ jobs:
             local hits
             hits="$(bootstrap_count "$1" "$2")"
             if (( hits == 0 )); then
-              echo "::error::Missing $3 bootstrap query at $1"
+              echo "::error::Missing successful $3 bootstrap query at $1"
               return 1
             fi
-            echo "R0 $1: $3 bootstrap queries=$hits"
+            echo "R0 $1: $3 successful bootstrap queries=$hits"
           }
           require_bootstrap dnscrypt-proxy_bootstrap_ali '^(raw[.]githubusercontent[.]com|download[.]dnscrypt[.]info)$' Cisco
           require_bootstrap vpn-dnscrypt-bootstrap_cisco '^(raw[.]githubusercontent[.]com|quad9[.]net)$' Quad9
@@ -672,7 +681,7 @@ jobs:
               for transport in +notcp +tcp; do
                 for type in A AAAA; do
                   echo "ECS IPv$family @$address port 53 $transport $type"
-                  query_dns "$type" "$transport" "-$family" @"$address" -p 53 +ignore
+                  query_dns "$type" "$transport" "-$family" @"$address" -p 53
                 done
               done
             done
