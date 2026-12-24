@@ -15,7 +15,6 @@ name: "(dnscrypt-proxy)test"
       - main
     paths:
       - '.github/workflows/(dnscrypt-proxy)test.yml'
-      - 'application/dnscrypt-proxy/latest.Dockerfile'
 
 run-name: >-
   DNSCrypt Proxy -
