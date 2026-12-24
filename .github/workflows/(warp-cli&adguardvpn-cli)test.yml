@@ -2177,7 +2177,8 @@ jobs:
           set -euo pipefail
           # Requirements: WARP ON; one fresh QUIC/Dallas AdGuard process; three SOCKS queries.
           # Run #151 R4-B1 remains FAIL; F1 only diagnoses the successful CloudflareWARP mode.
-          # Unknowns: native family choice and the exact H3_PATH_UNCONFIRMED branch.
+          # Run #161: F3 matched both snapshots but F1/F2 missed the active port.
+          # Verify scoped IPv6 parsing against F3 while retaining unique bidirectional matching.
           # Risk: isolated real VPN sessions only; no host routes, MTU, DNS or policy changes.
           # Verify: config, business HTTP/TLS, H3 tunnel logs, owned UDP tuple and interface.
           # Limits: correlated metadata is not a direct fd-to-H3 mapping; ambiguous => PARTIAL.
@@ -2401,9 +2402,14 @@ jobs:
           capture_ok = sys.argv[3] == '1'
 
 
+          def unscoped_address(address):
+              # ss can place the interface suffix outside the brackets: [addr]%iface:port.
+              return address.partition('%')[0].strip('[]')
+
+
           def endpoint(value, separator=':'):
               address, port = value.rsplit(separator, 1)
-              address = ipaddress.ip_address(address.strip('[]').split('%')[0])
+              address = ipaddress.ip_address(unscoped_address(address))
               if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
                   address = address.ipv4_mapped
               port = int(port)
@@ -2457,13 +2463,13 @@ jobs:
                   labels = [owner, state]
                   for value, expected in zip(fields[3:5], (local, peer)):
                       address, _, port = value.rpartition(':')
-                      address = address.split('%')[0].strip('[]')
+                      address = unscoped_address(address)
                       if address in ('*', '::', '0.0.0.0') or port == '*':
                           wrong_family = (address, expected[0].version) in (('0.0.0.0', 6), ('::', 4))
                           labels.append('other_family' if wrong_family else 'wildcard')
                           continue
                       try:
-                          labels.append('exact' if endpoint(f'{address}:{port}') == expected else 'different')
+                          labels.append('exact' if endpoint(value) == expected else 'different')
                       except ValueError:
                           labels.append('unknown')
                   hits.append('/'.join(labels))
