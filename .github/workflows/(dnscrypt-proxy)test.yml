@@ -38,8 +38,8 @@ env:
   DNS_PORT_GOOGLE: "15332"
   DNS_PORT_ECS: "15341"
   DNS_PORT_DALLAS: "15342"
-  DNS_BOOTSTRAP_ALI_PRIMARY: "223.5.5.5:53"
-  DNS_BOOTSTRAP_ALI_SECONDARY: "223.6.6.6:53"
+  DNS_BOOTSTRAP_GOOGLE_PRIMARY: "8.8.8.8:53"
+  DNS_BOOTSTRAP_GOOGLE_SECONDARY: "8.8.4.4:53"
   DNS_ALI_IMAGE: grinch27/dnscrypt-proxy:latest
   DNS_ALI_IP: "127.53.1.1"
   DNS_ALI_ALT: "127.0.0.151"
@@ -168,7 +168,7 @@ jobs:
               return 'sdns://' + base64.urlsafe_b64encode(data).decode().rstrip('=')
 
           stages = [
-              ('bootstrap_ali', os.environ['DNS_PORT_ALI'], [os.environ['DNS_BOOTSTRAP_ALI_PRIMARY'], os.environ['DNS_BOOTSTRAP_ALI_SECONDARY']], 'ali'),
+              ('bootstrap_ali', os.environ['DNS_PORT_ALI'], [os.environ['DNS_BOOTSTRAP_GOOGLE_PRIMARY'], os.environ['DNS_BOOTSTRAP_GOOGLE_SECONDARY']], 'google'),
               ('bootstrap_cisco', os.environ['DNS_PORT_CISCO'], [endpoint('DNS_PORT_ALI')], 'cisco'),
               ('bootstrap_quad9', os.environ['DNS_PORT_QUAD9'], [endpoint('DNS_PORT_CISCO')], 'quad9'),
               ('bootstrap_google', os.environ['DNS_PORT_GOOGLE'], [endpoint('DNS_PORT_CISCO')], 'google'),
@@ -191,7 +191,7 @@ jobs:
               if is_dnscrypt:
                   names, source, urls, key, prefix = sources[provider]
               else:
-                  names = ['alidns' if provider == 'ali' else 'google-doh']
+                  names = ['google-doh']
               listeners = [f'{dns_loopback}:{port}']
               if instance == 'ecs':
                   listeners += [f'{dns_loopback}:{system_port}', *(f'{ip}:{system_port}' for ip in sys.argv[2:])]
@@ -230,7 +230,7 @@ jobs:
           prefix = '{prefix}'
           '''
               else:
-                  host = 'dns.alidns.com' if provider == 'ali' else 'dns.google'
+                  host = 'dns.google'
                   config += f"[static.'{names[0]}']\nstamp = '{doh_stamp(host)}'\n"
               (Path(sys.argv[1]) / f'{instance}.toml').write_text(config, encoding='utf-8')
           PY
@@ -356,7 +356,7 @@ jobs:
           }
           BASH
 
-      - name: (R1.1) AliDNS DoH standalone
+      - name: (R1.1) Stage 1 Google DoH standalone
         id: dnscrypt-proxy_bootstrap_ali
         if: ${{ !cancelled() && steps.dnscrypt-proxy_config.outcome == 'success' }}
         timeout-minutes: 3
@@ -365,7 +365,7 @@ jobs:
           source "$config_dir/test-functions.sh"
           test_instance bootstrap_ali "$DNS_PORT_ALI"
 
-      - name: (R1.2) Cisco DNSCrypt with AliDNS bootstrap
+      - name: (R1.2) Cisco DNSCrypt with Stage 1 Google DoH bootstrap
         id: dnscrypt-proxy_bootstrap_cisco
         if: ${{ !cancelled() && steps.dnscrypt-proxy_bootstrap_ali.outcome == 'success' }}
         timeout-minutes: 3
@@ -468,7 +468,7 @@ jobs:
               return 'sdns://' + base64.urlsafe_b64encode(data).decode().rstrip('=')
 
           stages = [
-              ('bootstrap_ali', os.environ['DNS_PORT_ALI'], [os.environ['DNS_BOOTSTRAP_ALI_PRIMARY'], '[2400:3200::1]:53', os.environ['DNS_BOOTSTRAP_ALI_SECONDARY'], '[2400:3200:baba::1]:53'], 'ali'),
+              ('bootstrap_ali', os.environ['DNS_PORT_ALI'], [os.environ['DNS_BOOTSTRAP_GOOGLE_PRIMARY'], '[2001:4860:4860::8888]:53', os.environ['DNS_BOOTSTRAP_GOOGLE_SECONDARY'], '[2001:4860:4860::8844]:53'], 'google'),
               ('bootstrap_cisco', os.environ['DNS_PORT_CISCO'], [f"{os.environ['DNS_ALI_IP']}:{system_port}"], 'cisco'),
               ('bootstrap_quad9', os.environ['DNS_PORT_QUAD9'], [endpoint('DNS_PORT_CISCO')], 'quad9'),
               ('bootstrap_google', os.environ['DNS_PORT_GOOGLE'], [endpoint('DNS_PORT_CISCO')], 'google'),
@@ -487,11 +487,11 @@ jobs:
                         'RWTp2E4t64BrL651lEiDLNon+DqzPG4jhZ97pfdNkcq1VDdocLKvl5FW', 'quad9-'),
           }
           for instance, port, bootstrap, provider in stages:
-              if provider == 'ali':
-                  # Stage 1 retains the requested dual stamps, listeners, ECS, cache and loopback UI.
+              if instance == 'bootstrap_ali':
+                  # Keep the Stage 1 service name and listeners while AliDNS is disabled.
                   address = os.environ['DNS_ALI_IP']
                   listeners = [f'{address}:{system_port}', f'[::1]:{port}', f"{os.environ['DNS_ALI_ALT']}:{system_port}"]
-                  config = f'''server_names = ['alidns-number', 'alidns']
+                  config = f'''server_names = ['google-doh']
           listen_addresses = {listeners!r}
           max_clients = 1024
           ipv4_servers = true
@@ -544,10 +544,8 @@ jobs:
           max_query_log_entries = 1000
           max_memory_mb = 1
           [static]
-            [static.'alidns']
-            stamp = '{doh_stamp('dns.alidns.com')}'
-            [static.'alidns-number']
-            stamp = '{doh_stamp('223.5.5.5')}'
+            [static.'google-doh']
+            stamp = '{doh_stamp('dns.google')}'
           '''
                   (Path(sys.argv[1]) / f'{instance}.toml').write_text(config, encoding='utf-8')
                   continue
