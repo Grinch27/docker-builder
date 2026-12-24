@@ -332,25 +332,34 @@ jobs:
           PY
           cat > "$config_dir/test-functions.sh" <<'BASH'
           query_dns() {
-            local type="$1" transport="$2" reply
+            local type="$1" transport="$2" reply rc=0
             shift 2
             local -a dns_cmd=(dig)
             if [[ -n "${probe_pid:-}" ]]; then
               dns_cmd=(sudo nsenter -t "$probe_pid" -n -- dig)
             fi
             reply="$("${dns_cmd[@]}" "$@" "$DNS_TEST_DOMAIN" "$type" "$transport" \
-              +time=3 +tries=1 +noall +comments +answer +stats)" || return 1
-            printf '%s\n' "$reply"
+              +time=3 +tries=1 +noall +comments +answer +stats 2>&1)" || rc=$?
+            printf 'dig %s %s %s rc=%d\n%s\n' "$DNS_TEST_DOMAIN" "$type" "$transport" "$rc" "$reply"
+            (( rc == 0 )) || return "$rc"
             grep -q 'status: NOERROR' <<< "$reply" || return 1
             awk -v type="$type" '$3 == "IN" && $4 == type {found=1} END {exit !found}' <<< "$reply"
           }
+          show_quad9_queries() {
+            echo "Quad9 query log ($1, $DNS_TEST_DOMAIN)"
+            docker logs "$1" 2>&1 | awk -F '\t' -v domain="$DNS_TEST_DOMAIN" '
+              { q = tolower($3); sub(/^message:/, "", q); sub(/\.$/, "", q) }
+              q == tolower(domain) { print; found=1 }
+              END { if (!found) print "No matching Quad9 queries logged" }' | tail -n 20 ||
+              echo "::warning::Could not read Quad9 query log for $1"
+          }
           verify_instance() {
             local instance="$1" port="$2" name="$3" address="${4:-$DNS_LOOPBACK}" ready=0
-            local transport type
+            local transport type probe attempt passed retryable rc
             echo "::group::$instance ($address port $port)"
             local deadline=$((SECONDS + 65))
             while (( SECONDS < deadline )); do
-              if query_dns A +notcp @"$address" -p "$port" >/dev/null 2>&1; then
+              if probe="$(query_dns A +notcp @"$address" -p "$port" 2>&1)"; then
                 ready=1
                 break
               fi
@@ -358,15 +367,43 @@ jobs:
               sleep 2
             done
             if (( ! ready )); then
+              printf '%s\n' "$probe"
+              if [[ "$instance" == bootstrap_quad9 ]]; then
+                show_quad9_queries "$name"
+              fi
               echo "::error::$instance did not become ready"
+              echo "::endgroup::"
               return 1
             fi
-            for transport in +notcp +tcp; do
-              for type in A AAAA; do
-                query_dns "$type" "$transport" @"$address" -p "$port" || return 1
+            for attempt in 1 2; do
+              passed=0
+              retryable=1
+              for transport in +notcp +tcp; do
+                for type in A AAAA; do
+                  if query_dns "$type" "$transport" @"$address" -p "$port"; then
+                    passed=$((passed + 1))
+                  else
+                    rc=$?
+                    # dig 9 means no reply. A DNS error or missing record is final.
+                    (( rc == 9 )) || retryable=0
+                  fi
+                done
               done
+              echo "$instance attempt $attempt: $passed/4 passed"
+              if [[ "$instance" == bootstrap_quad9 ]]; then
+                show_quad9_queries "$name"
+              fi
+              if (( passed == 4 )); then
+                echo "::endgroup::"
+                return 0
+              fi
+              [[ "$instance" == bootstrap_quad9 && $attempt == 1 && $retryable == 1 ]] || break
+              echo "::warning::Quad9 did not reply. Retrying all four UDP/TCP A/AAAA queries once."
+              sleep 2
             done
+            echo "::error::$instance failed UDP/TCP A/AAAA checks ($passed/4)"
             echo "::endgroup::"
+            return 1
           }
           # Adapt the reference TSV checks to the LTSV stdout contract used by WARP and 3proxy.
           # Keep private names out of public logs. Count only exact bootstrap targets.
@@ -895,7 +932,7 @@ jobs:
             local rc=$? cleanup_rc=0
             trap - EXIT
             timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli logout || cleanup_rc=$?
-            timeout -k 1s 15s docker stop --time 10 adguardvpn-cli || cleanup_rc=$?
+            timeout -k 1s 15s docker stop --timeout 10 adguardvpn-cli || cleanup_rc=$?
             timeout -k 1s 15s docker rm --force --volumes adguardvpn-cli || cleanup_rc=$?
             if (( cleanup_rc != 0 )); then
               echo "AdGuard standalone cleanup exit=$cleanup_rc" >&2
