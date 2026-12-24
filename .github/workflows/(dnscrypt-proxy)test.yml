@@ -1095,6 +1095,41 @@ jobs:
           fi
           echo 'Observation only: no assertion of exclusive DNS use or browser DNS behavior.'
 
+      - name: (R4.7) Test DNS and HTTPS with a curl container on the WARP bridge
+        id: dnscrypt-proxy_curl_dns
+        if: ${{ !cancelled() && steps.dnscrypt-proxy_compose.outputs.ecs_ready == 'true' }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          image=curlimages/curl:latest
+          docker pull --platform linux/amd64 "$image"
+          # Ignore earlier probes of the same domain. Use the container's normal resolver.
+          since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+          result="$(docker run --rm --pull never --platform linux/amd64 \
+            --network "$WARP_NETWORK" --dns "$WARP_GATEWAY_V4" \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --entrypoint curl "$image" --disable --noproxy '*' --proto '=https' \
+            --fail --silent --show-error --connect-timeout 5 --max-time 20 \
+            --output /dev/null --write-out 'http=%{http_code} tls=%{ssl_verify_result} dns_s=%{time_namelookup}' \
+            "https://$DNS_TEST_DOMAIN/cdn-cgi/trace")"
+          echo "R4.7 network=$WARP_NETWORK dns=$WARP_GATEWAY_V4 $result"
+          [[ "$result" == 'http=200 tls=0 dns_s='* ]]
+          for attempt in 1 2 3 4 5; do
+            if docker logs --since "$since" vpn-dnscrypt-ecs 2>&1 | awk -F '\t' -v name="$DNS_TEST_DOMAIN" '
+              { q = tolower($3); sub(/^message:/, "", q); sub(/\.$/, "", q) }
+              q == tolower(name) && $4 ~ /^type:(A|AAAA)$/ &&
+              $5 == "return:PASS" && $8 == "server:google-doh" {
+                print q, $4, $5, $8; found=1
+              }
+              END {exit !found}'; then
+              echo 'R4.7 curl DNS and HTTPS=PASS'
+              exit 0
+            fi
+            sleep 1
+          done
+          echo '::error::No successful ECS lookup observed during the curl request'
+          exit 1
+
       - name: (R5.0) Prepare Google ECS experiment
         id: dnscrypt-proxy_ecs_prepare
         if: ${{ !cancelled() && steps.dnscrypt-proxy_config.outcome == 'success' }}
