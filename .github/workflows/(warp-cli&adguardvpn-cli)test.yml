@@ -156,12 +156,11 @@ jobs:
           builder="$(docker buildx inspect)"
           printf '%s\n' "$builder"
           grep -Eq '^Driver:[[:space:]]+docker[[:space:]]*$' <<< "$builder"
-          printf 'ECS_DNS_IP=%s\n' "$dns_ip" >> "$GITHUB_ENV"
           # .github/workflows/(dnscrypt-proxy)test.yml, blob 59c03788b659142732e7a18bb3d60597a22badd4
           # R0 TOML, R1/R2 evidence, R3 Compose, R4 clients and R10 system DNS.
           # Test each service in Compose once. Do not run a second stack on the same ports.
           echo "config_dir=$config_dir" >> "$GITHUB_ENV"
-          # Host-mode ECS listens on the IPv4 gateway assigned by Docker.
+          # Host-mode ECS listens on both Docker bridge gateways.
           if docker network inspect "$WARP_NETWORK" >/dev/null 2>&1; then
             echo '::error::R0 WARP network already exists. Existing resources left untouched.'
             exit 1
@@ -285,6 +284,7 @@ jobs:
               listeners = [f'{dns_loopback}:{port}']
               if instance == 'ecs':
                   listeners += [f'{dns_loopback}:{system_port}', *(f'{ip}:{system_port}' for ip in sys.argv[2:])]
+                  listeners.append(f"[{os.environ['WARP_GATEWAY_V6']}]:{system_port}")
               config = f'''server_names = {names!r}
           listen_addresses = {listeners!r}
           max_clients = 128
@@ -328,7 +328,11 @@ jobs:
           query_dns() {
             local type="$1" transport="$2" reply
             shift 2
-            reply="$(dig "$@" "$DNS_TEST_DOMAIN" "$type" "$transport" \
+            local -a dns_cmd=(dig)
+            if [[ -n "${probe_pid:-}" ]]; then
+              dns_cmd=(sudo nsenter -t "$probe_pid" -n -- dig)
+            fi
+            reply="$("${dns_cmd[@]}" "$@" "$DNS_TEST_DOMAIN" "$type" "$transport" \
               +time=3 +tries=1 +noall +comments +answer +stats)" || return 1
             printf '%s\n' "$reply"
             grep -q 'status: NOERROR' <<< "$reply" || return 1
@@ -604,13 +608,33 @@ jobs:
           require_bootstrap vpn-dnscrypt-bootstrap_cisco '^(raw[.]githubusercontent[.]com|quad9[.]net)$' Quad9
           require_bootstrap vpn-dnscrypt-bootstrap_cisco '^dns[.]google$' Google
           echo 'R0 bootstrap chain observed. No failover claim.'
-          for address in "$DNS_LOOPBACK" "$bridge_gateway" "$custom_gateway" "$WARP_GATEWAY_V4"; do
+          for address in "$DNS_LOOPBACK" "$bridge_gateway" "$custom_gateway" "$WARP_GATEWAY_V4" "$WARP_GATEWAY_V6"; do
             for transport in +notcp +tcp; do
               for type in A AAAA; do
                 query_dns "$type" "$transport" @"$address" -p "$DNS_PORT_SYSTEM"
               done
             done
           done
+          # Issue eight direct DNS queries from a client netns, bypassing Docker's DNS forwarder.
+          (
+            probe_id="$(docker run --detach --rm --pull never --platform linux/amd64 \
+              --network "$warp_network_id" --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
+              --cap-drop ALL --security-opt no-new-privileges:true python:3-alpine sleep 60)"
+            trap 'docker rm -f "$probe_id" >/dev/null' EXIT
+            probe_pid="$(docker inspect --format '{{.State.Pid}}' "$probe_id")"
+            [[ "$probe_pid" =~ ^[1-9][0-9]*$ ]]
+            for family in 4 6; do
+              address="$WARP_GATEWAY_V4"
+              if [[ "$family" == 6 ]]; then address="$WARP_GATEWAY_V6"; fi
+              for transport in +notcp +tcp; do
+                for type in A AAAA; do
+                  echo "ECS IPv$family @$address port 53 $transport $type"
+                  query_dns "$type" "$transport" "-$family" @"$address" -p 53 +ignore
+                done
+              done
+            done
+          )
+          echo 'ECS bridge DNS IPv4+IPv6 UDP+TCP A+AAAA=8/8 PASS'
           echo 'ecs_ready=true' >> "$GITHUB_OUTPUT"
           docker compose -f "$compose_file" ps
 
@@ -621,8 +645,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          systemctl is-active --quiet systemd-resolved
-          test "$(readlink -f /etc/resolv.conf)" = /run/systemd/resolve/stub-resolv.conf
+          systemctl is-active systemd-resolved
+          resolver_path="$(readlink -f /etc/resolv.conf)"
+          echo "R0 Runner resolver path=$resolver_path"
+          test "$resolver_path" = /run/systemd/resolve/stub-resolv.conf
           source "$config_dir/test-functions.sh"
           query_dns A +notcp @"$DNS_LOOPBACK" -p "$DNS_PORT_SYSTEM"
           query_dns AAAA +notcp @"$DNS_LOOPBACK" -p "$DNS_PORT_SYSTEM"
@@ -698,7 +724,7 @@ jobs:
                 - client
             warp_client:
               <<: *client
-              dns: ["${WARP_GATEWAY_V4}"]
+              dns: ["${WARP_GATEWAY_V4}", "${WARP_GATEWAY_V6}"]
               networks: [warp_net]
           networks:
             client:
@@ -801,7 +827,8 @@ jobs:
           docker run --detach \
             --name adguardvpn-cli \
             --platform linux/amd64 \
-            --network bridge \
+            --network "$WARP_NETWORK_ID" \
+            --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
             --mac-address ${{ env.MAC_CONTAINER }} \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
@@ -873,7 +900,8 @@ jobs:
           docker run --detach \
             --name adguardvpn-cli \
             --platform linux/amd64 \
-            --network bridge \
+            --network "$WARP_NETWORK_ID" \
+            --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
             --publish 127.0.0.1:14664:14664/tcp \
             --mac-address ${{ env.MAC_CONTAINER }} \
             --cap-drop ALL \
@@ -925,7 +953,8 @@ jobs:
           docker run --detach \
             --name warp-cli \
             --platform linux/amd64 \
-            --network bridge \
+            --network "$WARP_NETWORK_ID" \
+            --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
@@ -992,7 +1021,8 @@ jobs:
           docker run --detach \
             --name warp-cli-r1 \
             --platform linux/amd64 \
-            --network bridge \
+            --network "$WARP_NETWORK_ID" \
+            --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
             --publish 127.0.0.1:14664:14664/tcp \
             --mac-address ${{ env.MAC_CONTAINER }} \
             --cap-drop ALL \
@@ -1144,8 +1174,9 @@ jobs:
               platform: linux/amd64
               pull_policy: never
               restart: "no"
+              dns: &bridge_dns ["${WARP_GATEWAY_V4}", "${WARP_GATEWAY_V6}"]
               networks:
-                default:
+                warp_net:
                   mac_address: "${MAC_CONTAINER}"
               ports:
                 - "127.0.0.1:14664:14664/tcp"
@@ -1188,6 +1219,7 @@ jobs:
               depends_on:
                 - warp_cli
               restart: "no"
+              # Use the DNS settings of the shared WARP network namespace.
               network_mode: service:warp_cli
               privileged: false
               cap_drop:
@@ -1209,6 +1241,8 @@ jobs:
             # ========== Group 3: Local DNS and SOCKS5 chaining ==========
             proxy:
               container_name: 3proxy-r15
+              networks: [warp_net]
+              dns: *bridge_dns
               image: 3proxy/3proxy:busybox
               platform: linux/amd64
               restart: "no"
@@ -1224,7 +1258,7 @@ jobs:
               tmpfs:
                 - /etc/3proxy:mode=0700
               environment:
-                - ECS_DNS_IP
+                - ECS_DNS_IP=${WARP_GATEWAY_V4}
                 - ADGUARD_PROXY_IP
                 - PROXY_CLIENT_GATEWAY
                 - SOCKS_PASSWORD
@@ -1255,6 +1289,8 @@ jobs:
             # ========== Group 4: One-shot tools ==========
             curl:
               image: curlimages/curl:latest
+              networks: [warp_net]
+              dns: *bridge_dns
               platform: linux/amd64
               profiles: [tools]
               restart: "no"
@@ -1290,6 +1326,10 @@ jobs:
                   value = int.from_bytes(digest[offset:offset + 4], 'big') & 0x7fffffff
                   print(f'{value % 1_000_000:06d}')
               command: []
+          networks:
+            warp_net:
+              name: "${WARP_NETWORK}"
+              external: true
           secrets:
             warp_mdm_b64:
               environment: WARP_MDM_B64
@@ -1314,6 +1354,9 @@ jobs:
           }
           trap cleanup EXIT
           docker compose -f "$compose_file" up -d --pull never warp_cli
+          warp_dns="$(docker inspect --format '{{join .HostConfig.Dns " "}}' warp-cli-r15)"
+          echo "R1.5 WARP bridge DNS=$warp_dns"
+          [[ "$warp_dns" == "$WARP_GATEWAY_V4 $WARP_GATEWAY_V6" ]]
           timeout 30s bash -c 'until docker compose -f "$1" exec -T warp_cli warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done' _ "$compose_file"
           timeout -k 1s 10s docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos disconnect
           timeout 60s bash -c 'until docker compose -f "$1" exec -T warp_cli warp-cli --accept-tos status | grep -q "^Status update: Disconnected"; do sleep 1; done' _ "$compose_file"
@@ -1554,7 +1597,8 @@ jobs:
           docker run --detach \
             --name warp-cli \
             --platform linux/amd64 \
-            --network bridge \
+            --network "$WARP_NETWORK_ID" \
+            --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
             --publish 127.0.0.1:14664:14664/tcp \
             --mac-address ${{ env.MAC_CONTAINER }} \
             --cap-drop ALL \
@@ -1883,7 +1927,7 @@ jobs:
             --name "$name" \
             --platform linux/amd64 \
             --network "$network_id" \
-            --dns "$WARP_GATEWAY_V4" \
+            --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
             --mac-address "$MAC_CONTAINER" \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
@@ -2176,7 +2220,7 @@ jobs:
           done
           warp_id="$(docker create \
             --name "$warp_name" --platform linux/amd64 --network "$network_id" \
-            --dns "$WARP_GATEWAY_V4" \
+            --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
             --publish 127.0.0.1:14664:14664/tcp --mac-address "$MAC_CONTAINER" \
             --cap-drop ALL --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun --cap-add NET_ADMIN --cap-add NET_RAW \
