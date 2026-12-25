@@ -1113,7 +1113,7 @@ jobs:
               command:
                 - |
                   import base64, errno, hmac, json, os, pty, re, select
-                  import signal, subprocess, time
+                  import signal, subprocess, termios, time
                   from pathlib import Path
 
                   os.umask(0o077)
@@ -1134,58 +1134,118 @@ jobs:
                                                  capture_output=True, timeout=10)
                       if operation.returncode or b"cannot encrypt config file" in (operation.stdout + operation.stderr).lower():
                           raise SystemExit("Config initialization failed. Check the CLI and network MAC.")
-                  # Login uses the original CLI flags. Only its private terminal sees the prompt.
-                  # Never forward terminal output, credentials, the OTP or license details to logs.
+                  # Match R0's terminal geometry. Keep all PTY content private.
                   pid, fd = pty.fork()
                   if pid == 0:
                       try:
+                          termios.tcsetwinsize(0, (40, 160))
+                          os.environ["TERM"] = "xterm"
                           os.execlp(cli, cli, "login", "--username", user, "--password", password)
-                      except OSError:
+                      except (OSError, termios.error):
                           os._exit(127)
 
-                  sent = False
+                  started = time.monotonic()
+                  deadline = started + 90
                   tail = b""
-                  deadline = time.monotonic() + 90
+                  sent = matched = received = ansi = cursor = echo_off = False
+                  category = "none"
+                  candidate = b""
+                  stable_since = started
+                  status = None
+                  eof = False
+                  # Only submit on a recognized, stable input prompt. Redraws of the
+                  # same prompt must not restart the timer or prevent a deadline check.
+                  challenge = re.compile(
+                      rb"^(?:(?:please\s+)?(?:enter|input|provide|type)\s+(?:(?:your|the|a)\s+)?)?"
+                      rb"(?:(?:mfa|2fa|totp|authenticator(?: app)?|authentication|two[- ]factor|one[- ]time)"
+                      rb"(?:\s+verification)?\s+|verification\s+)?(?:code|otp)(?:\s+required)?\s*[:?]\s*\Z"
+                      rb"|^(?:2fa|mfa|totp)\s*:\s*\Z"
+                      rb"|(?:^|\s)(?:2fa|mfa|totp|authenticator(?: app)?)\s+(?:verification\s+)?code(?:\s+required)?\s*[:?]?\s*\Z"
+                      rb"|^(?:please\s+)?(?:enter|input|provide|type)\s+(?:(?:your|the)\s+)?(?:verification|authentication)\s+code\Z"
+                  )
+                  print(f"R0.2 pty_created=yes totp_configured={key is not None}")
                   try:
                       while time.monotonic() < deadline:
-                          if not select.select([fd], [], [], 0.25)[0]:
+                          if eof:
+                              time.sleep(0.05)
+                          elif select.select([fd], [], [], 0.1)[0]:
+                              try:
+                                  chunk = os.read(fd, 4096)
+                              except OSError as exc:
+                                  if exc.errno != errno.EIO:
+                                      raise
+                                  chunk = b""
+                              eof = not chunk
+                              if chunk:
+                                  received = True
+                                  tail = (tail + chunk)[-4096:]
+                                  ansi |= b"\x1b" in tail
+                                  cursor |= b"\x1b[6n" in tail
+                                  clean = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", tail).lower()
+                                  if re.search(rb"unusual login|sent to (?:your )?(?:e-?mail|inbox)|e-?mail verification|check your e-?mail", clean):
+                                      category = "email"
+                                      raise SystemExit("Email verification required. No config exported.")
+                                  if b"open link in browser" in clean or b"speed up check" in clean:
+                                      category = "browser"
+                                      raise SystemExit("Browser authorization required. No config exported.")
+                                  if re.search(rb"(?:incorrect|invalid|expired|wrong)\s+(?:(?:mfa|2fa|totp|verification)\s+)?(?:code|otp)", clean):
+                                      category = "rejected"
+                                      raise SystemExit("Verification rejected. No further input sent.")
+                                  line = re.split(rb"[\r\n]", clean.strip())[-1].strip()
+                                  if not sent:
+                                      current = line if challenge.search(line) else b""
+                                      if current != candidate:
+                                          candidate = current
+                                          stable_since = time.monotonic()
+                                      if candidate:
+                                          if not matched:
+                                              print("R0.2 prompt_matched=yes")
+                                          matched = True
+                                          category = "mfa" if re.search(rb"mfa|2fa|totp|authenticator|two[- ]factor", line) else "code"
+                                      else:
+                                          category = "unknown"
+
+                          done, status = os.waitpid(pid, os.WNOHANG)
+                          if done:
+                              pid = None
+                              break
+                          if eof or sent:
                               continue
                           try:
-                              chunk = os.read(fd, 4096)
-                          except OSError as exc:
-                              if exc.errno == errno.EIO:
-                                  break
-                              raise
-                          if not chunk:
-                              break
-                          tail = (tail + chunk.lower())[-4096:]
-                          prompt = re.sub(rb"\x1b\[[0-9;]*[a-zA-Z]", b"", tail)
-                          if re.search(rb"unusual login|sent to (?:your )?(?:e-mail|email|inbox)|(?:email|e-mail) verification", prompt):
-                              raise SystemExit("Email verification required. No config exported.")
-                          if sent or not re.search(
-                              rb"(?:^|[\r\n])\s*code\s*:\s*\Z|(?:2fa|totp)\s*:\s*\Z|"
-                              rb"(?:enter|input|provide|type|2fa|totp|authenticator|verification|two.factor|one.time|authentication)"
-                              rb"[^\r\n]{0,100}(?:code|otp)(?:[^\r\n]{0,40}[:?])?\s*\Z", prompt):
-                              continue
-                          if select.select([fd], [], [], 0.25)[0]:
+                              echo_off |= not bool(termios.tcgetattr(fd)[3] & termios.ECHO)
+                          except termios.error:
+                              pass  # A closing PTY may stop reporting terminal attributes.
+                          now = time.monotonic()
+                          if not candidate or now - started < 3 or now - stable_since < 0.25:
                               continue
                           if key is None:
                               raise SystemExit("Additional verification required for password account. No config exported.")
-                          phase = time.time() % 30
-                          if phase > 26:
-                              time.sleep(30 - phase + 0.15)
-                          digest = hmac.digest(key, (int(time.time()) // 30).to_bytes(8, "big"), "sha1")
+                          # Keep reading the terminal while waiting for a fresh 30-second window.
+                          timestamp = time.time()
+                          if timestamp % 30 > 26:
+                              continue
+                          digest = hmac.digest(key, (int(timestamp) // 30).to_bytes(8, "big"), "sha1")
                           offset = digest[-1] & 15
                           number = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
-                          os.write(fd, f"{number % 1000000:06d}\r".encode())
+                          payload = f"{number % 1000000:06d}\r".encode()
+                          if os.write(fd, payload) != len(payload):
+                              raise SystemExit("Incomplete terminal write. No retry.")
                           sent = True
+                          print("R0.2 totp_submitted=yes enter_submitted=yes")
                       else:
-                          raise SystemExit("Login timed out. Check the CLI prompt and account settings.")
-                      _, status = os.waitpid(pid, 0)
-                      pid = None
-                      if os.waitstatus_to_exitcode(status) != 0:
-                          raise SystemExit(f"Login failed (exit={os.waitstatus_to_exitcode(status)}, TOTP sent={sent})")
+                          stage = "after_submission" if sent else "before_submission" if matched else "before_prompt"
+                          raise SystemExit(f"Login timed out. R0.2 timeout_stage={stage}")
+                      exit_code = os.waitstatus_to_exitcode(status)
+                      print(f"R0.2 login_exit={exit_code}")
+                      if exit_code:
+                          raise SystemExit("Login failed. No config exported.")
                   finally:
+                      try:
+                          rows, cols = termios.tcgetwinsize(fd)
+                      except (OSError, termios.error):
+                          rows, cols = 0, 0
+                      print(f"R0.2 tty_size={cols}x{rows} terminal_output={received} prompt_category={category} prompt_matched={matched} "
+                            f"totp_submitted={sent} ansi={ansi} cursor_query={cursor} echo_off={echo_off}")
                       os.close(fd)
                       if pid is not None:
                           try:
