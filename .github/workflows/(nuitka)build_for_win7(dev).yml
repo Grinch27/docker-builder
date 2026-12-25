@@ -297,19 +297,25 @@ jobs:
           # Public log. Never print raw reports, repository URLs or local source paths.
           Write-Output "Build $env:STEM.exe | MSVC target $env:VERSION_MSVC"
           python -I --version
-          $packages = python -I -m pip inspect 2>$null | ConvertFrom-Json
-          $requested = $packages.installed | Where-Object requested |
-            ForEach-Object { $_.metadata.name } | Where-Object { $_ -match '^[a-zA-Z0-9_.-]+$' }
+          # Isolated Python ignores PYTHONUTF8. Avoid serializing package descriptions on Windows.
+          $requested = @'
+          from importlib.metadata import distributions
+          for dist in distributions():
+              if dist.read_text("REQUESTED") is not None:
+                  print(dist.metadata["Name"])
+          '@ | python -I -X utf8 - 2>$null |
+            Where-Object { $_ -match '^[a-zA-Z0-9_.-]+$' } | Sort-Object
           Write-Output "Requested packages: $($requested -join ', ')"
           Write-Output 'Installed versions'
-          python -I -m pip freeze --all 2>$null |
+          $versions = python -I -X utf8 -m pip freeze --all 2>$null |
             Where-Object { $_ -match '^[a-zA-Z0-9_.-]+==[a-zA-Z0-9_.+!-]+$' }
-          if ($packages.installed.metadata.name -contains 'Nuitka') {
+          $versions
+          if ($versions -match '^Nuitka==') {
             Write-Output 'Nuitka'
-            python -I -m nuitka --version 2>$null |
+            python -I -X utf8 -m nuitka --version 2>$null |
               Where-Object { $_ -match '^([0-9][0-9.a-zA-Z+-]*$|(?:Flavor|GIL|OS|Arch): )' }
           }
-          python -I -m pip check
+          python -I -X utf8 -m pip check
 
       - name: Compile Win7 Onefile CLI
         env: *python_env
