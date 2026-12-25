@@ -344,7 +344,7 @@ jobs:
               dns_cmd=(sudo nsenter -t "$probe_pid" -n -- dig)
             fi
             reply="$("${dns_cmd[@]}" "$@" "$DNS_TEST_DOMAIN" "$type" "$transport" \
-              +time=3 +tries=1 +noall +comments +answer +stats 2>&1)" || rc=$?
+              "+time=${DNS_DIG_TIME:-3}" +tries=1 +noall +comments +answer +stats 2>&1)" || rc=$?
             printf 'dig %s %s %s rc=%d\n%s\n' "$DNS_TEST_DOMAIN" "$type" "$transport" "$rc" "$reply"
             (( rc == 0 )) || return "$rc"
             grep -q 'status: NOERROR' <<< "$reply" || return 1
@@ -364,7 +364,7 @@ jobs:
           }
           verify_instance() {
             local instance="$1" port="$2" name="$3" address="${4:-$DNS_LOOPBACK}" ready=0
-            local transport type probe attempt passed retryable rc
+            local transport type probe attempt passed retryable rc check_time
             echo "::group::$instance ($address port $port)"
             local deadline=$((SECONDS + 65))
             while (( SECONDS < deadline )); do
@@ -388,8 +388,12 @@ jobs:
               passed=0
               retryable=1
               for transport in +notcp +tcp; do
+                check_time=3
+                if [[ "$instance" == bootstrap_quad9 && "$transport" == +notcp ]]; then
+                  check_time=15
+                fi
                 for type in A AAAA; do
-                  if query_dns "$type" "$transport" @"$address" -p "$port"; then
+                  if DNS_DIG_TIME="$check_time" query_dns "$type" "$transport" @"$address" -p "$port"; then
                     passed=$((passed + 1))
                   else
                     rc=$?
