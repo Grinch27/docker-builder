@@ -13,10 +13,13 @@ on:
   workflow_dispatch:
     inputs:
       batch:
-        description: Parent run ID (leave both fields blank for a new batch)
+        description: Parent run ID (leave all fields blank for a new batch)
         type: string
       target:
         description: Entry number within that batch (e.g. 001)
+        type: string
+      runner_windows:
+        description: Windows runner label for this batch (e.g. windows-2025)
         type: string
   workflow_call:
     secrets:
@@ -52,7 +55,8 @@ jobs:
     if: >-
       github.repository == 'Grinch27/docker-builder' &&
       github.ref == 'refs/heads/main' &&
-      github.event.repository.private == false
+      github.event.repository.private == false &&
+      !inputs.batch && !inputs.target
     runs-on: ubuntu-latest
     permissions: {}
     outputs:
@@ -60,10 +64,8 @@ jobs:
       RUNNER_WINDOWS: ${{ steps.windows.outputs.RUNNER_IMAGE }}
     steps:
       - id: linux
-        if: ${{ !inputs.batch && !inputs.target }}
         uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
       - id: windows
-        if: inputs.batch && inputs.target
         uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
         with:
           os: windows
@@ -201,6 +203,7 @@ jobs:
 
       - name: Dispatch Windows builds
         env:
+          RUNNER_WINDOWS: ${{ needs.runner-image.outputs.RUNNER_WINDOWS }}
           GH_TOKEN: ${{ github.token }}
         run: |
           workflow='${{ job.workflow_file_path }}'
@@ -210,14 +213,18 @@ jobs:
             if [[ -n $sent ]]; then sleep 1.5; fi
             sent=1
             gh workflow run "${workflow##*/}" -R "$GITHUB_REPOSITORY" --ref main \
-              -f batch="$GITHUB_RUN_ID" -f target="${stem##*-}"
+              -f batch="$GITHUB_RUN_ID" -f target="${stem##*-}" \
+              -f runner_windows="$RUNNER_WINDOWS"
           done
 
   build:
     name: Nuitka - Win7 x64 - ${{ inputs.target }}
-    if: inputs.batch && inputs.target
-    needs: runner-image
-    runs-on: ${{ needs.runner-image.outputs.RUNNER_WINDOWS }}
+    if: >-
+      github.repository == 'Grinch27/docker-builder' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.private == false &&
+      inputs.batch && inputs.target && startsWith(inputs.runner_windows, 'windows-')
+    runs-on: ${{ inputs.runner_windows }}
     permissions:
       actions: read
       contents: read
@@ -254,7 +261,7 @@ jobs:
         if: inputs.target == '001'
         env:
           BATCH: ${{ inputs.batch }}
-          WINDOWS_IMAGE: ${{ needs.runner-image.outputs.RUNNER_WINDOWS }}
+          WINDOWS_IMAGE: ${{ inputs.runner_windows }}
           INSTALLED_PYTHON: ${{ steps.python.outputs.python-version }}
           GH_TOKEN: ${{ secrets.WRITEONLY }}
           SOURCE: ${{ secrets.REPO_TO_NUITKA }}
