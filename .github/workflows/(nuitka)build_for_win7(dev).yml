@@ -283,7 +283,7 @@ jobs:
             }
           } catch { throw 'Could not update the Nuitka release title' }
 
-      - name: Prepare MSVC and install dependencies
+      - name: Prepare MSVC, upgrade pip and install dependencies from official PyPI
         id: install
         env: &python_env
           PYTHONUTF8: "1"
@@ -291,6 +291,14 @@ jobs:
         working-directory: ${{ runner.temp }}/src
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          # Ignore local pip configuration and alternate indexes on the runner.
+          $env:PIP_CONFIG_FILE = 'nul'
+          $index = 'https://pypi.org/simple'
+          # Source builds can start a second pip that inherits the process environment.
+          Remove-Item Env:PIP_EXTRA_INDEX_URL, Env:PIP_NO_INDEX, Env:PIP_FIND_LINKS, Env:PIP_TRUSTED_HOST -ErrorAction SilentlyContinue
+          $env:PIP_INDEX_URL = $index
+          $before = python -I -X utf8 -c 'import pip; print(pip.__version__)'
+          Write-Output "Initial pip $before | index $index"
           $phase = 'MSVC selection'
           try {
             . {
@@ -305,12 +313,15 @@ jobs:
               }
 
               $phase = 'pip upgrade'
-              python -m pip install --upgrade pip
+              python -I -X utf8 -m pip --isolated --disable-pip-version-check install --upgrade --index-url $index pip
               $phase = 'dependency installation'
               # The onefile extra supplies zstandard where the stdlib lacks it.
-              python -m pip install --upgrade 'Nuitka[onefile]' -r requirements.txt
+              python -I -X utf8 -m pip --isolated --disable-pip-version-check install --upgrade --index-url $index 'Nuitka[onefile]' -r requirements.txt
             } *> $null
           } catch { throw "Build failed at $phase" }
+
+          $after = python -I -X utf8 -c 'import pip; print(pip.__version__)'
+          Write-Output "PyPI installation completed | pip $before -> $after"
 
       - name: Print build record
         if: ${{ !cancelled() && steps.install.outcome != 'skipped' }}
