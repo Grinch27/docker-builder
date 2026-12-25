@@ -1,0 +1,448 @@
+# https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
+# Each entry is self-contained and declares its dependencies in its leading comments.
+# Use the parent run's start minute for DATE_COMPILE and every EXE version in the batch.
+name: Nuitka - Win7 x64 - PythonVista 3.15 (experimental)
+
+run-name: Nuitka - Win7 x64 - PythonVista 3.15 (experimental) - ${{ inputs.target || 'Prepare and dispatch' }}
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/(nuitka)build_for_win7(py315).yml'
+  workflow_dispatch:
+    inputs:
+      batch:
+        description: Parent run ID (leave all fields blank for a new batch)
+        type: string
+      target:
+        description: Entry number within that batch (e.g. 001)
+        type: string
+      runner_windows:
+        description: Windows runner label for this batch (e.g. windows-2025)
+        type: string
+  workflow_call:
+    secrets:
+      WRITEONLY:
+        required: true
+      REPO_TO_NUITKA:
+        required: true
+      ARTIFACT_PASSWORD:
+        required: true
+      HIDE:
+        required: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  RELEASE_TAG: nuitka-PythonVista
+
+  # Experimental x64 runtime from PythonVista for Windows 7 SP1.
+  VERSION_PYTHON: "3.15.3"
+  VERSION_MSVC: "latest"
+  # Apply the Nuitka compatibility rule below this certifi release year.
+  VERSION_CERTIFI_CUTOFF: "2025"
+
+jobs:
+  runner-image:
+    name: Nuitka - Win7 x64 - PythonVista 3.15 (experimental) - Runner images
+    if: >-
+      github.repository == 'Grinch27/docker-builder' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.private == false &&
+      !inputs.batch && !inputs.target
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      RUNNER_LINUX: ${{ steps.linux.outputs.RUNNER_IMAGE }}
+      RUNNER_WINDOWS: ${{ steps.windows.outputs.RUNNER_IMAGE }}
+    steps:
+      - id: linux
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+      - id: windows
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+        with:
+          os: windows
+
+  prepare:
+    # Serialize updates to the shared release notes without serializing Windows builds.
+    concurrency:
+      group: nuitka-pythonvista-release-notes
+      queue: max
+    name: Nuitka - Win7 x64 - PythonVista 3.15 (experimental) - Prepare and dispatch
+    if: ${{ !inputs.batch && !inputs.target }}
+    needs: runner-image
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_LINUX }}
+    permissions:
+      actions: write
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Prepare scripts and release notes
+        env:
+          HIDE: ${{ secrets.HIDE }}
+        run: |
+          LC_ALL=C awk '
+            { gsub(/^[[:space:]]+|[[:space:]]+$/, "") }
+            NF { masks[$0] = masks[tolower($0)] = masks[toupper($0)] = 1 }
+            END { for (word in masks) { gsub(/%/, "%25", word); print "::add-mask::" word } }
+          ' <<< "$HIDE"
+          unset HIDE
+
+          export TZ=Asia/Shanghai
+          epoch=$(GH_TOKEN='${{ github.token }}' gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --jq '.run_started_at | fromdateiso8601 | . - (. % 60)')
+          printf -v version '%(%Y.%m%d.%H.%M)T' "$epoch"
+
+          exec 2>/dev/null
+          IFS=/ read -r owner name folder <<'END_SOURCE_REPO'
+          ${{ secrets.REPO_TO_NUITKA }}
+          END_SOURCE_REPO
+          repo="$owner/$name"
+          printf '::add-mask::%s\n' "$repo" "$owner" "$name" "${folder//%/%25}"
+
+          export GH_TOKEN='${{ secrets.WRITEONLY }}'
+          gh auth setup-git --hostname github.com >/dev/null
+          git clone -q --depth=1 --filter=blob:none --no-checkout --branch=main --no-tags \
+            "https://github.com/$repo.git" "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          git --literal-pathspecs checkout -q HEAD -- "$folder"
+          notes="$RUNNER_TEMP/notes.md"
+          printf '### Run %s · %s\n\nExecutable | Script\n--- | ---\n' \
+            "$GITHUB_RUN_ID" "$(date '+%F %T %z')" > "$notes"
+
+          find "./$folder" -type f -iname '*.py' -print0 | LC_ALL=C sort -z > "$RUNNER_TEMP/entries"
+          count=0
+          while IFS= read -r -d '' entry; do
+            printf -v stem '%s-%03d' "$GITHUB_RUN_ID" "$((++count))"
+            work="$RUNNER_TEMP/packages/$stem"
+            mkdir -p "$work/src"
+            source_path=${entry#./}
+            source_path=${source_path//\`/%60}
+            # Literal Markdown code spans in the release table.
+            # shellcheck disable=SC2016
+            printf '`%s.exe` | `%s`\n' "$stem" "${source_path//|/%7C}" >> "$notes"
+
+            : > "$work/src/requirements.txt"
+            LC_ALL=C awk -v epoch="$epoch" -v version="$version" -v req="$work/src/requirements.txt" '
+              /^DATE_COMPILE[[:blank:]]*=[[:blank:]]*[0-9]+/ { $0 = "DATE_COMPILE = " epoch }
+              { sub(/DATE_COMPILE \+ 365 \* 86400:/, "DATE_COMPILE + 180 * 86400:") }
+              { print }
+              body { next }
+              NR == 1 { sub(/^\357\273\277/, "") }
+              { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+              !length($0) { next }
+              !/^#/ { body=1; next }
+              $0 == "# requirements.txt" { block=1; next }
+              $0 == "# /requirements.txt" { body=1; next }
+              block { sub(/^#[[:space:]]*/, ""); if (length($0) && !/^#/) print > req }
+              END { print "# nuitka-project: --file-version=" version }
+            ' "$entry" > "$work/src/$stem.py"
+          done < "$RUNNER_TEMP/entries"
+          echo "Prepared $count scripts"
+
+      # Transport only. The .exe files in this batch are encrypted 7z inputs, never run them.
+      - name: Encrypt each input
+        run: |
+          IFS= read -r password <<'END_7Z_PASSWORD'
+          ${{ secrets.ARTIFACT_PASSWORD }}
+          END_7Z_PASSWORD
+          [[ $password =~ [^[:space:]] ]] || { echo '::error::ARTIFACT_PASSWORD is required'; exit 1; }
+          for work in "$RUNNER_TEMP"/packages/*; do
+            (
+              cd "$work"
+              printf '%s\n%s\n' "$password" "$password" |
+                7z a -t7z -sae -mx=0 -mhe=on -sccUTF-8 -p "$GITHUB_WORKSPACE/${work##*/}.exe" . >/dev/null 2>&1
+            )
+          done
+
+      - name: Upload encrypted inputs as one artifact
+        uses: actions/upload-artifact@main
+        with:
+          name: ${{ github.run_id }}
+          path: ${{ github.run_id }}-*.exe
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Create or update the shared Nuitka release
+        working-directory: ${{ runner.temp }}/source
+        env:
+          GH_TOKEN: ${{ secrets.WRITEONLY }}
+        run: |
+          exec 2>/dev/null
+          start="<!-- nuitka:$GITHUB_RUN_ID -->"
+          end="<!-- /nuitka:$GITHUB_RUN_ID -->"
+          notes="$RUNNER_TEMP/release.md"
+          {
+            echo "$start"
+            cat "$RUNNER_TEMP/notes.md"
+            echo "$end"
+          } > "$notes"
+
+          if gh release view "$RELEASE_TAG" --json body --jq '.body // ""' > "$RUNNER_TEMP/previous.md"; then
+            # Replace this run on retry. Keep other batches and manual notes.
+            awk -v start="$start" -v end="$end" '
+              { sub(/\r$/, "") }
+              $0 == start { skip=1; next }
+              skip && $0 == end { skip=0; next }
+              !skip && (printed || NF) { if (!printed++) print ""; print }
+              END { if (skip) exit 1 }
+            ' "$RUNNER_TEMP/previous.md" >> "$notes"
+            gh release edit "$RELEASE_TAG" --notes-file "$notes" >/dev/null
+          else
+            gh release create "$RELEASE_TAG" --title "Nuitka - PythonVista" --notes-file "$notes" --latest=false >/dev/null
+          fi
+
+      - name: Dispatch Windows builds
+        env:
+          RUNNER_WINDOWS: ${{ needs.runner-image.outputs.RUNNER_WINDOWS }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          workflow='${{ job.workflow_file_path }}'
+          sent=
+          for input in "$GITHUB_RUN_ID-"*.exe; do
+            stem=${input%.exe}
+            if [[ -n $sent ]]; then sleep 1.5; fi
+            sent=1
+            gh workflow run "${workflow##*/}" -R "$GITHUB_REPOSITORY" --ref main \
+              -f batch="$GITHUB_RUN_ID" -f target="${stem##*-}" \
+              -f runner_windows="$RUNNER_WINDOWS"
+          done
+
+  build:
+    name: Nuitka - Win7 x64 - PythonVista 3.15 (experimental) - ${{ inputs.target }}
+    if: >-
+      github.repository == 'Grinch27/docker-builder' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.private == false &&
+      inputs.batch && inputs.target && startsWith(inputs.runner_windows, 'windows-')
+    runs-on: ${{ inputs.runner_windows }}
+    permissions:
+      actions: read
+      contents: read
+    env:
+      STEM: ${{ inputs.batch }}-${{ inputs.target }}
+    steps:
+      - name: Download encrypted batch
+        uses: actions/download-artifact@main
+        with:
+          name: ${{ inputs.batch }}
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.batch }}
+          path: incoming
+
+      - name: Decrypt only the assigned input
+        run: |
+          $password = @'
+          ${{ secrets.ARTIFACT_PASSWORD }}
+          '@
+          if ([string]::IsNullOrWhiteSpace($password)) { throw 'ARTIFACT_PASSWORD is required' }
+          $PSNativeCommandUseErrorActionPreference = $true
+          $OutputEncoding = [Text.UTF8Encoding]::new($false)
+          $password | & "$env:ProgramFiles\7-Zip\7z.exe" x -t7z -sccUTF-8 -y "-o$env:RUNNER_TEMP" "incoming/$env:STEM.exe" *> $null
+
+      - name: Set up PythonVista x64
+        id: python
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = $env:VERSION_PYTHON
+          $archive = Join-Path $env:RUNNER_TEMP 'pythonvista.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'pythonvista'
+          $url = "https://github.com/adang1345/PythonVista/releases/download/v$version/python.$version.nupkg"
+          curl.exe --fail --location --silent --show-error --retry 3 --retry-all-errors --connect-timeout 20 --output $archive $url
+          [IO.Compression.ZipFile]::ExtractToDirectory($archive, $dest)
+          $root = Join-Path $dest 'tools'
+          $actual = & (Join-Path $root 'python.exe') -I -X utf8 -c 'import platform; print(platform.python_version())'
+          $root >> $env:GITHUB_PATH
+          "python-version=$actual" >> $env:GITHUB_OUTPUT
+
+      # The parent runs on Linux. Set the shared title once Windows and Python are known.
+      - name: Set Nuitka release title
+        if: inputs.target == '001'
+        env:
+          BATCH: ${{ inputs.batch }}
+          WINDOWS_IMAGE: ${{ inputs.runner_windows }}
+          INSTALLED_PYTHON: ${{ steps.python.outputs.python-version }}
+          GH_TOKEN: ${{ secrets.WRITEONLY }}
+          SOURCE: ${{ secrets.REPO_TO_NUITKA }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (!$env:WINDOWS_IMAGE) { throw 'Windows runner image unavailable' }
+          if (!$env:INSTALLED_PYTHON) { throw 'Python version unavailable' }
+          $title = "$env:WINDOWS_IMAGE - Nuitka - Win7x64 - Python $env:INSTALLED_PYTHON - $env:BATCH"
+          $repo = ($env:SOURCE -split '/', 3)[0,1] -join '/'
+          try {
+            $release = gh api "repos/$repo/releases/tags/$env:RELEASE_TAG" 2>$null | ConvertFrom-Json
+            # A retry of an older batch must not rename a newer release.
+            if (($release.body -split '\r?\n', 2)[0] -ne "<!-- nuitka:$env:BATCH -->") {
+              Write-Output 'The shared release belongs to another batch. Leaving its title unchanged.'
+              exit 0
+            }
+            if ($release.name -ne $title) {
+              gh api --method PATCH "repos/$repo/releases/$($release.id)" -f "name=$title" --jq '.name' 2>$null
+            }
+          } catch { throw 'Could not update the Nuitka release title' }
+
+      - name: Upgrade pip and install dependencies from official PyPI
+        id: install
+        env: &python_env
+          PYTHONUTF8: "1"
+          PIP_DISABLE_PIP_VERSION_CHECK: "1"
+        working-directory: ${{ runner.temp }}/src
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          # Ignore local pip configuration and alternate indexes on the runner.
+          $env:PIP_CONFIG_FILE = 'nul'
+          $index = 'https://pypi.org/simple'
+          $before = python -I -X utf8 -c 'import pip; print(pip.__version__)'
+          Write-Output "PythonVista bundled pip $before | index $index"
+          $phase = 'pip upgrade'
+          try {
+            . {
+              foreach ($key in @('GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STEP_SUMMARY', 'ACTIONS_RUNTIME_TOKEN')) {
+                Remove-Item "Env:$key" -ErrorAction SilentlyContinue
+              }
+              python -I -X utf8 -m pip --isolated --disable-pip-version-check install --upgrade --index-url $index pip
+              $phase = 'dependency installation'
+              # The onefile extra supplies zstandard where the stdlib lacks it.
+              python -I -X utf8 -m pip --isolated --disable-pip-version-check install --upgrade --index-url $index 'Nuitka[onefile]' -r requirements.txt
+            } *> $null
+          } catch { throw "Build failed at $phase" }
+
+          $after = python -I -X utf8 -c 'import pip; print(pip.__version__)'
+          Write-Output "PyPI installation completed | pip $before -> $after"
+
+      - name: Print build record
+        if: ${{ !cancelled() && steps.install.outcome != 'skipped' }}
+        env:
+          PYTHONUTF8: "1"
+          PIP_DISABLE_PIP_VERSION_CHECK: "1"
+          HIDE: ${{ secrets.HIDE }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($line in ($env:HIDE -split '\r?\n')) {
+            $word = $line.Trim().Replace('%', '%25')
+            if ($word) {
+              foreach ($mask in @($word, $word.ToLowerInvariant(), $word.ToUpperInvariant())) {
+                Write-Output "::add-mask::$mask"
+              }
+            }
+          }
+          Remove-Item Env:HIDE -ErrorAction SilentlyContinue
+          # Public log. Never print raw reports, repository URLs or local source paths.
+          Write-Output "Build $env:STEM.exe | MSVC target $env:VERSION_MSVC"
+          python -I --version
+          # Isolated Python ignores PYTHONUTF8. Avoid serializing package descriptions on Windows.
+          $requested = @'
+          from importlib.metadata import distributions
+          for dist in distributions():
+              if dist.read_text("REQUESTED") is not None:
+                  print(dist.metadata["Name"])
+          '@ | python -I -X utf8 - 2>$null |
+            Where-Object { $_ -match '^[a-zA-Z0-9_.-]+$' } | Sort-Object
+          Write-Output "Requested packages: $($requested -join ', ')"
+          Write-Output 'Installed versions'
+          $versions = python -I -X utf8 -m pip freeze --all 2>$null |
+            Where-Object { $_ -match '^[a-zA-Z0-9_.-]+==[a-zA-Z0-9_.+!-]+$' }
+          $versions
+          if ($versions -match '^Nuitka==') {
+            Write-Output 'Nuitka'
+            python -I -X utf8 -m nuitka --version 2>$null |
+              Where-Object { $_ -match '^([0-9][0-9.a-zA-Z+-]*$|(?:Flavor|GIL|OS|Arch): )' }
+          }
+          python -I -X utf8 -m pip check
+
+      - name: Compile Win7 Onefile CLI
+        env: *python_env
+        working-directory: ${{ runner.temp }}/src
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $phase = 'Nuitka compatibility patches'
+          try {
+            . {
+              foreach ($key in @('GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STEP_SUMMARY', 'ACTIONS_RUNTIME_TOKEN')) {
+                Remove-Item "Env:$key" -ErrorAction SilentlyContinue
+              }
+              @'
+          from pathlib import Path
+          import nuitka
+
+          root = Path(nuitka.__file__).resolve().parent
+          config = root / "plugins" / "standard" / "standard.nuitka-package.config.yml"
+          old = "- module-name: 'certifi.core' # checksum: 40d902d3\n  anti-bloat:\n    - description: 'avoid using importlib.resources without need'\n      replacements_plain:\n        # Make sure to use fallback to file using code, old ones use import attempts,\n        # now ones check versions first.\n        'from importlib.resources import path as get_path, read_text': 'raise ImportError'\n        'sys.version_info': '(0,)'\n"
+          condition = "      when: 'version(\"certifi\") < (${{ env.VERSION_CERTIFI_CUTOFF }},)'\n"
+          # Current Nuitka already ships the condition. Patch only the old rule.
+          rules = config.read_text(encoding="utf-8")
+          if old in rules and old + condition not in rules:
+              config.write_text(rules.replace(old, old + condition, 1), encoding="utf-8")
+
+          # Preserve empty command-line arguments in the Onefile child.
+          bootstrap = root / "build" / "static_src" / "OnefileBootstrap.c"
+          old = r'bool needs_quote = containsWStringAny(argv[i], L" \t\n\v\"");'
+          new = r'bool needs_quote = argv[i][0] == 0 || containsWStringAny(argv[i], L" \t\n\v\"");'
+          code = bootstrap.read_text(encoding="utf-8")
+          if new not in code:
+              if code.count(old) != 1:
+                  raise RuntimeError("Review Onefile argument quoting for this Nuitka release")
+              bootstrap.write_text(code.replace(old, new, 1), encoding="utf-8")
+          '@ | python -I -
+
+              # Attach the downlevel API DLL to encodings, a package present at Python startup.
+              $phase = 'Win7 DLL configuration'
+              $config = Join-Path $env:RUNNER_TEMP 'win7.nuitka-package.config.yml'
+              @'
+          - module-name: 'encodings'
+            dlls:
+              - by_code:
+                  setup_code: 'import os, sys'
+                  filename_code: 'os.path.join(sys.base_prefix, "api-ms-win-core-path-l1-1-0.dll")'
+                dest_path: '.'
+          '@ | Set-Content -LiteralPath $config -Encoding utf8
+
+              $options = @(
+                '--mode=onefile'
+                "--msvc=$env:VERSION_MSVC"
+                "--user-package-configuration-file=$config"
+                "--output-filename=$env:STEM.exe"
+                '--onefile-no-dll'
+                '--lto=yes'
+                '--python-flag=no_docstrings'
+                '--python-flag=isolated'
+                '--python-flag=-B'
+                '--python-flag=unbuffered'
+                '--noinclude-data-files=selenium/webdriver/common/linux/*'
+                '--noinclude-data-files=selenium/webdriver/common/macos/*'
+                '--noinclude-dlls=selenium/webdriver/common/windows/selenium-manager.exe'
+                '--assume-yes-for-downloads'
+              )
+              $phase = 'Nuitka compilation'
+              python -m nuitka @options "./${env:STEM}.py"
+              $phase = 'Win7 runtime inclusion'
+              foreach ($dll in @('python315.dll', 'api-ms-win-core-path-l1-1-0.dll')) {
+                if (!(Test-Path -LiteralPath "$env:STEM.dist/$dll" -PathType Leaf)) { throw "Missing $dll" }
+              }
+            } *> $null
+          } catch { throw "Build failed at $phase" }
+
+      - name: Upload EXE with GitHub CLI
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $source = @'
+          ${{ secrets.REPO_TO_NUITKA }}
+          '@
+          try {
+            $repo = ($source -split '/', 3)[0,1] -join '/'
+            $exe = Join-Path $env:RUNNER_TEMP "src/$env:STEM.exe"
+            $env:GH_TOKEN = '${{ secrets.WRITEONLY }}'
+            gh release upload "$env:RELEASE_TAG" "$exe" --repo "$repo" --clobber *> $null
+          } catch { throw 'Release upload failed' }
+          Write-Output "Uploaded $env:STEM.exe to $env:RELEASE_TAG"
