@@ -37,11 +37,9 @@ defaults:
     shell: pwsh
 
 env:
-  RELEASE_TAG: nuitika-win7-${{ inputs.batch || github.run_id }}
+  RELEASE_TAG: nuitka
 
   VERSION_PYTHON: "3.8.10"
-  VERSION_NUITKA: "2.7.7"
-  VERSION_ZSTANDARD: "0.23.0"
   # Keep the Visual Studio toolset and vcvars version paired.
   VERSION_MSVC_TOOLSET: "142"
   VERSION_MSVC: "14.29"
@@ -71,6 +69,10 @@ jobs:
           os: windows
 
   prepare:
+    # Serialize updates to the shared release notes without serializing Windows builds.
+    concurrency:
+      group: nuitka-release-notes
+      queue: max
     name: Nuitka - Win7 x64 - Prepare and dispatch
     if: ${{ !inputs.batch && !inputs.target }}
     needs: runner-image
@@ -112,13 +114,13 @@ jobs:
           cd "$RUNNER_TEMP/source"
           git --literal-pathspecs checkout -q HEAD -- "$folder"
           notes="$RUNNER_TEMP/notes.md"
-          printf 'Prepared: %s\n\nExecutable | Script\n--- | ---\n' \
-            "$(date '+%F %T %z')" > "$notes"
+          printf '### Run %s · %s\n\nExecutable | Script\n--- | ---\n' \
+            "$GITHUB_RUN_ID" "$(date '+%F %T %z')" > "$notes"
 
           find "./$folder" -type f -iname '*.py' -print0 | LC_ALL=C sort -z > "$RUNNER_TEMP/entries"
           count=0
           while IFS= read -r -d '' entry; do
-            printf -v stem 'nuitka-%s-%03d' "$GITHUB_RUN_ID" "$((++count))"
+            printf -v stem '%s-%03d' "$GITHUB_RUN_ID" "$((++count))"
             work="$RUNNER_TEMP/packages/$stem"
             mkdir -p "$work/src"
             source_path=${entry#./}
@@ -143,6 +145,7 @@ jobs:
           done < "$RUNNER_TEMP/entries"
           echo "Prepared $count scripts"
 
+      # Transport only. The .exe files in this batch are encrypted 7z inputs, never run them.
       - name: Encrypt each input
         run: |
           IFS= read -r password <<'END_7Z_PASSWORD'
@@ -153,25 +156,48 @@ jobs:
             (
               cd "$work"
               printf '%s\n%s\n' "$password" "$password" |
-                7z a -t7z -sae -mx=0 -mhe=on -sccUTF-8 -p "$GITHUB_WORKSPACE/${work##*/}" . >/dev/null 2>&1
+                7z a -t7z -sae -mx=0 -mhe=on -sccUTF-8 -p "$GITHUB_WORKSPACE/${work##*/}.exe" . >/dev/null 2>&1
             )
           done
 
       - name: Upload encrypted inputs as one artifact
         uses: actions/upload-artifact@main
         with:
-          name: nuitka-${{ github.run_id }}
-          path: nuitka-${{ github.run_id }}-*
+          name: ${{ github.run_id }}
+          path: ${{ github.run_id }}-*.exe
           compression-level: 0
           retention-days: 1
           overwrite: true
           if-no-files-found: error
 
-      - name: Create release
+      - name: Create or update the shared Nuitka release
         working-directory: ${{ runner.temp }}/source
+        env:
+          GH_TOKEN: ${{ secrets.WRITEONLY }}
         run: |
-          GH_TOKEN='${{ secrets.WRITEONLY }}' gh release create "$RELEASE_TAG" \
-            --title "Nuitka - Win7 x64 - $RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md" >/dev/null 2>&1
+          exec 2>/dev/null
+          start="<!-- nuitka:$GITHUB_RUN_ID -->"
+          end="<!-- /nuitka:$GITHUB_RUN_ID -->"
+          notes="$RUNNER_TEMP/release.md"
+          {
+            echo "$start"
+            cat "$RUNNER_TEMP/notes.md"
+            echo "$end"
+          } > "$notes"
+
+          if gh release view "$RELEASE_TAG" --json body --jq '.body // ""' > "$RUNNER_TEMP/previous.md"; then
+            # Replace this run on retry. Keep other batches and manual notes.
+            awk -v start="$start" -v end="$end" '
+              { sub(/\r$/, "") }
+              $0 == start { skip=1; next }
+              skip && $0 == end { skip=0; next }
+              !skip && (printed || NF) { if (!printed++) print ""; print }
+              END { if (skip) exit 1 }
+            ' "$RUNNER_TEMP/previous.md" >> "$notes"
+            gh release edit "$RELEASE_TAG" --notes-file "$notes" >/dev/null
+          else
+            gh release create "$RELEASE_TAG" --title "Nuitka" --notes-file "$notes" >/dev/null
+          fi
 
       - name: Dispatch Windows builds
         env:
@@ -179,11 +205,12 @@ jobs:
         run: |
           workflow='${{ job.workflow_file_path }}'
           sent=
-          for input in "nuitka-$GITHUB_RUN_ID-"*; do
+          for input in "$GITHUB_RUN_ID-"*.exe; do
+            stem=${input%.exe}
             if [[ -n $sent ]]; then sleep 1.5; fi
             sent=1
             gh workflow run "${workflow##*/}" -R "$GITHUB_REPOSITORY" --ref main \
-              -f batch="$GITHUB_RUN_ID" -f target="${input##*-}"
+              -f batch="$GITHUB_RUN_ID" -f target="${stem##*-}"
           done
 
   build:
@@ -195,12 +222,12 @@ jobs:
       actions: read
       contents: read
     env:
-      STEM: nuitka-${{ inputs.batch }}-${{ inputs.target }}
+      STEM: ${{ inputs.batch }}-${{ inputs.target }}
     steps:
       - name: Download encrypted batch
         uses: actions/download-artifact@main
         with:
-          name: nuitka-${{ inputs.batch }}
+          name: ${{ inputs.batch }}
           github-token: ${{ github.token }}
           run-id: ${{ inputs.batch }}
           path: incoming
@@ -213,7 +240,7 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($password)) { throw 'ARTIFACT_PASSWORD is required' }
           $PSNativeCommandUseErrorActionPreference = $true
           $OutputEncoding = [Text.UTF8Encoding]::new($false)
-          $password | & "$env:ProgramFiles\7-Zip\7z.exe" x -t7z -sccUTF-8 -y "-o$env:RUNNER_TEMP" "incoming\$env:STEM" *> $null
+          $password | & "$env:ProgramFiles\7-Zip\7z.exe" x -t7z -sccUTF-8 -y "-o$env:RUNNER_TEMP" "incoming/$env:STEM.exe" *> $null
 
       - name: Setup Python
         uses: actions/setup-python@main
@@ -221,8 +248,9 @@ jobs:
           python-version: ${{ env.VERSION_PYTHON }}
           architecture: x64
 
-      - name: Compile Win7 Onefile CLI
-        env:
+      - name: Prepare MSVC and install dependencies
+        id: install
+        env: &python_env
           PYTHONUTF8: "1"
           PIP_DISABLE_PIP_VERSION_CHECK: "1"
         working-directory: ${{ runner.temp }}/src
@@ -241,9 +269,61 @@ jobs:
                 Start-Process "$installer\setup.exe" -ArgumentList $installArgs -WorkingDirectory $env:RUNNER_TEMP -Wait
               }
 
+              $phase = 'pip upgrade'
+              python -m pip install --upgrade pip
               $phase = 'dependency installation'
-              python -m pip install --upgrade pip setuptools wheel
-              python -m pip install "Nuitka==${{ env.VERSION_NUITKA }}" "zstandard==${{ env.VERSION_ZSTANDARD }}" -r requirements.txt
+              # The onefile extra supplies zstandard where the stdlib lacks it.
+              python -m pip install --upgrade 'Nuitka[onefile]' -r requirements.txt
+            } *> $null
+          } catch { throw "Build failed at $phase" }
+
+      - name: Print build record
+        if: ${{ !cancelled() && steps.install.outcome != 'skipped' }}
+        env:
+          PYTHONUTF8: "1"
+          PIP_DISABLE_PIP_VERSION_CHECK: "1"
+          HIDE: ${{ secrets.HIDE }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($line in ($env:HIDE -split '\r?\n')) {
+            $word = $line.Trim().Replace('%', '%25')
+            if ($word) {
+              foreach ($mask in @($word, $word.ToLowerInvariant(), $word.ToUpperInvariant())) {
+                Write-Output "::add-mask::$mask"
+              }
+            }
+          }
+          Remove-Item Env:HIDE -ErrorAction SilentlyContinue
+          # Public log. Never print raw reports, repository URLs or local source paths.
+          Write-Output "Build $env:STEM.exe | MSVC target $env:VERSION_MSVC"
+          python -I --version
+          $packages = python -I -m pip inspect 2>$null | ConvertFrom-Json
+          $requested = $packages.installed | Where-Object requested |
+            ForEach-Object { $_.metadata.name } | Where-Object { $_ -match '^[a-zA-Z0-9_.-]+$' }
+          Write-Output "Requested packages: $($requested -join ', ')"
+          Write-Output 'Installed versions'
+          python -I -m pip freeze --all 2>$null |
+            Where-Object { $_ -match '^[a-zA-Z0-9_.-]+==[a-zA-Z0-9_.+!-]+$' }
+          if ($packages.installed.metadata.name -contains 'Nuitka') {
+            Write-Output 'Nuitka'
+            python -I -m nuitka --version 2>$null |
+              Where-Object { $_ -match '^([0-9][0-9.a-zA-Z+-]*$|(?:Flavor|GIL|OS|Arch): )' }
+          }
+          python -I -m pip check
+
+      - name: Compile Win7 Onefile CLI
+        env: *python_env
+        working-directory: ${{ runner.temp }}/src
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $phase = 'MSVC location'
+          try {
+            . {
+              foreach ($key in @('GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STEP_SUMMARY', 'ACTIONS_RUNTIME_TOKEN')) {
+                Remove-Item "Env:$key" -ErrorAction SilentlyContinue
+              }
+              $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+              $vs = & "$installer\vswhere.exe" -latest -products '*' -property installationPath
               $phase = 'Nuitka compatibility patches'
               @'
           from pathlib import Path
@@ -253,15 +333,20 @@ jobs:
           config = root / "plugins" / "standard" / "standard.nuitka-package.config.yml"
           old = "- module-name: 'certifi.core' # checksum: 40d902d3\n  anti-bloat:\n    - description: 'avoid using importlib.resources without need'\n      replacements_plain:\n        # Make sure to use fallback to file using code, old ones use import attempts,\n        # now ones check versions first.\n        'from importlib.resources import path as get_path, read_text': 'raise ImportError'\n        'sys.version_info': '(0,)'\n"
           condition = "      when: 'version(\"certifi\") < (${{ env.VERSION_CERTIFI_CUTOFF }},)'\n"
-          prefix, suffix = config.read_text(encoding="utf-8").split(old, 1)
-          config.write_text(prefix + old + condition + suffix, encoding="utf-8")
+          # Current Nuitka already ships the condition. Patch only the old rule.
+          rules = config.read_text(encoding="utf-8")
+          if old in rules and old + condition not in rules:
+              config.write_text(rules.replace(old, old + condition, 1), encoding="utf-8")
 
           # Preserve empty command-line arguments in the Onefile child.
           bootstrap = root / "build" / "static_src" / "OnefileBootstrap.c"
           old = r'bool needs_quote = containsWStringAny(argv[i], L" \t\n\v\"");'
           new = r'bool needs_quote = argv[i][0] == 0 || containsWStringAny(argv[i], L" \t\n\v\"");'
-          prefix, suffix = bootstrap.read_text(encoding="utf-8").split(old, 1)
-          bootstrap.write_text(prefix + new + suffix, encoding="utf-8")
+          code = bootstrap.read_text(encoding="utf-8")
+          if new not in code:
+              if code.count(old) != 1:
+                  raise RuntimeError("Review Onefile argument quoting for this Nuitka release")
+              bootstrap.write_text(code.replace(old, new, 1), encoding="utf-8")
           '@ | python -I -
 
               $phase = 'MSVC initialization'
@@ -274,6 +359,7 @@ jobs:
               }
               $options = @(
                 '--mode=onefile'
+                "--output-filename=$env:STEM.exe"
                 '--onefile-no-dll'
                 '--lto=yes'
                 '--python-flag=no_docstrings'
@@ -298,7 +384,7 @@ jobs:
           '@
           try {
             $repo = ($source -split '/', 3)[0,1] -join '/'
-            $exe = "$env:RUNNER_TEMP\src\${env:STEM}.exe"
+            $exe = Join-Path $env:RUNNER_TEMP "src/$env:STEM.exe"
             $env:GH_TOKEN = '${{ secrets.WRITEONLY }}'
             gh release upload "$env:RELEASE_TAG" "$exe" --repo "$repo" --clobber *> $null
           } catch { throw 'Release upload failed' }
