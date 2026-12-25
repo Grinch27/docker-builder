@@ -1064,7 +1064,9 @@ jobs:
         id: adguard_accounts
         if: ${{ !cancelled() && steps.ecs_ready.outcome == 'success' && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
         env:
-          # Add each alias to accounts below and map its three secrets here.
+          # Default: keep the existing TOTP account. For a batch, replace these three mappings
+          # with ADGUARD_ACCOUNTS_JSON: ${{ secrets.APP_ADGUARDVPN_CLI_ACCOUNTS }}
+          # Account fields: username, password, and optional Base32 totp.
           ACCOUNT_secret_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
           ACCOUNT_secret_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
           ACCOUNT_secret_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
@@ -1073,25 +1075,6 @@ jobs:
           set -euo pipefail
           set +x
           umask 077
-          accounts=(
-            secret
-          )
-          (( ${#accounts[@]} > 0 )) || { echo '::error::Empty AdGuard account list'; exit 1; }
-          active="${ADGUARD_ACTIVE_ACCOUNT:-${accounts[0]}}"
-          declare -A seen=()
-          # Validate all mappings before any account is logged in.
-          for account in "${accounts[@]}"; do
-            [[ "$account" =~ ^[a-zA-Z][a-zA-Z0-9_]{0,47}$ ]] || { echo '::error::Invalid AdGuard account alias'; exit 1; }
-            [[ ! -v "seen[$account]" ]] || { echo "::error::Duplicate account $account"; exit 1; }
-            seen[$account]=1
-            for field in USERNAME PASSWORD TOTP; do
-              key="ACCOUNT_${account}_${field}"
-              [[ -n "${!key:-}" ]] || { echo "::error::Missing $field for $account"; exit 1; }
-              export -n "$key"
-            done
-          done
-          [[ "$active" =~ ^[a-zA-Z][a-zA-Z0-9_]{0,47}$ && -v "seen[$active]" ]] || { echo '::error::Unknown active account'; exit 1; }
-
           root="$(mktemp -d "$RUNNER_TEMP/adguard-accounts.XXXXXXXX")"
           echo "ADGUARD_ACCOUNT_ROOT=$root" >> "$GITHUB_ENV"
           project="adguard-gen-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -1125,11 +1108,11 @@ jobs:
                   target: /out
                   bind:
                     create_host_path: false
-              secrets: [username, password, totp]
+              secrets: [account]
               entrypoint: [timeout, -s, KILL, "150", python3, -I, -u, -c]
               command:
                 - |
-                  import base64, errno, hmac, os, pty, re, select
+                  import base64, errno, hmac, json, os, pty, re, select
                   import signal, subprocess, time
                   from pathlib import Path
 
@@ -1138,21 +1121,10 @@ jobs:
                   if target.exists():
                       raise SystemExit("Account output already exists")
 
-                  def secret(name):
-                      value = (Path("/run/secrets") / name).read_bytes().rstrip(b"\r\n")
-                      if not value or b"\0" in value:
-                          raise SystemExit("Missing or invalid Compose secret: " + name)
-                      return value
-
-                  user = secret("username")
-                  password = secret("password")
-                  seed = b"".join(secret("totp").split()).rstrip(b"=")
-                  try:
-                      key = base64.b32decode(seed + b"=" * (-len(seed) % 8), casefold=True)
-                  except ValueError:
-                      raise SystemExit("Invalid TOTP seed format") from None
-                  if not key:
-                      raise SystemExit("Empty TOTP seed")
+                  account = json.loads(Path("/run/secrets/account").read_bytes())
+                  user = account["username"].encode()
+                  password = account["password"].encode()
+                  key = base64.b32decode(account["totp"]) if "totp" in account else None
 
                   cli = "adguardvpn-cli"
                   source = Path("/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf")
@@ -1187,10 +1159,18 @@ jobs:
                           if not chunk:
                               break
                           tail = (tail + chunk.lower())[-4096:]
-                          if any(x in tail for x in (b"unusual login", b"sent to your email", b"sent to your e-mail")):
+                          prompt = re.sub(rb"\x1b\[[0-9;]*[a-zA-Z]", b"", tail)
+                          if re.search(rb"unusual login|sent to (?:your )?(?:e-mail|email|inbox)|(?:email|e-mail) verification", prompt):
                               raise SystemExit("Email verification required. No config exported.")
-                          if sent or not re.search(rb"(?i)(?:^|[\r\n])\s*code\s*:|(?:enter|input|provide|type)[^\r\n]{0,100}(?:code|otp)|(?:2fa|totp|authenticator|verification|two.factor|one.time|authentication)[^\r\n]{0,45}(?:code|:)", tail):
+                          if sent or not re.search(
+                              rb"(?:^|[\r\n])\s*code\s*:\s*\Z|(?:2fa|totp)\s*:\s*\Z|"
+                              rb"(?:enter|input|provide|type|2fa|totp|authenticator|verification|two.factor|one.time|authentication)"
+                              rb"[^\r\n]{0,100}(?:code|otp)(?:[^\r\n]{0,40}[:?])?\s*\Z", prompt):
                               continue
+                          if select.select([fd], [], [], 0.25)[0]:
+                              continue
+                          if key is None:
+                              raise SystemExit("Additional verification required for password account. No config exported.")
                           phase = time.time() % 30
                           if phase > 26:
                               time.sleep(30 - phase + 0.15)
@@ -1214,6 +1194,7 @@ jobs:
                               pass
                           os.waitpid(pid, 0)
 
+                  print(f"R0.2 login=PASS totp_configured={key is not None} totp_submitted={sent}")
                   license_result = subprocess.run([cli, "license"], stdin=subprocess.DEVNULL,
                                                   capture_output=True, timeout=30)
                   identities = re.findall(rb"[^\s<>()\[\],:]+@[a-z0-9.-]+", re.sub(
@@ -1231,40 +1212,9 @@ jobs:
               external: true
               name: "${WARP_NETWORK}"
           secrets:
-            username:
-              environment: APP_ADGUARDVPN_CLI_USERNAME
-            password:
-              environment: APP_ADGUARDVPN_CLI_PASSWORD
-            totp:
-              environment: APP_ADGUARDVPN_CLI_TOTP
+            account:
+              environment: ADGUARD_ONE_ACCOUNT
           COMPOSE
-
-          # One CLI process per account. Reuse the R0 image, DNS and MAC sequentially.
-          export CONFIG_DIR="$root/$active"
-          compose=(docker compose -p "$project" -f "$compose_file")
-          cleanup() {
-            local rc=$?
-            trap - EXIT
-            unset APP_ADGUARDVPN_CLI_USERNAME APP_ADGUARDVPN_CLI_PASSWORD APP_ADGUARDVPN_CLI_TOTP
-            timeout -k 2s 25s "${compose[@]}" down --volumes --remove-orphans || rc=1
-            exit "$rc"
-          }
-          trap cleanup EXIT
-          "${compose[@]}" build generate
-          for account in "${accounts[@]}"; do
-            export CONFIG_DIR="$root/$account"
-            mkdir -m 700 "$CONFIG_DIR"
-            echo "R0.2 generate account=$account"
-            (
-              for field in USERNAME PASSWORD TOTP; do
-                key="ACCOUNT_${account}_${field}"
-                export "APP_ADGUARDVPN_CLI_${field}=${!key}"
-              done
-              "${compose[@]}" run --rm -T --no-deps generate
-            )
-            test -s "$CONFIG_DIR/adguardvpn-cli.conf"
-            [[ "$(stat -c '%u:%a' "$CONFIG_DIR/adguardvpn-cli.conf")" == 0:600 ]]
-          done
 
           # Run in each consumer against a private copy. Keep the account file immutable.
           cat > "$root/load.sh" <<'LOAD'
@@ -1294,12 +1244,82 @@ jobs:
             adguardvpn-cli config set-show-notifications off
           } </dev/null >/dev/null
           LOAD
-          # Publish paths only after every account succeeded. Never fall back to R0.
-          {
-            printf 'ADGUARD_CONFIG=%s/%s/adguardvpn-cli.conf\n' "$root" "$active"
-            printf 'ADGUARD_INIT=%s/load.sh\n' "$root"
-          } >> "$GITHUB_ENV"
-          echo "R0.2 generated=${#accounts[@]} active=$active"
+
+          # Validate all aliases before the first login. Never pass the batch to Compose.
+          python3 -I -u - "$root" "$project" "$compose_file" <<'PY'
+          import base64, json, os, re, stat, subprocess, sys
+          from pathlib import Path
+
+          root, project, compose_file = sys.argv[1:]
+          root = Path(root)
+          compose = ["docker", "compose", "-p", project, "-f", compose_file]
+          def unique(pairs):
+              obj = dict(pairs)
+              if len(obj) != len(pairs):
+                  raise SystemExit("Duplicate account alias or field")
+              return obj
+
+          baseline = {name: os.environ.pop("ACCOUNT_secret_" + name.upper(), "")
+                      for name in ("username", "password", "totp")}
+          raw = os.environ.pop("ADGUARD_ACCOUNTS_JSON", None)
+          if raw is None:
+              accounts = {"secret": baseline}
+          else:
+              try:
+                  accounts = json.loads(raw, object_pairs_hook=unique)
+              except (ValueError, RecursionError):
+                  raise SystemExit("Invalid account JSON") from None
+
+          if not isinstance(accounts, dict) or not accounts:
+              raise SystemExit("Expected a non-empty account object")
+          active = os.environ.get("ADGUARD_ACTIVE_ACCOUNT") or next(iter(accounts))
+          if active not in accounts:
+              raise SystemExit("Unknown active account")
+          for alias, account in accounts.items():
+              if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,47}", alias):
+                  raise SystemExit("Invalid account alias")
+              if not isinstance(account, dict) or set(account) not in (
+                      {"username", "password"}, {"username", "password", "totp"}):
+                  raise SystemExit(f"Invalid fields for {alias}")
+              if any(not isinstance(v, str) or not v.strip() or "\0" in v for v in account.values()):
+                  raise SystemExit(f"Empty or invalid field for {alias}")
+              if "totp" in account:
+                  seed = "".join(account["totp"].split()).upper()
+                  try:
+                      if not re.fullmatch(r"[A-Z2-7]+=*", seed):
+                          raise ValueError
+                      if "=" not in seed:
+                          seed += "=" * (-len(seed) % 8)
+                      if base64.b32encode(base64.b32decode(seed)).decode() != seed:
+                          raise ValueError
+                  except ValueError:
+                      raise SystemExit(f"Invalid TOTP seed for {alias}") from None
+                  account["totp"] = seed
+
+          os.environ.pop("ADGUARD_ONE_ACCOUNT", None)
+          os.environ["CONFIG_DIR"] = str(root / active)
+          try:
+              subprocess.run(compose + ["build", "generate"], check=True)
+              for alias, account in accounts.items():
+                  folder = root / alias
+                  folder.mkdir(mode=0o700)
+                  print(f"R0.2 generate account={alias}")
+                  env = dict(os.environ, CONFIG_DIR=str(folder), ADGUARD_ONE_ACCOUNT=json.dumps(account))
+                  subprocess.run(compose + ["run", "--rm", "-T", "--no-deps", "generate"],
+                                 check=True, env=env)
+                  info = (folder / "adguardvpn-cli.conf").lstat()
+                  if (not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_uid != 0
+                          or stat.S_IMODE(info.st_mode) != 0o600 or stat.S_IMODE(folder.stat().st_mode) != 0o700):
+                      raise SystemExit(f"Invalid account output for {alias}")
+          finally:
+              subprocess.run(compose + ["down", "--volumes", "--remove-orphans"], check=True, timeout=25)
+
+          # Publish only after the whole batch and generator cleanup succeed.
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
+              print(f"ADGUARD_CONFIG={root / active / 'adguardvpn-cli.conf'}", file=out)
+              print(f"ADGUARD_INIT={root / 'load.sh'}", file=out)
+          print(f"R0.2 generated={len(accounts)} active={active}")
+          PY
 
       - name: (R1) Create integration containers
         id: warp-cli_and_adguardvpn-cli_r1_create
