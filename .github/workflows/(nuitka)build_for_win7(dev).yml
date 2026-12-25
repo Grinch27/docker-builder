@@ -243,10 +243,38 @@ jobs:
           $password | & "$env:ProgramFiles\7-Zip\7z.exe" x -t7z -sccUTF-8 -y "-o$env:RUNNER_TEMP" "incoming/$env:STEM.exe" *> $null
 
       - name: Setup Python
+        id: python
         uses: actions/setup-python@main
         with:
           python-version: ${{ env.VERSION_PYTHON }}
           architecture: x64
+
+      # The parent runs on Linux. Set the shared title once Windows and Python are known.
+      - name: Set Nuitka release title
+        if: inputs.target == '001'
+        env:
+          BATCH: ${{ inputs.batch }}
+          WINDOWS_IMAGE: ${{ needs.runner-image.outputs.RUNNER_WINDOWS }}
+          INSTALLED_PYTHON: ${{ steps.python.outputs.python-version }}
+          GH_TOKEN: ${{ secrets.WRITEONLY }}
+          SOURCE: ${{ secrets.REPO_TO_NUITKA }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (!$env:WINDOWS_IMAGE) { throw 'Windows runner image unavailable' }
+          if (!$env:INSTALLED_PYTHON) { throw 'Python version unavailable' }
+          $title = "$env:WINDOWS_IMAGE - Nuitka - Win7x64 - Python $env:INSTALLED_PYTHON - $env:BATCH"
+          $repo = ($env:SOURCE -split '/', 3)[0,1] -join '/'
+          try {
+            $release = gh api "repos/$repo/releases/tags/$env:RELEASE_TAG" 2>$null | ConvertFrom-Json
+            # A retry of an older batch must not rename a newer release.
+            if (($release.body -split '\r?\n', 2)[0] -ne "<!-- nuitka:$env:BATCH -->") {
+              Write-Output 'The shared release belongs to another batch. Leaving its title unchanged.'
+              exit 0
+            }
+            if ($release.name -ne $title) {
+              gh api --method PATCH "repos/$repo/releases/$($release.id)" -f "name=$title" --jq '.name' 2>$null
+            }
+          } catch { throw 'Could not update the Nuitka release title' }
 
       - name: Prepare MSVC and install dependencies
         id: install
