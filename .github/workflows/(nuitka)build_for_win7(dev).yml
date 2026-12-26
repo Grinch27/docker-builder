@@ -327,7 +327,8 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome != 'skipped' }}
         env:
           PYTHONUTF8: "1"
-          PIP_DISABLE_PIP_VERSION_CHECK: "1"
+          # Use the same isolation as installation so pip filters cannot hide packages.
+          PIP_CONFIG_FILE: "nul"
           HIDE: ${{ secrets.HIDE }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -353,7 +354,7 @@ jobs:
             Where-Object { $_ -match '^[a-zA-Z0-9_.-]+$' } | Sort-Object
           Write-Output "Requested packages: $($requested -join ', ')"
           Write-Output 'Installed versions'
-          $versions = python -I -X utf8 -m pip freeze --all 2>$null |
+          $versions = python -I -X utf8 -m pip --isolated --disable-pip-version-check freeze --all 2>$null |
             Where-Object { $_ -match '^[a-zA-Z0-9_.-]+==[a-zA-Z0-9_.+!-]+$' }
           $versions
           if ($versions -match '^Nuitka==') {
@@ -361,7 +362,7 @@ jobs:
             python -I -X utf8 -m nuitka --version 2>$null |
               Where-Object { $_ -match '^([0-9][0-9.a-zA-Z+-]*$|(?:Flavor|GIL|OS|Arch): )' }
           }
-          python -I -X utf8 -m pip check
+          python -I -X utf8 -m pip --isolated --disable-pip-version-check check
 
       - name: Compile Win7 Onefile CLI
         env: *python_env
