@@ -196,7 +196,8 @@ jobs:
                         ['https://raw.githubusercontent.com/DNSCrypt/dnscrypt-resolvers/master/v3/public-resolvers.md',
                          'https://download.dnscrypt.info/dnscrypt-resolvers/v3/public-resolvers.md'],
                         'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3', ''),
-              'quad9': (['quad9-dnscrypt-ip4-nofilter-ecs-pri', 'quad9-dnscrypt-ip4-nofilter-ecs-alt'],
+              # Same Quad9 no-filter ECS endpoints over DoH 443. Local UDP/TCP checks stay independent.
+              'quad9': (['quad9-doh-ip4-port443-nofilter-ecs-pri', 'quad9-doh-ip4-port443-nofilter-ecs-alt'],
                         'quad9-resolvers',
                         ['https://raw.githubusercontent.com/Quad9DNS/dnscrypt-settings/main/dnscrypt/quad9-resolvers.md',
                          'https://quad9.net/dnscrypt/quad9-resolvers.md'],
@@ -270,8 +271,8 @@ jobs:
           '''
                   (Path(sys.argv[1]) / f'{instance}.toml').write_text(config, encoding='utf-8')
                   continue
-              is_dnscrypt = provider in sources
-              if is_dnscrypt:
+              is_dnscrypt = provider == 'cisco'
+              if provider in sources:
                   names, source, urls, key, prefix = sources[provider]
               else:
                   names = ['google-doh']
@@ -305,7 +306,7 @@ jobs:
           file = '/dev/stdout'
           format = 'ltsv'
           '''
-              if is_dnscrypt:
+              if provider in sources:
                   config += f'''[sources.{source}]
           urls = {urls!r}
           cache_file = '/tmp/{source}.md'
