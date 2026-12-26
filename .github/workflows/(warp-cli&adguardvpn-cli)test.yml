@@ -1562,6 +1562,7 @@ jobs:
           WARP_MDM_B64="$(sudo base64 -w0 "$RUNNER_TEMP/mdm.xml")"
           test -n "$WARP_MDM_B64"
           export WARP_MDM_B64
+          export SOCKS_PASSWORD_FILE="${ADGUARD_ACCOUNT_ROOT:?}/r15-socks.password"
           compose_file="$RUNNER_TEMP/warp-adguardvpn-r15.yml"
           cat > "$compose_file" <<'COMPOSE'
           # ==================== R1.5 代理配置 ====================
@@ -1818,7 +1819,7 @@ jobs:
             warp_start: {}
           secrets:
             socks_password:
-              environment: SOCKS_PASSWORD
+              file: "${SOCKS_PASSWORD_FILE:?Missing SOCKS password file}"
             warp_mdm_b64:
               environment: WARP_MDM_B64
           # ========== EOD ==========
@@ -1833,6 +1834,7 @@ jobs:
                 grep -Ei 'R1[.]5 |[Tt]imed out|[Pp]ermission denied|[Nn]ot found|[Vv][Cc][Rr]_[A-Z_]+' || true
             fi
             timeout -k 1s 25s docker compose -f "$compose_file" down --volumes || down_rc=$?
+            rm -f -- "$SOCKS_PASSWORD_FILE" || down_rc=$?
             unset WARP_MDM_B64
             if (( down_rc == 0 )); then echo 'R1.5 cleanup=PASS'; fi
             if (( rc == 0 )); then rc=$down_rc; fi
@@ -1840,6 +1842,8 @@ jobs:
           }
           trap cleanup EXIT
           compose() { docker compose -f "$compose_file" "$@"; }
+          # Read-only 3proxy requires a file-backed secret. Both consumers drop all capabilities.
+          printf '%s' "$SOCKS_PASSWORD" | sudo install -m 0400 /dev/stdin "$SOCKS_PASSWORD_FILE"
           compose up -d
 
           # The remaining host commands only verify, diagnose and clean up this deployment.
