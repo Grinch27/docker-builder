@@ -1544,7 +1544,7 @@ jobs:
           fi
           exit "$trace_rc"
 
-      - name: (R1.5) Docker Compose Test
+      - name: (R1.5) Autonomous Compose (WARP OFF, HTTP/2)
         id: warp-cli_and_adguardvpn-cli_compose_test
         if: ${{ !cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
         continue-on-error: true
@@ -1552,7 +1552,9 @@ jobs:
         run: |
           set -euo pipefail
           # WARP MDM still uses the F6 secret. Mount the generated AdGuard file directly.
-          # Keep the OFF-first start, config checks and 60s observation.
+          # Round 1: one up, three service commands. The runner only prepares inputs and observes.
+          test -s "$ADGUARD_INIT"
+          test -n "${SOCKS_PASSWORD:?Missing job-local SOCKS password}"
           test -s "$RUNNER_TEMP/mdm.xml"
           test -s "$ADGUARD_CONFIG"
           docker compose version
@@ -1575,6 +1577,7 @@ jobs:
               networks:
                 warp_net:
                   mac_address: "${MAC_CONTAINER}"
+                  ipv4_address: &warp_ip 10.53.0.2
               ports:
                 - "127.0.0.1:14664:14664/tcp"
               privileged: false
@@ -1590,6 +1593,8 @@ jobs:
               sysctls:
                 net.ipv6.conf.all.disable_ipv6: "0"
                 net.ipv6.conf.default.disable_ipv6: "0"
+              volumes:
+                - warp_start:/run/warp-start
               secrets:
                 - source: warp_mdm_b64
                   mode: 0400
@@ -1605,7 +1610,27 @@ jobs:
                   base64 -d /run/secrets/warp_mdm_b64 > /var/lib/cloudflare-warp/mdm.xml
                   test -s /var/lib/cloudflare-warp/mdm.xml
                   chmod 600 /var/lib/cloudflare-warp/mdm.xml
-                  exec /bin/warp-svc
+                  # Share one startup signal with AdGuard in this network namespace.
+                  ready="/run/warp-start/$$(readlink /proc/self/ns/net)"
+                  rm -f "$$ready"
+                  /bin/warp-svc &
+                  svc=$$!
+                  stop() {
+                    rm -f "$$ready"
+                    kill -TERM "$$svc" 2>/dev/null || :
+                    wait "$$svc" 2>/dev/null || :
+                  }
+                  trap stop EXIT
+                  trap 'exit 0' INT TERM
+                  timeout -k 2s 30s sh -ec '
+                    until warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done'
+                  timeout -k 2s 10s warp-cli --accept-tos disconnect
+                  timeout -k 2s 60s sh -ec '
+                    until warp-cli --accept-tos status | grep -q "^Status update: Disconnected"; do sleep 1; done'
+                  kill -0 "$$svc"
+                  echo "R1.5 WARP state=Disconnected"
+                  : > "$$ready"
+                  wait "$$svc"
 
             # ========== Group 2: AdGuard VPN CLI ==========
             adguardvpn_cli:
@@ -1632,16 +1657,37 @@ jobs:
                   read_only: true
                   bind:
                     create_host_path: false
+                - type: volume
+                  source: warp_start
+                  target: /run/warp-start
+                  read_only: true
+              secrets: [socks_password]
+              environment:
+                ADGUARD_LOCATION: Dallas
+                EXPECTED_MAC: "${MAC_CONTAINER}"
               entrypoint: []
               command:
                 - /bin/sh
                 - -euc
                 - |
-                  exec sleep infinity
+                  ready="/run/warp-start/$$(readlink /proc/self/ns/net)"
+                  timeout 115 sh -ec 'until test -f "$$1"; do sleep 1; done' sh "$$ready"
+                  test "$$(cat /sys/class/net/eth0/address)" = "$$EXPECTED_MAC"
+                  echo "R1.5 shared network MAC=PASS"
+                  SOCKS_PASSWORD="$$(cat /run/secrets/socks_password)"
+          COMPOSE
+          # Embed #174's loader verbatim in command, escaping $ for Compose, not for the container shell.
+          sed 's/[$]/$$/g; s/^/        /' "$ADGUARD_INIT" >> "$compose_file"
+          cat >> "$compose_file" <<'COMPOSE'
+                  echo "R1.5 AdGuard read-only file copied equality=PASS"
+                  echo "R1.5 AdGuard configured HTTP/2, no interface override"
+                  exec adguardvpn-cli connect --location "$$ADGUARD_LOCATION" --no-fork --verbose
 
             # ========== Group 3: Local DNS and SOCKS5 chaining ==========
             proxy:
               container_name: 3proxy-r15
+              depends_on: [adguardvpn_cli]
+              pull_policy: always
               networks: [warp_net]
               dns: *bridge_dns
               image: 3proxy/3proxy:busybox
@@ -1658,18 +1704,17 @@ jobs:
                 - "127.0.0.1:1080:1080/tcp"
               tmpfs:
                 - /etc/3proxy:mode=0700
+              secrets: [socks_password]
               environment:
-                - ECS_DNS_IP=${WARP_GATEWAY_V4}
-                - ADGUARD_PROXY_IP
-                - PROXY_CLIENT_GATEWAY
-                - SOCKS_PASSWORD
+                ECS_DNS_IP: "${WARP_GATEWAY_V4}"
+                ADGUARD_PROXY_IP: *warp_ip
               entrypoint: []
               command:
                 - /bin/sh
                 - -euc
                 - |
                   # Parent authentication uses the existing token_hex(16); never xtrace credentials.
-                  # Runtime tmpfs and BusyBox image compatibility remain to be verified.
+                  SOCKS_PASSWORD="$$(cat /run/secrets/socks_password)"
                   case "$${SOCKS_PASSWORD}" in
                     ''|*[!0123456789abcdef]*) echo 'Invalid SOCKS password format' >&2; exit 1 ;;
                   esac
@@ -1680,7 +1725,7 @@ jobs:
                   logformat "G%t result:%E client:%C requested:%Q port:%q parent:%R hops:%h"
                   nserver $${ECS_DNS_IP}:53
                   auth iponly
-                  allow * 127.0.0.1,$${PROXY_CLIENT_GATEWAY} * * CONNECT
+                  allow * 127.0.0.1,$${ECS_DNS_IP} * * CONNECT
                   parent 1000 socks5 $${ADGUARD_PROXY_IP} 14664 runner "$${SOCKS_PASSWORD}"
                   deny *
                   socks -4 -p1080 -i0.0.0.0
@@ -1731,7 +1776,11 @@ jobs:
             warp_net:
               name: "${WARP_NETWORK}"
               external: true
+          volumes:
+            warp_start: {}
           secrets:
+            socks_password:
+              environment: SOCKS_PASSWORD
             warp_mdm_b64:
               environment: WARP_MDM_B64
           # ========== EOD ==========
@@ -1741,73 +1790,57 @@ jobs:
             trap - EXIT
             set +e
             if (( rc != 0 )); then
-              timeout -k 1s 10s docker compose -f "$compose_file" logs --timestamps || true
+              docker compose -f "$compose_file" ps -a || true
+              timeout -k 1s 10s docker compose -f "$compose_file" logs --tail 80 --no-color 2>&1 |
+                grep -Ei 'R1[.]5 |[Tt]imed out|[Pp]ermission denied|[Nn]ot found|[Vv][Cc][Rr]_[A-Z_]+' || true
             fi
             timeout -k 1s 25s docker compose -f "$compose_file" down --volumes || down_rc=$?
-            unset WARP_MDM_B64 ADGUARD_PROXY_IP PROXY_CLIENT_GATEWAY
+            unset WARP_MDM_B64
+            if (( down_rc == 0 )); then echo 'R1.5 cleanup=PASS'; fi
             if (( rc == 0 )); then rc=$down_rc; fi
             exit "$rc"
           }
           trap cleanup EXIT
-          docker compose -f "$compose_file" up -d --pull never warp_cli
+          compose() { docker compose -f "$compose_file" "$@"; }
+          compose up -d
+
+          # The remaining host commands only verify, diagnose and clean up this deployment.
+          # Observe the real SOCKS listener in the shared namespace, without making a dummy connection.
+          warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli-r15)"
+          [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]]
+          timeout 145s sudo nsenter -t "$warp_pid" -n -- sh -ec '
+            until ss -H -ltn "sport = :14664" | grep -q .; do sleep 1; done'
+          assert_warp_off() {
+            timeout -k 1s 8s docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos status |
+              grep -Fx 'Status update: Disconnected'
+          }
+          assert_warp_off
           warp_dns="$(docker inspect --format '{{join .HostConfig.Dns " "}}' warp-cli-r15)"
           echo "R1.5 WARP bridge DNS=$warp_dns"
           [[ "$warp_dns" == "$WARP_GATEWAY_V4 $WARP_GATEWAY_V6" ]]
-          timeout 30s bash -c 'until docker compose -f "$1" exec -T warp_cli warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done' _ "$compose_file"
-          timeout -k 1s 10s docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos disconnect
-          timeout 60s bash -c 'until docker compose -f "$1" exec -T warp_cli warp-cli --accept-tos status | grep -q "^Status update: Disconnected"; do sleep 1; done' _ "$compose_file"
-          docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos status
-          docker compose -f "$compose_file" up -d --pull never adguardvpn_cli
           docker compose -f "$compose_file" exec -T warp_cli base64 -d /run/secrets/warp_mdm_b64 | sudo cmp -s "$RUNNER_TEMP/mdm.xml" -
           echo "R1.5 Secret warp_mdm_b64 decoded equality=PASS"
-          docker exec -i --env SOCKS_PASSWORD adguardvpn-cli-r15 /bin/sh -eu < "$ADGUARD_INIT"
-          echo "R1.5 AdGuard read-only file copied equality=PASS"
-          docker inspect --format '{{.Name}} network_mode={{.HostConfig.NetworkMode}}' warp-cli-r15 adguardvpn-cli-r15 || true
-          docker compose -f "$compose_file" exec -T warp_cli /bin/sh -c 'printf "WARP eth0 MAC="; cat /sys/class/net/eth0/address' || true
-          docker compose -f "$compose_file" exec -T \
-            -e EXPECTED_MAC="$MAC_CONTAINER" \
-            -e ADGUARD_PROTOCOL=http2 \
-            -e ADGUARD_BOUND_IF= \
-            adguardvpn_cli /bin/sh -euc '
-              umask 077
-              source_config=/tmp/adguardvpn-cli.conf
-              test -s "$source_config"
-              active_config=/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
-              observe_config() {
-                cmp_rc=0
-                cmp -s "$source_config" "$active_config" || cmp_rc=$?
-                printf "R1.5 config comparison stage=%s cmp_exit=%s (0=equal, 1=different, other=error)\n" "$1" "$cmp_rc" >&2
-              }
-              run_config() {
-                phase=$1
-                shift
-                start=$(date +%s)
-                printf "R1.5 config command=%s start_epoch=%s\n" "$phase" "$start" >&2
-                rc=0
-                adguardvpn-cli config "$@" || rc=$?
-                end=$(date +%s)
-                printf "R1.5 config command=%s end_epoch=%s elapsed_s=%s exit=%s\n" "$phase" "$end" "$((end - start))" "$rc" >&2
-                observe_config "$phase"
-                return "$rc"
-              }
-              mac=$(cat /sys/class/net/eth0/address 2>/dev/null) || mac=unavailable
-              printf "R1.5 AdGuard eth0 MAC=%s expected=%s HOME=%s\n" "$mac" "$EXPECTED_MAC" "${HOME-unset}" >&2
-              observe_config runtime-settings
-              run_config set-protocol set-protocol "$ADGUARD_PROTOCOL" >/dev/null
-              run_config set-bound-if-override set-bound-if-override "$ADGUARD_BOUND_IF"
-            ' | awk '/^[[:space:]]*(Mode|SOCKS port|SOCKS host|Tunnel routing mode|Change system DNS|Protocol|Debug logging|Outbound interface override):/'
-          docker compose -f "$compose_file" exec -d -T -e ADGUARD_LOCATION=Dallas adguardvpn_cli /bin/sh -euc '
-              exec adguardvpn-cli connect --location "$ADGUARD_LOCATION" --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
-            '
-          timeout --kill-after=3s 60s docker compose -f "$compose_file" logs --follow --timestamps || [[ $? == 124 ]]
-          docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos status
+          # Preserve the #174 observation window. It is not a prerequisite for starting 3proxy.
+          timeout --kill-after=3s 60s docker compose -f "$compose_file" logs --follow --no-color --timestamps |
+            awk '/R1[.]5 / { print; fflush() }' || [[ ${PIPESTATUS[0]} == 124 && ${PIPESTATUS[1]} == 0 ]]
+          assert_warp_off
+          running="$(compose ps --status running --services)"
+          for service in warp_cli adguardvpn_cli proxy; do
+            grep -Fx "$service" <<< "$running"
+          done
+          # Emit only the trace flag and request metrics, never the client identity.
+          verify_http() {
+            awk '/^warp=/ {print}
+                 /http=[0-9][0-9][0-9] tls=/ {print; ok=($0 ~ /http=200 tls=0( |$)/)}
+                 END {exit !ok}'
+          }
           trace_rc=0
           curl --disable --fail --silent --show-error \
             --proxy socks5h://127.0.0.1:14664 --noproxy '' \
             --proxy-user "runner:$SOCKS_PASSWORD" \
             --connect-timeout 5 --max-time 20 \
             --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
-            https://connectivity.cloudflareclient.com/cdn-cgi/trace || trace_rc=$?
+            https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http || trace_rc=$?
           if (( trace_rc != 0 )); then
             echo "SOCKS5h trace exit=$trace_rc; observe shared-netns routing and AdGuard DNS"
             timeout -k 1s 3s docker compose -f "$compose_file" exec -T adguardvpn_cli /bin/sh -c 'grep "^nameserver[[:space:]]" /etc/resolv.conf' || true
@@ -1835,17 +1868,9 @@ jobs:
                 --proxy socks5h://warp_cli:14664 --noproxy '' \
                 --connect-timeout 5 --max-time 20 \
                 --write-out '\nR1.5 curl container http=%{http_code} tls=%{ssl_verify_result}\n' \
-                https://connectivity.cloudflareclient.com/cdn-cgi/trace
+                https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http
           fi
           # Preserve the existing direct SOCKS5h result; this independent chain resolves locally.
-          # Use a numeric parent address: nserver is ECS, not Docker's service-name resolver.
-          ADGUARD_PROXY_IP="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' warp-cli-r15)"
-          PROXY_CLIENT_GATEWAY="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' warp-cli-r15)"
-          test -n "$ADGUARD_PROXY_IP"
-          test -n "$PROXY_CLIENT_GATEWAY"
-          export ADGUARD_PROXY_IP PROXY_CLIENT_GATEWAY
-          docker compose -f "$compose_file" up -d --no-deps --pull always proxy
-          timeout 5s bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/1080) 2>/dev/null; do sleep 0.2; done'
           proxy_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' 3proxy-r15)"
           test -n "$proxy_ip"
           count_proxy_queries() {
@@ -1860,13 +1885,26 @@ jobs:
             --proxy socks5h://127.0.0.1:1080 --noproxy '' \
             --connect-timeout 5 --max-time 20 \
             --write-out '\nR1.5 3proxy chain http=%{http_code} tls=%{ssl_verify_result}\n' \
-            https://connectivity.cloudflareclient.com/cdn-cgi/trace || proxy_rc=$?
+            https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http || proxy_rc=$?
           after="$(count_proxy_queries)"
           printf 'R1.5 3proxy ECS queries: %s -> %s\n' "$before" "$after"
-          docker compose -f "$compose_file" logs --timestamps proxy
+          assert_warp_off
+          parent_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' warp-cli-r15)"
+          test -n "$parent_ip"
+          if compose logs --no-color proxy | awk -v parent="parent:$parent_ip" '
+            /result:00000 / && /port:443 / && index($0, parent " hops:1") {hit=1}
+            END {exit !hit}'; then
+            echo "R1.5 3proxy parent=$parent_ip hops=1 PASS"
+          else
+            echo "::error::3proxy parent hop not observed"
+            if (( proxy_rc == 0 )); then proxy_rc=1; fi
+          fi
           if (( after <= before )); then
             echo '::error::3proxy ECS query not observed'
             if (( proxy_rc == 0 )); then proxy_rc=1; fi
+          fi
+          if (( trace_rc == 0 && proxy_rc == 0 )); then
+            echo 'R1.5 autonomous startup WARP=OFF HTTP/2 business=PASS (cleanup pending)'
           fi
           exit "$(( trace_rc != 0 ? trace_rc : proxy_rc ))"
 
