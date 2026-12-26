@@ -1,0 +1,158 @@
+# Docker RSI R1: one self-rebuild and a real downstream build on a hosted runner.
+# Follow stable client packages. The daemon and embedded BuildKit belong to the host.
+# A successful run proves bootstrapping, not a performance win or a version upgrade.
+# Local experiment only. No GCC toolchain, registry credentials or publication.
+name: "(rsi-compiler)docker"
+
+'on':
+  workflow_dispatch:
+
+run-name: Docker RSI R1 - ${{ github.ref_name }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: sh
+
+jobs:
+  runner-image:
+    name: ubuntu-latest - runner-image
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      RUNNER_IMAGE: ${{ steps.resolve-runner-image.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Resolve runner-image
+        id: resolve-runner-image
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+
+  docker-rsi:
+    name: Bootstrap, rebuild and consume the Docker toolchain
+    needs: runner-image
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    container:
+      image: docker:cli
+      volumes:
+        - /var/run/docker.sock:/var/run/docker.sock
+    env:
+      DOCKER_HOST: unix:///var/run/docker.sock
+      PLATFORM: linux/amd64
+      PREFIX: local/docker-rsi:${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout the downstream curl context
+        uses: actions/checkout@main
+        with:
+          persist-credentials: false
+          sparse-checkout: application/curl
+
+      - name: Prepare one toolchain recipe and one downstream input
+        run: |
+          set -eu
+          docker version
+          docker buildx version
+          docker buildx inspect default --bootstrap
+          docker info --format 'DockerRootDir={{.DockerRootDir}}'
+          df -h "$RUNNER_TEMP"
+
+          # Both generations start clean. No recursive accumulation of parent layers.
+          cat > "$RUNNER_TEMP/Toolchain.Dockerfile" <<'DOCKERFILE'
+          # syntax=docker/dockerfile:1
+          FROM ubuntu:devel
+          RUN <<'INSTALL'
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl
+          install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+          chmod a+r /etc/apt/keyrings/docker.asc
+          printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable\n' "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/docker.list
+          apt-get update
+          apt-get install -y --no-install-recommends docker-ce-cli docker-buildx-plugin
+          apt-get clean
+          rm -rf /var/lib/apt/lists/*
+          INSTALL
+          CMD ["docker", "version"]
+          DOCKERFILE
+
+          # Pass the context on stdin. The host daemon cannot see the job's paths.
+          tar -C application/curl -cf "$RUNNER_TEMP/curl.tar" .
+          base_tag=$(sed -n 's/^ARG base_image=//p' application/curl/latest.Dockerfile)
+          docker pull --platform "$PLATFORM" "$base_tag"
+          base=$(docker image inspect --format '{{index .RepoDigests 0}}' "$base_tag")
+          printf 'CURL_BASE=%s\n' "$base" >> "$GITHUB_ENV"
+
+      - name: Build G1, let G1 rebuild G2 and compare downstream results
+        run: |
+          set -eu
+          # Only the two trusted toolchain images get the daemon socket.
+          rsi_docker() {
+            local client=$1
+            shift
+            if [ "$client" = g0 ]; then
+              docker "$@"
+            else
+              docker run --rm -i --pull=never --platform "$PLATFORM" \
+                --cap-drop ALL --security-opt no-new-privileges:true \
+                --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+                "$PREFIX-$client" docker "$@"
+            fi
+          }
+
+          build_image() {
+            local builder=$1 target=$2 start elapsed size
+            shift 2
+            start=$(date +%s)
+            rsi_docker "$builder" buildx build --builder default --platform "$PLATFORM" \
+              --no-cache --pull --load --progress plain --tag "$PREFIX-$target" "$@" -
+            elapsed=$(( $(date +%s) - start ))
+            size=$(docker image inspect --format '{{.Size}}' "$PREFIX-$target")
+            docker image inspect --format 'ID={{.Id}} platform={{.Os}}/{{.Architecture}} bytes={{.Size}}' "$PREFIX-$target"
+            printf '| %s | %s | %s | %s |\n' "$builder" "$target" "$elapsed" "$size" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          build_curl() {
+            local generation=$1
+            build_image "$generation" "curl-$generation" --file latest.Dockerfile \
+              --build-arg "base_image=$CURL_BASE" < "$RUNNER_TEMP/curl.tar"
+            docker run --rm --pull=never --platform "$PLATFORM" --network none \
+              --cap-drop ALL --security-opt no-new-privileges:true \
+              "$PREFIX-curl-$generation" curl --version > "$RUNNER_TEMP/$generation.curl"
+            cat "$RUNNER_TEMP/$generation.curl"
+          }
+
+          {
+            echo '## Docker RSI R1'
+            echo "Source $GITHUB_SHA · $PLATFORM · $CURL_BASE"
+            echo
+            echo 'Build times include client startup and local image load. Shared host caches and live package mirrors can affect results.'
+            echo
+            echo '| Client | Output | Build seconds | Image bytes |'
+            echo '| --- | --- | ---: | ---: |'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          build_curl g0
+          build_image g0 g1 < "$RUNNER_TEMP/Toolchain.Dockerfile"
+          build_image g1 g2 < "$RUNNER_TEMP/Toolchain.Dockerfile"
+          build_curl g2
+
+          # Compare curl's version, not timing or timestamps from the mirrors.
+          read -r program baseline rest < "$RUNNER_TEMP/g0.curl"
+          [ "$program" = curl ] && [ -n "$baseline" ] || exit 1
+          read -r program candidate rest < "$RUNNER_TEMP/g2.curl"
+          if [ "$program" != curl ] || [ "$candidate" != "$baseline" ]; then
+            echo "::error::Downstream curl versions differ ($baseline / $candidate). Check package mirror drift."
+            exit 1
+          fi
+          docker system df
+          printf '\nG0 and G2 both built and ran curl %s.\n\n' "$candidate" >> "$GITHUB_STEP_SUMMARY"
+          echo '| Generation | Docker CLI | Buildx | Host Engine |' >> "$GITHUB_STEP_SUMMARY"
+          echo '| --- | --- | --- | --- |' >> "$GITHUB_STEP_SUMMARY"
+          for gen in g0 g1 g2; do
+            versions=$(rsi_docker "$gen" version --format '{{.Client.Version}} {{.Server.Version}}')
+            buildx=$(rsi_docker "$gen" buildx version)
+            printf '%s client/engine=%s buildx=%s\n' "$gen" "$versions" "$buildx"
+            printf '| %s | %s | %s | %s |\n' "$gen" "${versions%% *}" "$buildx" "${versions##* }" >> "$GITHUB_STEP_SUMMARY"
+          done
