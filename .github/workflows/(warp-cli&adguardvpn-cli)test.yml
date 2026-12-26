@@ -1188,12 +1188,17 @@ jobs:
                                   if b"open link in browser" in clean or b"speed up check" in clean:
                                       category = "browser"
                                       raise SystemExit("Browser authorization required. No config exported.")
-                                  if re.search(rb"(?:incorrect|invalid|expired|wrong)\s+(?:(?:mfa|2fa|totp|verification)\s+)?(?:code|otp)", clean):
-                                      category = "rejected"
-                                      raise SystemExit("Verification rejected. No further input sent.")
                                   line = re.split(rb"[\r\n]", clean.strip())[-1].strip()
+                                  # The historical tmux login accepts this exact initial prompt.
+                                  # A split read may deliver the trailing colon in the next chunk.
+                                  rejection = re.search(rb"(?:incorrect|invalid|expired|wrong)\s+(?:(?:mfa|2fa|totp|verification)\s+)?(?:code|otp)", clean)
+                                  legacy = not sent and re.fullmatch(rb"incorrect 2fa code\s*:", line)
+                                  partial = not sent and line == b"incorrect 2fa code"
+                                  if rejection and not ((legacy or partial) and rejection.start() == len(clean.rstrip()) - len(line)):
+                                      category = "rejected" if sent else "pre_submit_error"
+                                      raise SystemExit("Verification error. No further input sent.")
                                   if not sent:
-                                      current = line if challenge.search(line) else b""
+                                      current = line if legacy or (not partial and challenge.search(line)) else b""
                                       if current != candidate:
                                           candidate = current
                                           stable_since = time.monotonic()
@@ -1231,6 +1236,7 @@ jobs:
                           if os.write(fd, payload) != len(payload):
                               raise SystemExit("Incomplete terminal write. No retry.")
                           sent = True
+                          tail = b""  # Do not reclassify the initial prompt as a rejection.
                           print("R0.2 totp_submitted=yes enter_submitted=yes")
                       else:
                           stage = "after_submission" if sent else "before_submission" if matched else "before_prompt"
