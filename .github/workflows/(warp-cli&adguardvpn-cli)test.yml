@@ -1553,7 +1553,6 @@ jobs:
           set -euo pipefail
           # WARP MDM still uses the F6 secret. Mount the generated AdGuard file directly.
           # Round 1: one up, three service commands. The runner only prepares inputs and observes.
-          test -s "$ADGUARD_INIT"
           test -n "${SOCKS_PASSWORD:?Missing job-local SOCKS password}"
           test -s "$RUNNER_TEMP/mdm.xml"
           test -s "$ADGUARD_CONFIG"
@@ -1564,9 +1563,14 @@ jobs:
           export WARP_MDM_B64
           compose_file="$RUNNER_TEMP/warp-adguardvpn-r15.yml"
           cat > "$compose_file" <<'COMPOSE'
+          # ==================== R1.5 代理配置 ====================
+          # WARP 保持断开，AdGuard 共享其网络命名空间，使用 HTTP/2 和默认出口。
+          # 127.0.0.1:14664 直连 AdGuard SOCKS5，127.0.0.1:1080 经 3proxy 转发。
+          # 3proxy 使用网桥网关上的 ECS 解析目标域名，父代理为 10.53.0.2:14664。
+          # 账号配置只读挂载，运行参数在各服务的 command 中设置。
           name: warp-adguardvpn-r15
           services:
-            # ========== Group 1: Cloudflare WARP ==========
+            # ========== Group 1 / Cloudflare WARP · 共享网络 ==========
             warp_cli:
               container_name: warp-cli-r15
               image: local/cloudflare-warp:latest
@@ -1598,6 +1602,8 @@ jobs:
               secrets:
                 - source: warp_mdm_b64
                   mode: 0400
+              stdin_open: false
+              tty: false
               entrypoint: []
               command:
                 - /bin/sh
@@ -1632,7 +1638,7 @@ jobs:
                   : > "$$ready"
                   wait "$$svc"
 
-            # ========== Group 2: AdGuard VPN CLI ==========
+            # ========== Group 2 / AdGuard VPN CLI · SOCKS5 ==========
             adguardvpn_cli:
               container_name: adguardvpn-cli-r15
               image: local/adguardvpn-cli:release
@@ -1665,6 +1671,8 @@ jobs:
               environment:
                 ADGUARD_LOCATION: Dallas
                 EXPECTED_MAC: "${MAC_CONTAINER}"
+              stdin_open: false
+              tty: false
               entrypoint: []
               command:
                 - /bin/sh
@@ -1675,15 +1683,44 @@ jobs:
                   test "$$(cat /sys/class/net/eth0/address)" = "$$EXPECTED_MAC"
                   echo "R1.5 shared network MAC=PASS"
                   SOCKS_PASSWORD="$$(cat /run/secrets/socks_password)"
-          COMPOSE
-          # Embed #174's loader verbatim in command, escaping $ for Compose, not for the container shell.
-          sed 's/[$]/$$/g; s/^/        /' "$ADGUARD_INIT" >> "$compose_file"
-          cat >> "$compose_file" <<'COMPOSE'
+
+                  # 只修改容器内副本，设置运行参数前检查复制结果。
+                  umask 077
+                  : "$${SOCKS_PASSWORD:?Missing deployment SOCKS password}"
+                  dir=/root/.local/share/adguardvpn-cli
+                  mkdir -p "$$dir"
+                  test -s /tmp/adguardvpn-cli.conf
+                  cp /tmp/adguardvpn-cli.conf "$$dir/adguardvpn-cli.conf"
+                  chmod 600 "$$dir/adguardvpn-cli.conf"
+                  cmp -s /tmp/adguardvpn-cli.conf "$$dir/adguardvpn-cli.conf"
                   echo "R1.5 AdGuard read-only file copied equality=PASS"
+
+                  # SOCKS5 认证与 VPN 账号分开，禁止输出凭据。
+                  {
+                    adguardvpn-cli config set-mode socks
+                    adguardvpn-cli config set-socks-port 14664
+                    adguardvpn-cli config set-socks-username runner
+                    adguardvpn-cli config set-socks-password "$$SOCKS_PASSWORD"
+                    adguardvpn-cli config set-socks-host 0.0.0.0
+
+                    # 网络及 DNS
+                    adguardvpn-cli config set-tun-routing-mode none
+                    adguardvpn-cli config set-change-system-dns off
+                    adguardvpn-cli config set-crash-reporting off
+                    adguardvpn-cli config set-telemetry off
+                    adguardvpn-cli config set-protocol http2
+                    adguardvpn-cli config set-bound-if-override ""
+
+                    # 日志与通知
+                    adguardvpn-cli config set-debug-logging on
+                    adguardvpn-cli config set-show-hints off
+                    adguardvpn-cli config set-show-notifications off
+                  } </dev/null >/dev/null
+
                   echo "R1.5 AdGuard configured HTTP/2, no interface override"
                   exec adguardvpn-cli connect --location "$$ADGUARD_LOCATION" --no-fork --verbose
 
-            # ========== Group 3: Local DNS and SOCKS5 chaining ==========
+            # ========== Group 3 / 3proxy · ECS 解析及 SOCKS5 转发 ==========
             proxy:
               container_name: 3proxy-r15
               depends_on: [adguardvpn_cli]
@@ -1732,7 +1769,7 @@ jobs:
                   EOF_3PROXY
                   exec /bin/3proxy /etc/3proxy/3proxy.cfg
 
-            # ========== Group 4: One-shot tools ==========
+            # ========== Group 4 / 仅供验收的一次性工具 ==========
             curl:
               image: curlimages/curl:latest
               networks: [warp_net]
