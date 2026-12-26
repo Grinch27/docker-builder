@@ -1,4 +1,4 @@
-# R2-A: refresh Ubuntu devel and official Docker CLI tools independently of Docker APT suites.
+# R2-B: test the Ubuntu devel client locally, then compare both builders on the GHCR candidate.
 # Push checks stay local. Only an explicit main dispatch can publish a candidate or latest.
 # Docker Engine, containerd and runc remain on the runner. No Docker-in-Docker.
 # The docker-container driver creates a privileged BuildKit worker. Trusted main only.
@@ -18,7 +18,7 @@ name: "(rsi-compiler)docker"
         default: check
         required: true
 
-run-name: Docker RSI R2-A - ${{ inputs.mode || 'check' }}
+run-name: Docker RSI R2-B - ${{ inputs.mode || 'check' }}
 permissions:
   contents: read
 
@@ -73,9 +73,9 @@ jobs:
           CANDIDATE="$IMAGE:run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           echo "CANDIDATE=$CANDIDATE" >> "$GITHUB_ENV"
           # Resolve the stable channel once. Consumers use this generation's immutable worker.
-          docker pull --platform "$PLATFORM" moby/buildkit:latest
-          worker=$(docker image inspect --format '{{index .RepoDigests 0}}' moby/buildkit:latest)
-          test -n "$worker"
+          digest=$(docker buildx imagetools inspect moby/buildkit:latest --format '{{.Manifest.Digest}}')
+          printf '%s\n' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
+          worker="moby/buildkit@$digest"
           echo "Next BuildKit worker $worker"
           if [ "$MODE" = update ]; then
             # Run the previous product's own build command. Never silently switch to the seed.
@@ -118,14 +118,21 @@ jobs:
           BUILD
           DOCKERFILE
           docker image inspect --format 'Image={{.Id}} Platform={{.Os}}/{{.Architecture}} Bytes={{.Size}}' "$CANDIDATE"
-          docker run --rm --network none --pull=never --cap-drop ALL \
-            --security-opt no-new-privileges:true "$CANDIDATE" sh -ec \
-            '. /etc/os-release
-             echo "RSI base: $PRETTY_NAME"
-             docker --version
-             docker buildx version
-             sh -n /usr/local/bin/rsi-build
-             test -x /usr/local/bin/rsi-build'
+          # Exercise the copied client with a local child build before any registry login.
+          # The candidate is already loaded. The child has no socket and needs no network.
+          docker run --rm -i --network none --pull=never --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+            "$CANDIDATE" docker buildx build --builder default --platform "$PLATFORM" \
+            --pull=false --no-cache --network none --load --progress plain \
+            --build-arg "BASE=$CANDIDATE" -t "local/rsi-child:$GITHUB_RUN_ID" - <<'CHILD'
+          ARG BASE=scratch
+          FROM ${BASE}
+          RUN set -eu; . /etc/os-release; echo "RSI base: $PRETTY_NAME"; \
+              docker --version; docker buildx version; \
+              sh -n /usr/local/bin/rsi-build; test -x /usr/local/bin/rsi-build
+          CHILD
+          echo "Local child build passed on $PLATFORM. Candidate worker: \`$worker\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Push the candidate and return its registry digest
         id: publish
@@ -169,34 +176,50 @@ jobs:
           sparse-checkout: application/curl
       - name: Compare host and independent BuildKit using the same CLI and source
         working-directory: application/curl
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           docker version
           docker buildx version
-          docker buildx inspect default --bootstrap
           echo "Independent BuildKit $RSI_BUILDKIT_IMAGE"
           base_tag=$(sed -n 's/^ARG base_image=//p' latest.Dockerfile)
           docker pull --platform "$PLATFORM" "$base_tag"
           base=$(docker image inspect --format '{{index .RepoDigests 0}}' "$base_tag")
-          for backend in host independent; do
-            if [ "$backend" = host ]; then
-              set -- docker buildx build --builder default
-            else
-              set -- rsi-build
-            fi
-            tag="local/rsi-curl:$backend"
+          {
+            echo "Source $GITHUB_SHA · $PLATFORM · $base"
+            echo
+            echo '| Driver | BuildKit | curl | Seconds including setup and load |'
+            echo '| --- | --- | --- | ---: |'
+          } >> "$GITHUB_STEP_SUMMARY"
+          for driver in docker docker-container; do
+            tag="local/rsi-curl:$driver"
+            log="$RUNNER_TEMP/$driver.log"
             start=$(date +%s)
-            "$@" --platform "$PLATFORM" --load --no-cache --pull --progress plain \
-              --build-arg "base_image=$base" -f latest.Dockerfile -t "$tag" .
+            {
+              if [[ "$driver" == docker ]]; then
+                docker buildx inspect default --bootstrap
+                set -- docker buildx build --builder default
+              else
+                set -- rsi-build
+              fi
+              "$@" --platform "$PLATFORM" --load --no-cache --pull --progress plain \
+                --build-arg "base_image=$base" -f latest.Dockerfile -t "$tag" .
+            } 2>&1 | tee "$log"
             elapsed=$(( $(date +%s) - start ))
             docker run --rm --pull=never --network none --cap-drop ALL \
-              --security-opt no-new-privileges:true "$tag" curl --version > "$RUNNER_TEMP/$backend.txt"
-            cat "$RUNNER_TEMP/$backend.txt"
-            read -r tool version rest < "$RUNNER_TEMP/$backend.txt"
+              --security-opt no-new-privileges:true "$tag" curl --version > "$RUNNER_TEMP/$driver.txt"
+            cat "$RUNNER_TEMP/$driver.txt"
+            read -r tool version rest < "$RUNNER_TEMP/$driver.txt"
             test "$tool" = curl
             test -n "$version"
-            echo "$backend built curl $version in ${elapsed}s including setup and load." >> "$GITHUB_STEP_SUMMARY"
-            if [ "$backend" = host ]; then
+            actual=$(awk '$1 == "Driver:" {print $2; exit}' "$log")
+            buildkit=$(awk '$1 == "BuildKit" && $2 == "version:" {print $3; exit}' "$log")
+            printf '| %s | %s | %s | %s |\n' "$actual" "$buildkit" "$version" "$elapsed" >> "$GITHUB_STEP_SUMMARY"
+            if [[ -z "$buildkit" || "$actual" != "$driver" ]]; then
+              echo "::error::Unexpected builder for $driver ($actual $buildkit)"
+              exit 1
+            fi
+            if [[ "$driver" == docker ]]; then
               baseline=$version
             elif [ "$version" != "$baseline" ]; then
               echo "::error::curl version mismatch ($baseline vs $version)"
