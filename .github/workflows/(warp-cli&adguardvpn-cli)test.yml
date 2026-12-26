@@ -80,18 +80,6 @@ jobs:
       WARP_GATEWAY_V4: 10.53.0.1
       WARP_SUBNET_V6: fd53::/64
       WARP_GATEWAY_V6: fd53::1
-      TOTP_PY: |
-        import base64
-        import hmac
-        import sys
-        import time
-        secret = "".join(sys.stdin.read().split())
-        key = base64.b32decode(secret + "=" * (-len(secret) % 8), casefold=True)
-        counter = (int(time.time()) // 30).to_bytes(8, "big")
-        digest = hmac.digest(key, counter, "sha1")
-        offset = digest[-1] & 0x0f
-        value = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
-        print(f"{value % 1_000_000:06d}")
     steps:
       - name: Checkout source
         id: source_checkout
@@ -864,74 +852,425 @@ jobs:
             --tag local/adguardvpn-cli:release \
             application/adguardvpn-cli
 
-      - name: (R0) Prepare and log in to AdGuard VPN
-        id: adguardvpn-cli_config
+      - name: (R0) Build the shared AdGuard PTY generator
+        id: adguard_generator
         if: ${{ !cancelled() && steps.adguardvpn-cli_build.outcome == 'success' }}
         timeout-minutes: 10
-        env:
-          ADGUARD_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
-          ADGUARD_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-          ADGUARD_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
         run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          root="$(mktemp -d "$RUNNER_TEMP/adguard-accounts.XXXXXXXX")"
+          echo "ADGUARD_ACCOUNT_ROOT=$root" >> "$GITHUB_ENV"
+          compose_file="$root/compose.adguard-config.yml"
+          printf '*\n' > "$root/.dockerignore"
+          cat > "$compose_file" <<'COMPOSE'
+          name: adguard-gen-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}
+          services:
+            generate:
+              build:
+                context: .
+                dockerfile_inline: |
+                  FROM local/adguardvpn-cli:release
+                  RUN apk add --no-cache python3
+              platform: linux/amd64
+              restart: "no"
+              devices: ["/dev/net/tun:/dev/net/tun"]
+              networks:
+                vpn:
+                  mac_address: "${MAC_CONTAINER}"
+              dns: ["${WARP_GATEWAY_V4}", "${WARP_GATEWAY_V6}"]
+              cap_drop: [ALL]
+              cap_add: [DAC_OVERRIDE]
+              security_opt: [no-new-privileges:true]
+              tmpfs:
+                - /root:mode=0700
+                - /tmp:mode=1777
+              volumes:
+                - type: bind
+                  source: "${CONFIG_DIR:?Missing account directory}"
+                  target: /out
+                  bind:
+                    create_host_path: false
+              secrets: [account]
+              entrypoint: [timeout, -s, KILL, "150", python3, -I, -u, -c]
+              command:
+                - |
+                  import base64, errno, hmac, json, os, pty, re, select
+                  import signal, subprocess, termios, time
+                  from pathlib import Path
+
+                  os.umask(0o077)
+                  phase = os.environ.get("ADGUARD_STAGE", "R0.2")
+                  target = Path("/out/adguardvpn-cli.conf")
+                  if target.exists():
+                      raise SystemExit("Account output already exists")
+
+                  account = json.loads(Path("/run/secrets/account").read_bytes())
+                  user = account["username"].encode()
+                  password = account["password"].encode()
+                  key = base64.b32decode(account["totp"]) if "totp" in account else None
+
+                  cli = "adguardvpn-cli"
+                  source = Path("/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf")
+                  for setting, value in [("set-mode", "socks"), ("set-telemetry", "off"),
+                                         ("set-crash-reporting", "off"), ("set-show-hints", "off")]:
+                      operation = subprocess.run([cli, "config", setting, value], stdin=subprocess.DEVNULL,
+                                                 capture_output=True, timeout=10)
+                      if operation.returncode or b"cannot encrypt config file" in (operation.stdout + operation.stderr).lower():
+                          raise SystemExit("Config initialization failed. Check the CLI and network MAC.")
+
+                  # Initialization can create an unauthenticated config. Compare privately before
+                  # running license, which can itself touch the file. Never log either payload.
+                  def config_bytes():
+                      return source.read_bytes() if source.is_file() else b""
+
+                  def check_license(timeout):
+                      try:
+                          result = subprocess.run([cli, "license"], stdin=subprocess.DEVNULL,
+                                                  capture_output=True, timeout=timeout)
+                      except subprocess.TimeoutExpired:
+                          return "timeout", False
+                      except OSError:
+                          return "unavailable", False
+                      data = re.sub(rb"\x1b\[[0-9;]*m", b"", (result.stdout + b"\n" + result.stderr).lower())
+                      identities = re.findall(rb"[^\s<>()\[\],:]+@[a-z0-9.-]+", data)
+                      return result.returncode, result.returncode == 0 and user.lower() in identities
+
+                  # Output labels only. An exit code alone cannot distinguish MFA from email.
+                  email_prompt = re.compile(rb"unusual login|sent to (?:your )?(?:e-?mail|inbox)|e-?mail verification|check your e-?mail")
+                  browser_prompt = re.compile(rb"open link in browser|speed up check")
+                  bad_code = re.compile(rb"(?:incorrect|invalid|expired|wrong)\s+(?:(?:mfa|2fa|totp|verification)\s+)?(?:code|otp)")
+                  responses = (
+                      ("email", email_prompt),
+                      ("browser", browser_prompt),
+                      ("code_rejected", bad_code),
+                      ("code_rejected", re.compile(rb"(?:2fa|mfa|totp|verification) code (?:is )?(?:invalid|incorrect|expired|wrong)|invalid totp")),
+                      ("rate_limit", re.compile(rb"too many (?:requests|attempts)|rate limit|try again later")),
+                      ("account", re.compile(rb"account (?:is )?(?:locked|blocked|disabled|suspended)|user (?:is )?not registered|invalid credentials|(?:invalid|incorrect|wrong) (?:username|password)")),
+                      ("network", re.compile(rb"timed out|timeout|cannot resolve|could not resolve|connection (?:refused|reset|failed)|network (?:error|is unreachable)|tls handshake|certificate verify")),
+                      ("config", re.compile(rb"cannot (?:encrypt|decrypt) config file")),
+                      ("login_success", re.compile(rb"successfully logged in|logged in successfully")),
+                      ("request_failed", re.compile(rb"request failed|unknown error")),
+                  )
+
+                  def classify(data):
+                      return next((label for label, pattern in responses if pattern.search(data)),
+                                  "unknown" if data.strip() else "empty")
+
+                  before_login = config_bytes()
+                  # Keep the tested terminal geometry and never log PTY content.
+                  pid, fd = pty.fork()
+                  if pid == 0:
+                      try:
+                          termios.tcsetwinsize(0, (40, 160))
+                          os.environ["TERM"] = "xterm"
+                          os.execlp(cli, cli, "login", "--username", user, "--password", password)
+                      except (OSError, termios.error):
+                          os._exit(127)
+
+                  started = time.monotonic()
+                  deadline = started + 90
+                  tail = b""
+                  sent = matched = received = ansi = cursor = echo_off = False
+                  category = "none"
+                  candidate = b""
+                  stable_since = started
+                  status = None
+                  eof = drained_data = False
+                  clean = b""
+                  exit_code = drain_until = stop_at = None
+                  blocked = None
+                  # Only submit on a recognized, stable input prompt. Redraws of the
+                  # same prompt must not restart the timer or prevent a deadline check.
+                  challenge = re.compile(
+                      rb"^(?:(?:please\s+)?(?:enter|input|provide|type)\s+(?:(?:your|the|a)\s+)?)?"
+                      rb"(?:(?:mfa|2fa|totp|authenticator(?: app)?|authentication|two[- ]factor|one[- ]time)"
+                      rb"(?:\s+verification)?\s+|verification\s+)?(?:code|otp)(?:\s+required)?\s*[:?]\s*\Z"
+                      rb"|^(?:2fa|mfa|totp)\s*:\s*\Z"
+                      rb"|(?:^|\s)(?:2fa|mfa|totp|authenticator(?: app)?)\s+(?:verification\s+)?code(?:\s+required)?\s*[:?]?\s*\Z"
+                      rb"|^(?:please\s+)?(?:enter|input|provide|type)\s+(?:(?:your|the)\s+)?(?:verification|authentication)\s+code\Z"
+                  )
+                  print(f"{phase} pty_created=yes totp_configured={key is not None}")
+                  try:
+                      while time.monotonic() < deadline:
+                          if eof:
+                              time.sleep(0.05)
+                          elif select.select([fd], [], [], 0.1)[0]:
+                              try:
+                                  chunk = os.read(fd, 4096)
+                              except OSError as exc:
+                                  if exc.errno != errno.EIO:
+                                      raise
+                                  chunk = b""
+                              eof = not chunk
+                              if chunk:
+                                  received = True
+                                  tail = (tail + chunk)[-16384:]
+                                  ansi |= b"\x1b" in tail
+                                  cursor |= b"\x1b[6n" in tail
+                                  clean = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", tail).lower()
+                                  drained_data |= pid is None
+                                  if sent:
+                                      # A terminal echo alone is not a CLI response.
+                                      clean = clean.removeprefix(payload[:-1]).lstrip(b"\r\n")
+                                      # No further input. Give an explicit failure a short window
+                                      # to finish printing and return its own exit status.
+                                      label = classify(clean)
+                                      if label in ("email", "browser", "code_rejected") and blocked is None:
+                                          blocked = label
+                                          stop_at = time.monotonic() + 1
+                                  else:
+                                      if email_prompt.search(clean):
+                                          category = "email"
+                                          raise SystemExit("Email verification required. No config exported.")
+                                      if browser_prompt.search(clean):
+                                          category = "browser"
+                                          raise SystemExit("Browser authorization required. No config exported.")
+                                      line = re.split(rb"[\r\n]", clean.strip())[-1].strip()
+                                      # CLI 1.9.4 can display this prompt before any code is submitted.
+                                      # A split read may deliver the trailing colon in the next chunk.
+                                      rejection = bad_code.search(clean)
+                                      legacy = re.fullmatch(rb"incorrect 2fa code\s*:", line)
+                                      partial = line == b"incorrect 2fa code"
+                                      if rejection and not ((legacy or partial) and rejection.start() == len(clean.rstrip()) - len(line)):
+                                          category = "pre_submit_error"
+                                          raise SystemExit("Verification error. No further input sent.")
+                                      current = line if legacy or (not partial and challenge.search(line)) else b""
+                                      if current != candidate:
+                                          candidate = current
+                                          stable_since = time.monotonic()
+                                      if candidate:
+                                          if not matched:
+                                              print(f"{phase} prompt_matched=yes")
+                                          matched = True
+                                          category = "mfa" if re.search(rb"mfa|2fa|totp|authenticator|two[- ]factor", line) else "code"
+                                      else:
+                                          category = "unknown"
+
+                          if pid is not None:
+                              done, status = os.waitpid(pid, os.WNOHANG)
+                              if done:
+                                  pid = None
+                                  exit_code = os.waitstatus_to_exitcode(status)
+                                  print(f"{phase} login_exit={exit_code}")
+                                  # The PTY can contain more than one read after the child exits.
+                                  drain_until = time.monotonic() + 1
+                          if pid is None:
+                              if eof or time.monotonic() >= drain_until:
+                                  break
+                              continue
+                          if stop_at is not None and time.monotonic() >= stop_at:
+                              raise SystemExit("Verification failed. No further input sent.")
+                          if eof or sent:
+                              continue
+                          try:
+                              echo_off |= not bool(termios.tcgetattr(fd)[3] & termios.ECHO)
+                          except termios.error:
+                              pass  # A closing PTY may stop reporting terminal attributes.
+                          now = time.monotonic()
+                          if not candidate or now - started < 3 or now - stable_since < 0.25:
+                              continue
+                          if key is None:
+                              raise SystemExit("Additional verification required for password account. No config exported.")
+                          # Keep reading the terminal while waiting for a fresh 30-second window.
+                          timestamp = time.time()
+                          if timestamp % 30 > 26:
+                              continue
+                          digest = hmac.digest(key, (int(timestamp) // 30).to_bytes(8, "big"), "sha1")
+                          offset = digest[-1] & 15
+                          number = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
+                          payload = f"{number % 1000000:06d}\r".encode()
+                          if os.write(fd, payload) != len(payload):
+                              raise SystemExit("Incomplete terminal write. No retry.")
+                          sent = True
+                          tail = clean = b""  # Classify only new output after submission.
+                          print(f"{phase} totp_submitted=yes enter_submitted=yes")
+                      else:
+                          stage = "after_submission" if sent else "before_submission" if matched else "before_prompt"
+                          raise SystemExit(f"Login timed out. {phase} timeout_stage={stage}")
+                      if exit_code != 0 or blocked or not eof:
+                          raise SystemExit("Login failed or PTY output incomplete. No config exported.")
+                  finally:
+                      try:
+                          rows, cols = termios.tcgetwinsize(fd)
+                      except (OSError, termios.error):
+                          rows, cols = 0, 0
+                      print(f"{phase} tty_size={cols}x{rows} terminal_output={received} prompt_category={category} prompt_matched={matched} "
+                            f"totp_submitted={sent} ansi={ansi} cursor_query={cursor} echo_off={echo_off}")
+                      os.close(fd)
+                      if pid is not None:
+                          try:
+                              os.kill(pid, signal.SIGKILL)
+                          except ProcessLookupError:
+                              pass
+                          os.waitpid(pid, 0)
+
+                      label = blocked or classify(clean)
+                      print(f"{phase} response_stage={'after_submission' if sent else 'before_submission'} "
+                            f"response_category={label} pty_eof={eof} drained_data={drained_data}")
+                      after_login = config_bytes()
+                      print(f"{phase} config_before={bool(before_login)} config_after={bool(after_login)} "
+                            f"config_changed={before_login != after_login}")
+                      # Diagnostic only on failure. A matching license never overrides a failed login.
+                      license_exit, verified = check_license(30 if exit_code == 0 and not blocked and eof else 10)
+                      print(f"{phase} license_exit={license_exit} account_match={verified}")
+
+                  print(f"{phase} login=PASS totp_configured={key is not None} totp_submitted={sent}")
+                  if not verified:
+                      raise SystemExit("Could not confirm account via license. No config exported.")
+                  if not after_login or not config_bytes():
+                      raise SystemExit("No config generated")
+                  with target.open("xb") as output:
+                      output.write(source.read_bytes())
+                  print(f"{phase} account verified, config exported")
+                  # Only the standalone test logs out after exporting its private copy.
+                  if phase == "R0":
+                      result = subprocess.run([cli, "logout"], stdin=subprocess.DEVNULL,
+                                              capture_output=True, timeout=10)
+                      if result.returncode:
+                          raise SystemExit("R0 logout failed")
+
+          networks:
+            vpn:
+              external: true
+              name: "${WARP_NETWORK}"
+          secrets:
+            account:
+              environment: ADGUARD_ONE_ACCOUNT
+          COMPOSE
+
+          # Run in each consumer against a private copy. Keep the account file immutable.
+          cat > "$root/load.sh" <<'LOAD'
+          set -eu
+          umask 077
+          : "${SOCKS_PASSWORD:?Missing deployment SOCKS password}"
+          dir=/root/.local/share/adguardvpn-cli
+          mkdir -p "$dir"
+          test -s /tmp/adguardvpn-cli.conf
+          cp /tmp/adguardvpn-cli.conf "$dir/adguardvpn-cli.conf"
+          chmod 600 "$dir/adguardvpn-cli.conf"
+          cmp -s /tmp/adguardvpn-cli.conf "$dir/adguardvpn-cli.conf"
+          {
+            adguardvpn-cli config set-mode socks
+            adguardvpn-cli config set-socks-port 14664
+            adguardvpn-cli config set-socks-username runner
+            adguardvpn-cli config set-socks-password "$SOCKS_PASSWORD"
+            adguardvpn-cli config set-socks-host 0.0.0.0
+            adguardvpn-cli config set-tun-routing-mode none
+            adguardvpn-cli config set-change-system-dns off
+            adguardvpn-cli config set-crash-reporting off
+            adguardvpn-cli config set-telemetry off
+            adguardvpn-cli config set-protocol http2
+            adguardvpn-cli config set-bound-if-override ""
+            adguardvpn-cli config set-debug-logging on
+            adguardvpn-cli config set-show-hints off
+            adguardvpn-cli config set-show-notifications off
+          } </dev/null >/dev/null
+          LOAD
+
+          cat > "$root/generate.py" <<'PY'
+          import base64, json, os, re, stat, subprocess, sys
+          from pathlib import Path
+
+          phase, = sys.argv[1:]
+          if phase not in ("R0", "R0.2"):
+              raise SystemExit("Expected R0 or R0.2")
+          standalone = phase == "R0"
+          root = Path(__file__).parent
+          compose = ["docker", "compose", "-f", str(root / "compose.adguard-config.yml")]
+          def unique(pairs):
+              obj = dict(pairs)
+              if len(obj) != len(pairs):
+                  raise SystemExit("Duplicate account alias or field")
+              return obj
+
+          baseline = {name: os.environ.pop("ACCOUNT_secret_" + name.upper(), "")
+                      for name in ("username", "password", "totp")}
+          raw = os.environ.pop("ADGUARD_ACCOUNTS_JSON", None)
+          if standalone or raw is None:
+              accounts = {"secret": baseline}
+          else:
+              try:
+                  accounts = json.loads(raw, object_pairs_hook=unique)
+              except (ValueError, RecursionError):
+                  raise SystemExit("Invalid account JSON") from None
+
+          if not isinstance(accounts, dict) or not accounts:
+              raise SystemExit("Expected a non-empty account object")
+          active = "secret" if standalone else os.environ.get("ADGUARD_ACTIVE_ACCOUNT") or next(iter(accounts))
+          if active not in accounts:
+              raise SystemExit("Unknown active account")
+          for alias, account in accounts.items():
+              if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,47}", alias):
+                  raise SystemExit("Invalid account alias")
+              if not isinstance(account, dict) or set(account) not in (
+                      {"username", "password"}, {"username", "password", "totp"}):
+                  raise SystemExit(f"Invalid fields for {alias}")
+              if any(not isinstance(v, str) or not v.strip() or "\0" in v for v in account.values()):
+                  raise SystemExit(f"Empty or invalid field for {alias}")
+              if "totp" in account:
+                  seed = "".join(account["totp"].split()).upper()
+                  try:
+                      if not re.fullmatch(r"[A-Z2-7]+=*", seed):
+                          raise ValueError
+                      if "=" not in seed:
+                          seed += "=" * (-len(seed) % 8)
+                      if base64.b32encode(base64.b32decode(seed)).decode() != seed:
+                          raise ValueError
+                  except ValueError:
+                      raise SystemExit(f"Invalid TOTP seed for {alias}") from None
+                  account["totp"] = seed
+
+          os.environ.pop("ADGUARD_ONE_ACCOUNT", None)
+          os.environ["CONFIG_DIR"] = str(root)
+          try:
+              for alias, account in accounts.items():
+                  # A dot cannot start an account alias, so the two stages never collide.
+                  folder = root / (".r0" if standalone else alias)
+                  folder.mkdir(mode=0o700)
+                  print(f"{phase} generate account={alias}")
+                  env = dict(os.environ, CONFIG_DIR=str(folder), ADGUARD_ONE_ACCOUNT=json.dumps(account))
+                  subprocess.run(compose + ["run", "--rm", "-T", "--no-deps",
+                                            "-e", f"ADGUARD_STAGE={phase}", "generate"],
+                                 check=True, env=env)
+                  info = (folder / "adguardvpn-cli.conf").lstat()
+                  if (not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_uid != 0
+                          or stat.S_IMODE(info.st_mode) != 0o600 or stat.S_IMODE(folder.stat().st_mode) != 0o700):
+                      raise SystemExit(f"Invalid account output for {alias}")
+          finally:
+              subprocess.run(compose + ["down", "--volumes", "--remove-orphans"], check=True, timeout=25)
+
+          if standalone:
+              sys.exit(0)
+          # Publish only after the whole batch and generator cleanup succeed.
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
+              print(f"ADGUARD_CONFIG={root / active / 'adguardvpn-cli.conf'}", file=out)
+              print(f"ADGUARD_INIT={root / 'load.sh'}", file=out)
+          print(f"R0.2 generated={len(accounts)} active={active}")
+          PY
+
+          # Build once, before either step receives account credentials.
+          CONFIG_DIR="$root" docker compose -f "$compose_file" build generate
+
+      - name: (R0) Prepare and log in to AdGuard VPN
+        id: adguardvpn-cli_config
+        if: ${{ !cancelled() && steps.adguard_generator.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          ACCOUNT_secret_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
+          ACCOUNT_secret_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
+          ACCOUNT_secret_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
+        run: |
+          set -euo pipefail
+          set +x
           # Non-loopback SOCKS listeners require authentication in AdGuard CLI.
           # Generate a disposable, job-local proxy password; never reuse VPN credentials.
           umask 077
           SOCKS_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
           echo "::add-mask::$SOCKS_PASSWORD"
-          export SOCKS_PASSWORD
           printf 'SOCKS_PASSWORD=%s\n' "$SOCKS_PASSWORD" >> "$GITHUB_ENV"
-          docker run --detach \
-            --name adguardvpn-cli \
-            --platform linux/amd64 \
-            --network "$WARP_NETWORK_ID" \
-            --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
-            --mac-address ${{ env.MAC_CONTAINER }} \
-            --cap-drop ALL \
-            --security-opt no-new-privileges:true \
-            --device /dev/net/tun:/dev/net/tun \
-            --env ADGUARD_USERNAME \
-            --env ADGUARD_PASSWORD \
-            --env ADGUARD_TOTP \
-            --env SOCKS_PASSWORD \
-            --entrypoint /bin/sh \
-            local/adguardvpn-cli:release -euxc 'exec sleep infinity'
-          docker exec adguardvpn-cli /bin/sh -euxc '
-              uname -a
-              rm -rf /root/.local/share/adguardvpn-cli
-              adguardvpn-cli --help-all
-              adguardvpn-cli config set-mode socks
-              adguardvpn-cli config set-socks-port 14664
-              adguardvpn-cli config set-socks-username runner
-              adguardvpn-cli config set-socks-password "$SOCKS_PASSWORD"
-              adguardvpn-cli config set-socks-host 0.0.0.0
-              adguardvpn-cli config set-tun-routing-mode none
-              adguardvpn-cli config set-change-system-dns off
-              adguardvpn-cli config set-crash-reporting off
-              adguardvpn-cli config set-telemetry off
-              adguardvpn-cli config set-protocol http2
-              adguardvpn-cli config set-bound-if-override ""
-              adguardvpn-cli config set-debug-logging on
-              adguardvpn-cli config set-show-hints off
-              adguardvpn-cli config set-show-notifications off
-              # SOCKS5 custom DNS timed out in Run #143; retain native system DNS via ECS.
-              adguardvpn-cli --version
-            '
-
-          tmux -L adguard-login -f /dev/null new-session -d -s login -x 160 -y 40 "exec docker exec --interactive --tty adguardvpn-cli /bin/sh -euxc 'exec adguardvpn-cli login --username \"\$ADGUARD_USERNAME\" --password \"\$ADGUARD_PASSWORD\"'" \; set-option -w remain-on-exit on
-          sleep 3
-          totp="$(docker exec adguardvpn-cli printenv ADGUARD_TOTP | python3 -c "$TOTP_PY")"
-          tmux -L adguard-login send-keys -t login -l -- "$totp" \; send-keys -t login Enter
-          sleep 3
-          tmux -L adguard-login kill-server 2>/dev/null || true
-
-          docker cp \
-            adguardvpn-cli:/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf \
-            "$RUNNER_TEMP/adguardvpn-cli.conf"
-          sudo chown 0:0 "$RUNNER_TEMP/adguardvpn-cli.conf"
-          sudo chmod 600 "$RUNNER_TEMP/adguardvpn-cli.conf"
-          docker exec adguardvpn-cli adguardvpn-cli logout
-          docker stop adguardvpn-cli
-          docker rm --volumes adguardvpn-cli
+          python3 -I -u "$ADGUARD_ACCOUNT_ROOT/generate.py" R0
 
       - name: (R0) Test AdGuard VPN standalone (60s)
         id: adguardvpn-cli_test
@@ -952,7 +1291,8 @@ jobs:
             fi
             exit "$(( rc != 0 ? rc : cleanup_rc ))"
           }
-          test -s "$RUNNER_TEMP/adguardvpn-cli.conf"
+          config="$ADGUARD_ACCOUNT_ROOT/.r0/adguardvpn-cli.conf"
+          test -s "$config"
           docker run --detach \
             --name adguardvpn-cli \
             --platform linux/amd64 \
@@ -963,16 +1303,16 @@ jobs:
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
-            --volume "$RUNNER_TEMP/adguardvpn-cli.conf:/tmp/adguardvpn-cli.conf:ro" \
+            --volume "$config:/tmp/adguardvpn-cli.conf:ro" \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:release -euxc 'exec sleep infinity'
           trap cleanup EXIT
-          docker exec adguardvpn-cli /bin/sh -euxc '
-              umask 077
-              mkdir -p /root/.local/share/adguardvpn-cli
-              cp /tmp/adguardvpn-cli.conf /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
-              chmod 600 /root/.local/share/adguardvpn-cli/adguardvpn-cli.conf
-            '
+          docker exec adguardvpn-cli /bin/sh -euc '
+            uname -a
+            adguardvpn-cli --help-all
+            adguardvpn-cli --version
+          '
+          docker exec -i --env SOCKS_PASSWORD adguardvpn-cli /bin/sh -eu < "$ADGUARD_ACCOUNT_ROOT/load.sh"
           docker exec --detach adguardvpn-cli /bin/sh -euxc '
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
             '
@@ -1075,384 +1415,7 @@ jobs:
           set -euo pipefail
           set +x
           umask 077
-          root="$(mktemp -d "$RUNNER_TEMP/adguard-accounts.XXXXXXXX")"
-          echo "ADGUARD_ACCOUNT_ROOT=$root" >> "$GITHUB_ENV"
-          project="adguard-gen-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          compose_file="$root/compose.adguard-config.yml"
-          printf '*\n' > "$root/.dockerignore"
-          cat > "$compose_file" <<'COMPOSE'
-          name: adguard-config
-          services:
-            generate:
-              build:
-                context: .
-                dockerfile_inline: |
-                  FROM local/adguardvpn-cli:release
-                  RUN apk add --no-cache python3
-              platform: linux/amd64
-              restart: "no"
-              devices: ["/dev/net/tun:/dev/net/tun"]
-              networks:
-                vpn:
-                  mac_address: "${MAC_CONTAINER}"
-              dns: ["${WARP_GATEWAY_V4}", "${WARP_GATEWAY_V6}"]
-              cap_drop: [ALL]
-              cap_add: [DAC_OVERRIDE]
-              security_opt: [no-new-privileges:true]
-              tmpfs:
-                - /root:mode=0700
-                - /tmp:mode=1777
-              volumes:
-                - type: bind
-                  source: "${CONFIG_DIR:?Missing account directory}"
-                  target: /out
-                  bind:
-                    create_host_path: false
-              secrets: [account]
-              entrypoint: [timeout, -s, KILL, "150", python3, -I, -u, -c]
-              command:
-                - |
-                  import base64, errno, hmac, json, os, pty, re, select
-                  import signal, subprocess, termios, time
-                  from pathlib import Path
-
-                  os.umask(0o077)
-                  target = Path("/out/adguardvpn-cli.conf")
-                  if target.exists():
-                      raise SystemExit("Account output already exists")
-
-                  account = json.loads(Path("/run/secrets/account").read_bytes())
-                  user = account["username"].encode()
-                  password = account["password"].encode()
-                  key = base64.b32decode(account["totp"]) if "totp" in account else None
-
-                  cli = "adguardvpn-cli"
-                  source = Path("/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf")
-                  for setting, value in [("set-mode", "socks"), ("set-telemetry", "off"),
-                                         ("set-crash-reporting", "off"), ("set-show-hints", "off")]:
-                      operation = subprocess.run([cli, "config", setting, value], stdin=subprocess.DEVNULL,
-                                                 capture_output=True, timeout=10)
-                      if operation.returncode or b"cannot encrypt config file" in (operation.stdout + operation.stderr).lower():
-                          raise SystemExit("Config initialization failed. Check the CLI and network MAC.")
-
-                  # Initialization can create an unauthenticated config. Compare privately before
-                  # running license, which can itself touch the file. Never log either payload.
-                  def config_bytes():
-                      return source.read_bytes() if source.is_file() else b""
-
-                  def check_license(timeout):
-                      try:
-                          result = subprocess.run([cli, "license"], stdin=subprocess.DEVNULL,
-                                                  capture_output=True, timeout=timeout)
-                      except subprocess.TimeoutExpired:
-                          return "timeout", False
-                      except OSError:
-                          return "unavailable", False
-                      data = re.sub(rb"\x1b\[[0-9;]*m", b"", (result.stdout + b"\n" + result.stderr).lower())
-                      identities = re.findall(rb"[^\s<>()\[\],:]+@[a-z0-9.-]+", data)
-                      return result.returncode, result.returncode == 0 and user.lower() in identities
-
-                  # Output labels only. An exit code alone cannot distinguish MFA from email.
-                  email_prompt = re.compile(rb"unusual login|sent to (?:your )?(?:e-?mail|inbox)|e-?mail verification|check your e-?mail")
-                  browser_prompt = re.compile(rb"open link in browser|speed up check")
-                  bad_code = re.compile(rb"(?:incorrect|invalid|expired|wrong)\s+(?:(?:mfa|2fa|totp|verification)\s+)?(?:code|otp)")
-                  responses = (
-                      ("email", email_prompt),
-                      ("browser", browser_prompt),
-                      ("code_rejected", bad_code),
-                      ("code_rejected", re.compile(rb"(?:2fa|mfa|totp|verification) code (?:is )?(?:invalid|incorrect|expired|wrong)|invalid totp")),
-                      ("rate_limit", re.compile(rb"too many (?:requests|attempts)|rate limit|try again later")),
-                      ("account", re.compile(rb"account (?:is )?(?:locked|blocked|disabled|suspended)|user (?:is )?not registered|invalid credentials|(?:invalid|incorrect|wrong) (?:username|password)")),
-                      ("network", re.compile(rb"timed out|timeout|cannot resolve|could not resolve|connection (?:refused|reset|failed)|network (?:error|is unreachable)|tls handshake|certificate verify")),
-                      ("config", re.compile(rb"cannot (?:encrypt|decrypt) config file")),
-                      ("login_success", re.compile(rb"successfully logged in|logged in successfully")),
-                      ("request_failed", re.compile(rb"request failed|unknown error")),
-                  )
-
-                  def classify(data):
-                      return next((label for label, pattern in responses if pattern.search(data)),
-                                  "unknown" if data.strip() else "empty")
-
-                  before_login = config_bytes()
-                  # Match R0's terminal geometry. Keep all PTY content private.
-                  pid, fd = pty.fork()
-                  if pid == 0:
-                      try:
-                          termios.tcsetwinsize(0, (40, 160))
-                          os.environ["TERM"] = "xterm"
-                          os.execlp(cli, cli, "login", "--username", user, "--password", password)
-                      except (OSError, termios.error):
-                          os._exit(127)
-
-                  started = time.monotonic()
-                  deadline = started + 90
-                  tail = b""
-                  sent = matched = received = ansi = cursor = echo_off = False
-                  category = "none"
-                  candidate = b""
-                  stable_since = started
-                  status = None
-                  eof = drained_data = False
-                  clean = b""
-                  exit_code = drain_until = stop_at = None
-                  blocked = None
-                  # Only submit on a recognized, stable input prompt. Redraws of the
-                  # same prompt must not restart the timer or prevent a deadline check.
-                  challenge = re.compile(
-                      rb"^(?:(?:please\s+)?(?:enter|input|provide|type)\s+(?:(?:your|the|a)\s+)?)?"
-                      rb"(?:(?:mfa|2fa|totp|authenticator(?: app)?|authentication|two[- ]factor|one[- ]time)"
-                      rb"(?:\s+verification)?\s+|verification\s+)?(?:code|otp)(?:\s+required)?\s*[:?]\s*\Z"
-                      rb"|^(?:2fa|mfa|totp)\s*:\s*\Z"
-                      rb"|(?:^|\s)(?:2fa|mfa|totp|authenticator(?: app)?)\s+(?:verification\s+)?code(?:\s+required)?\s*[:?]?\s*\Z"
-                      rb"|^(?:please\s+)?(?:enter|input|provide|type)\s+(?:(?:your|the)\s+)?(?:verification|authentication)\s+code\Z"
-                  )
-                  print(f"R0.2 pty_created=yes totp_configured={key is not None}")
-                  try:
-                      while time.monotonic() < deadline:
-                          if eof:
-                              time.sleep(0.05)
-                          elif select.select([fd], [], [], 0.1)[0]:
-                              try:
-                                  chunk = os.read(fd, 4096)
-                              except OSError as exc:
-                                  if exc.errno != errno.EIO:
-                                      raise
-                                  chunk = b""
-                              eof = not chunk
-                              if chunk:
-                                  received = True
-                                  tail = (tail + chunk)[-16384:]
-                                  ansi |= b"\x1b" in tail
-                                  cursor |= b"\x1b[6n" in tail
-                                  clean = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", tail).lower()
-                                  drained_data |= pid is None
-                                  if sent:
-                                      # A terminal echo alone is not a CLI response.
-                                      clean = clean.removeprefix(payload[:-1]).lstrip(b"\r\n")
-                                      # No further input. Give an explicit failure a short window
-                                      # to finish printing and return its own exit status.
-                                      label = classify(clean)
-                                      if label in ("email", "browser", "code_rejected") and blocked is None:
-                                          blocked = label
-                                          stop_at = time.monotonic() + 1
-                                  else:
-                                      if email_prompt.search(clean):
-                                          category = "email"
-                                          raise SystemExit("Email verification required. No config exported.")
-                                      if browser_prompt.search(clean):
-                                          category = "browser"
-                                          raise SystemExit("Browser authorization required. No config exported.")
-                                      line = re.split(rb"[\r\n]", clean.strip())[-1].strip()
-                                      # The historical tmux login accepts this exact initial prompt.
-                                      # A split read may deliver the trailing colon in the next chunk.
-                                      rejection = bad_code.search(clean)
-                                      legacy = re.fullmatch(rb"incorrect 2fa code\s*:", line)
-                                      partial = line == b"incorrect 2fa code"
-                                      if rejection and not ((legacy or partial) and rejection.start() == len(clean.rstrip()) - len(line)):
-                                          category = "pre_submit_error"
-                                          raise SystemExit("Verification error. No further input sent.")
-                                      current = line if legacy or (not partial and challenge.search(line)) else b""
-                                      if current != candidate:
-                                          candidate = current
-                                          stable_since = time.monotonic()
-                                      if candidate:
-                                          if not matched:
-                                              print("R0.2 prompt_matched=yes")
-                                          matched = True
-                                          category = "mfa" if re.search(rb"mfa|2fa|totp|authenticator|two[- ]factor", line) else "code"
-                                      else:
-                                          category = "unknown"
-
-                          if pid is not None:
-                              done, status = os.waitpid(pid, os.WNOHANG)
-                              if done:
-                                  pid = None
-                                  exit_code = os.waitstatus_to_exitcode(status)
-                                  print(f"R0.2 login_exit={exit_code}")
-                                  # The PTY can contain more than one read after the child exits.
-                                  drain_until = time.monotonic() + 1
-                          if pid is None:
-                              if eof or time.monotonic() >= drain_until:
-                                  break
-                              continue
-                          if stop_at is not None and time.monotonic() >= stop_at:
-                              raise SystemExit("Verification failed. No further input sent.")
-                          if eof or sent:
-                              continue
-                          try:
-                              echo_off |= not bool(termios.tcgetattr(fd)[3] & termios.ECHO)
-                          except termios.error:
-                              pass  # A closing PTY may stop reporting terminal attributes.
-                          now = time.monotonic()
-                          if not candidate or now - started < 3 or now - stable_since < 0.25:
-                              continue
-                          if key is None:
-                              raise SystemExit("Additional verification required for password account. No config exported.")
-                          # Keep reading the terminal while waiting for a fresh 30-second window.
-                          timestamp = time.time()
-                          if timestamp % 30 > 26:
-                              continue
-                          digest = hmac.digest(key, (int(timestamp) // 30).to_bytes(8, "big"), "sha1")
-                          offset = digest[-1] & 15
-                          number = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
-                          payload = f"{number % 1000000:06d}\r".encode()
-                          if os.write(fd, payload) != len(payload):
-                              raise SystemExit("Incomplete terminal write. No retry.")
-                          sent = True
-                          tail = clean = b""  # Classify only new output after submission.
-                          print("R0.2 totp_submitted=yes enter_submitted=yes")
-                      else:
-                          stage = "after_submission" if sent else "before_submission" if matched else "before_prompt"
-                          raise SystemExit(f"Login timed out. R0.2 timeout_stage={stage}")
-                      if exit_code != 0 or blocked or not eof:
-                          raise SystemExit("Login failed or PTY output incomplete. No config exported.")
-                  finally:
-                      try:
-                          rows, cols = termios.tcgetwinsize(fd)
-                      except (OSError, termios.error):
-                          rows, cols = 0, 0
-                      print(f"R0.2 tty_size={cols}x{rows} terminal_output={received} prompt_category={category} prompt_matched={matched} "
-                            f"totp_submitted={sent} ansi={ansi} cursor_query={cursor} echo_off={echo_off}")
-                      os.close(fd)
-                      if pid is not None:
-                          try:
-                              os.kill(pid, signal.SIGKILL)
-                          except ProcessLookupError:
-                              pass
-                          os.waitpid(pid, 0)
-
-                      label = blocked or classify(clean)
-                      print(f"R0.2 response_stage={'after_submission' if sent else 'before_submission'} "
-                            f"response_category={label} pty_eof={eof} drained_data={drained_data}")
-                      after_login = config_bytes()
-                      print(f"R0.2 config_before={bool(before_login)} config_after={bool(after_login)} "
-                            f"config_changed={before_login != after_login}")
-                      # Diagnostic only on failure. A matching license never overrides a failed login.
-                      license_exit, verified = check_license(30 if exit_code == 0 and not blocked and eof else 10)
-                      print(f"R0.2 license_exit={license_exit} account_match={verified}")
-
-                  print(f"R0.2 login=PASS totp_configured={key is not None} totp_submitted={sent}")
-                  if not verified:
-                      raise SystemExit("Could not confirm account via license. No config exported.")
-                  if not after_login or not config_bytes():
-                      raise SystemExit("No config generated")
-                  with target.open("xb") as output:
-                      output.write(source.read_bytes())
-                  print("R0.2 account verified, config exported")
-
-          networks:
-            vpn:
-              external: true
-              name: "${WARP_NETWORK}"
-          secrets:
-            account:
-              environment: ADGUARD_ONE_ACCOUNT
-          COMPOSE
-
-          # Run in each consumer against a private copy. Keep the account file immutable.
-          cat > "$root/load.sh" <<'LOAD'
-          set -eu
-          umask 077
-          : "${SOCKS_PASSWORD:?Missing deployment SOCKS password}"
-          dir=/root/.local/share/adguardvpn-cli
-          mkdir -p "$dir"
-          test -s /tmp/adguardvpn-cli.conf
-          cp /tmp/adguardvpn-cli.conf "$dir/adguardvpn-cli.conf"
-          chmod 600 "$dir/adguardvpn-cli.conf"
-          cmp -s /tmp/adguardvpn-cli.conf "$dir/adguardvpn-cli.conf"
-          {
-            adguardvpn-cli config set-mode socks
-            adguardvpn-cli config set-socks-port 14664
-            adguardvpn-cli config set-socks-username runner
-            adguardvpn-cli config set-socks-password "$SOCKS_PASSWORD"
-            adguardvpn-cli config set-socks-host 0.0.0.0
-            adguardvpn-cli config set-tun-routing-mode none
-            adguardvpn-cli config set-change-system-dns off
-            adguardvpn-cli config set-crash-reporting off
-            adguardvpn-cli config set-telemetry off
-            adguardvpn-cli config set-protocol http2
-            adguardvpn-cli config set-bound-if-override ""
-            adguardvpn-cli config set-debug-logging on
-            adguardvpn-cli config set-show-hints off
-            adguardvpn-cli config set-show-notifications off
-          } </dev/null >/dev/null
-          LOAD
-
-          # Validate all aliases before the first login. Never pass the batch to Compose.
-          python3 -I -u - "$root" "$project" "$compose_file" <<'PY'
-          import base64, json, os, re, stat, subprocess, sys
-          from pathlib import Path
-
-          root, project, compose_file = sys.argv[1:]
-          root = Path(root)
-          compose = ["docker", "compose", "-p", project, "-f", compose_file]
-          def unique(pairs):
-              obj = dict(pairs)
-              if len(obj) != len(pairs):
-                  raise SystemExit("Duplicate account alias or field")
-              return obj
-
-          baseline = {name: os.environ.pop("ACCOUNT_secret_" + name.upper(), "")
-                      for name in ("username", "password", "totp")}
-          raw = os.environ.pop("ADGUARD_ACCOUNTS_JSON", None)
-          if raw is None:
-              accounts = {"secret": baseline}
-          else:
-              try:
-                  accounts = json.loads(raw, object_pairs_hook=unique)
-              except (ValueError, RecursionError):
-                  raise SystemExit("Invalid account JSON") from None
-
-          if not isinstance(accounts, dict) or not accounts:
-              raise SystemExit("Expected a non-empty account object")
-          active = os.environ.get("ADGUARD_ACTIVE_ACCOUNT") or next(iter(accounts))
-          if active not in accounts:
-              raise SystemExit("Unknown active account")
-          for alias, account in accounts.items():
-              if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,47}", alias):
-                  raise SystemExit("Invalid account alias")
-              if not isinstance(account, dict) or set(account) not in (
-                      {"username", "password"}, {"username", "password", "totp"}):
-                  raise SystemExit(f"Invalid fields for {alias}")
-              if any(not isinstance(v, str) or not v.strip() or "\0" in v for v in account.values()):
-                  raise SystemExit(f"Empty or invalid field for {alias}")
-              if "totp" in account:
-                  seed = "".join(account["totp"].split()).upper()
-                  try:
-                      if not re.fullmatch(r"[A-Z2-7]+=*", seed):
-                          raise ValueError
-                      if "=" not in seed:
-                          seed += "=" * (-len(seed) % 8)
-                      if base64.b32encode(base64.b32decode(seed)).decode() != seed:
-                          raise ValueError
-                  except ValueError:
-                      raise SystemExit(f"Invalid TOTP seed for {alias}") from None
-                  account["totp"] = seed
-
-          os.environ.pop("ADGUARD_ONE_ACCOUNT", None)
-          os.environ["CONFIG_DIR"] = str(root / active)
-          try:
-              subprocess.run(compose + ["build", "generate"], check=True)
-              for alias, account in accounts.items():
-                  folder = root / alias
-                  folder.mkdir(mode=0o700)
-                  print(f"R0.2 generate account={alias}")
-                  env = dict(os.environ, CONFIG_DIR=str(folder), ADGUARD_ONE_ACCOUNT=json.dumps(account))
-                  subprocess.run(compose + ["run", "--rm", "-T", "--no-deps", "generate"],
-                                 check=True, env=env)
-                  info = (folder / "adguardvpn-cli.conf").lstat()
-                  if (not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_uid != 0
-                          or stat.S_IMODE(info.st_mode) != 0o600 or stat.S_IMODE(folder.stat().st_mode) != 0o700):
-                      raise SystemExit(f"Invalid account output for {alias}")
-          finally:
-              subprocess.run(compose + ["down", "--volumes", "--remove-orphans"], check=True, timeout=25)
-
-          # Publish only after the whole batch and generator cleanup succeed.
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
-              print(f"ADGUARD_CONFIG={root / active / 'adguardvpn-cli.conf'}", file=out)
-              print(f"ADGUARD_INIT={root / 'load.sh'}", file=out)
-          print(f"R0.2 generated={len(accounts)} active={active}")
-          PY
+          python3 -I -u "$ADGUARD_ACCOUNT_ROOT/generate.py" R0.2
 
       - name: (R1) Create integration containers
         id: warp-cli_and_adguardvpn-cli_r1_create
