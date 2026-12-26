@@ -690,9 +690,7 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           systemctl is-active systemd-resolved
-          resolver_path="$(readlink -f /etc/resolv.conf)"
-          echo "R0 Runner resolver path=$resolver_path"
-          test "$resolver_path" = /run/systemd/resolve/stub-resolv.conf
+          echo "R0 Runner resolver path=$(readlink -f /etc/resolv.conf)"
           source "$config_dir/test-functions.sh"
           query_dns A +notcp @"$DNS_LOOPBACK" -p "$DNS_PORT_SYSTEM"
           query_dns AAAA +notcp @"$DNS_LOOPBACK" -p "$DNS_PORT_SYSTEM"
@@ -705,9 +703,25 @@ jobs:
           Domains=
           Domains=~.
           DNSOverTLS=no
+          DNSStubListener=yes
           EOF
           sudo systemctl restart systemd-resolved
           sudo resolvectl flush-caches
+          # Accept any layout that already sends all DNS requests to the local stub.
+          uses_stub() {
+            awk '$1 == "nameserver" {seen=1; if ($2 != "127.0.0.53") other=1}
+                 END {exit !(seen && !other)}' "$1"
+          }
+          if ! uses_stub /etc/resolv.conf; then
+            stub=/run/systemd/resolve/stub-resolv.conf
+            uses_stub "$stub" || { echo "::error::No usable systemd-resolved stub config"; exit 1; }
+            # Only on this disposable GitHub runner. Never overwrite a symlink target.
+            if mountpoint -q --nofollow /etc/resolv.conf; then
+              sudo mount --bind "$stub" /etc/resolv.conf
+            else
+              sudo ln -sfnT --backup=numbered "$stub" /etc/resolv.conf
+            fi
+          fi
           resolvectl status
           cat /etc/resolv.conf
           getent ahosts "$DNS_TEST_DOMAIN"
