@@ -1,4 +1,4 @@
-# R2: build a reusable Job Container, then consume its exact GHCR digest on a fresh runner.
+# R2-A: refresh Ubuntu devel and official Docker CLI tools independently of Docker APT suites.
 # Push checks stay local. Only an explicit main dispatch can publish a candidate or latest.
 # Docker Engine, containerd and runc remain on the runner. No Docker-in-Docker.
 # The docker-container driver creates a privileged BuildKit worker. Trusted main only.
@@ -18,7 +18,7 @@ name: "(rsi-compiler)docker"
         default: check
         required: true
 
-run-name: Docker RSI R2 - ${{ inputs.mode || 'check' }}
+run-name: Docker RSI R2-A - ${{ inputs.mode || 'check' }}
 permissions:
   contents: read
 
@@ -89,29 +89,19 @@ jobs:
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" - <<'DOCKERFILE'
           # syntax=docker/dockerfile:1
-          FROM ubuntu:26.04
+          # Copy the official client tools only. Keep Ubuntu's own package sources.
+          FROM docker:cli AS docker_tools
+          FROM ubuntu:devel
           RUN <<'INSTALL'
           set -eu
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git
-          install -m 0755 -d /etc/apt/keyrings
-          curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-          chmod a+r /etc/apt/keyrings/docker.asc
-          . /etc/os-release
-          cat > /etc/apt/sources.list.d/docker.sources <<SOURCES
-          Types: deb
-          URIs: https://download.docker.com/linux/ubuntu
-          Suites: ${UBUNTU_CODENAME:-$VERSION_CODENAME}
-          Components: stable
-          Architectures: $(dpkg --print-architecture)
-          Signed-By: /etc/apt/keyrings/docker.asc
-          SOURCES
-          apt-get update
-          apt-get install -y --no-install-recommends docker-ce-cli docker-buildx-plugin
           apt-get clean
           rm -rf /var/lib/apt/lists/*
           INSTALL
+          COPY --from=docker_tools /usr/local/bin/docker /usr/local/bin/docker
+          COPY --from=docker_tools /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
           ARG WORKER
           ENV RSI_BUILDKIT_IMAGE=${WORKER}
           COPY --chmod=0755 <<'BUILD' /usr/local/bin/rsi-build
@@ -130,7 +120,12 @@ jobs:
           docker image inspect --format 'Image={{.Id}} Platform={{.Os}}/{{.Architecture}} Bytes={{.Size}}' "$CANDIDATE"
           docker run --rm --network none --pull=never --cap-drop ALL \
             --security-opt no-new-privileges:true "$CANDIDATE" sh -ec \
-            'docker --version; docker buildx version; sh -n /usr/local/bin/rsi-build; test -x /usr/local/bin/rsi-build'
+            '. /etc/os-release
+             echo "RSI base: $PRETTY_NAME"
+             docker --version
+             docker buildx version
+             sh -n /usr/local/bin/rsi-build
+             test -x /usr/local/bin/rsi-build'
 
       - name: Push the candidate and return its registry digest
         id: publish
