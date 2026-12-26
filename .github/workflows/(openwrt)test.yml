@@ -422,6 +422,34 @@ jobs:
           else
             echo "WARN: DHCP service readiness not confirmed before lease test"
           fi
+          # F2: observe the LAN only. Do not change dnsmasq policy or retry DHCP.
+          trace="$RUNNER_TEMP/openwrt-dhcp.log"
+          : > "$trace"
+          docker exec "$container" timeout -s INT 22 /bin/sh -c '
+            echo "Before DHCP: ICMP counters in OpenWrt"
+            grep "^Icmp:" /proc/net/snmp
+            echo "$$" > /tmp/ci-dhcp-capture.pid
+            exec tcpdump -p -i br-lan -nn -tt -e -K -l -vv -c 128 \
+              "arp or (icmp and (icmp[0] = 8 or icmp[0] = 0)) or (udp and port 67 and port 68)"
+          ' >"$trace" 2>&1 &
+          capture=$!
+          finish_capture() {
+            if kill -0 "$capture" 2>/dev/null; then
+              docker exec "$container" /bin/sh -c '
+                pid=$(cat /tmp/ci-dhcp-capture.pid) || exit 1
+                [ "$(cat "/proc/$pid/comm")" = tcpdump ] && kill -INT "$pid"
+              ' || echo "WARN: br-lan capture stopped early or awaiting its time limit"
+            fi
+            wait "$capture" || echo "WARN: br-lan capture incomplete"
+            cat "$trace" || echo "WARN: br-lan trace not readable"
+            docker exec "$container" grep "^Icmp:" /proc/net/snmp || echo "WARN: missing final ICMP counters"
+          }
+          trap finish_capture EXIT
+          for ((i=0; i<20; i++)); do
+            if grep -q 'listening on br-lan' "$trace" || ! kill -0 "$capture" 2>/dev/null; then break; fi
+            sleep 0.1
+          done
+          grep -q 'listening on br-lan' "$trace" || echo "WARN: br-lan capture not confirmed before DHCP"
           # Test real DHCP on a disposable client, independent of other LAN tests.
           if ! docker run --rm --interactive --platform linux/amd64 --name "${client}-dhcp" \
             --network "$lan" --ip "$LAN_DHCP_CLIENT_IP" --env-file "$RUNNER_TEMP/openwrt-network.env" --cap-add NET_ADMIN "$peer" /bin/sh -es <<'DHCP_CLIENT'
@@ -450,7 +478,68 @@ jobs:
           DHCP_SCRIPT
           chmod +x /tmp/ci-dhcp.sh
           ip -4 addr flush dev eth0
-          udhcpc -n -q -t 5 -T 2 -i eth0 -s /tmp/ci-dhcp.sh
+          # Observe both directions on the disposable client without promiscuous mode.
+          python -u - udhcpc -n -q -t 5 -T 2 -i eth0 -s /tmp/ci-dhcp.sh <<'DHCP_TRACE'
+          import socket
+          import struct
+          import subprocess
+          import sys
+
+          try:
+              tap = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
+              tap.bind(("eth0", 0x0003))  # ETH_P_ALL also delivers outgoing frames.
+              tap.setblocking(False)
+          except OSError as error:
+              print("WARN: eth0 capture unavailable", error)
+              tap = None
+
+          # Queue this single attempt on the socket. Report any kernel drops below.
+          result = subprocess.run(sys.argv[1:], check=False)
+          if tap is not None:
+              try:
+                  for _ in range(512):
+                      try:
+                          frame, link = tap.recvfrom(2048)
+                      except BlockingIOError:
+                          break
+                      if len(frame) < 42 or frame[12:14] != b"\x08\x00" or frame[23] != 17:
+                          continue
+                      udp = 14 + (frame[14] & 15) * 4
+                      if udp < 34 or len(frame) < udp + 248 or int.from_bytes(frame[20:22], "big") & 0x3fff:
+                          continue
+                      if set(struct.unpack_from("!HH", frame, udp)) != {67, 68}:
+                          continue
+                      size = int.from_bytes(frame[udp + 4:udp + 6], "big")
+                      if size < 248 or len(frame) < udp + size:
+                          continue
+                      msg = frame[udp + 8:udp + size]
+                      if msg[236:240] != b"\x63\x82\x53\x63":
+                          continue
+                      xid = int.from_bytes(msg[4:8], "big")
+                      kind = "unknown"
+                      pos = 240
+                      while pos < len(msg) and msg[pos] != 255:
+                          if msg[pos] == 0:
+                              pos += 1
+                              continue
+                          if pos + 2 > len(msg) or pos + 2 + msg[pos + 1] > len(msg):
+                              break
+                          if msg[pos:pos + 2] == b"\x35\x01":
+                              kind = {1: "Discover", 2: "Offer", 3: "Request", 5: "ACK", 6: "NAK"}.get(msg[pos + 2], "other")
+                              break
+                          pos += 2 + msg[pos + 1]
+                      print("eth0", "TX" if link[2] == socket.PACKET_OUTGOING else "RX", kind,
+                            f"xid={xid}/0x{xid:08x}", "chaddr=" + msg[28:34].hex(":"),
+                            "dst=" + frame[:6].hex(":"), "yiaddr=" + socket.inet_ntoa(msg[16:20]))
+                  else:
+                      print("WARN: eth0 trace truncated")
+                  packets, drops = struct.unpack("II", tap.getsockopt(263, 6, 8))  # SOL_PACKET, PACKET_STATISTICS
+                  print("eth0 capture packets", packets, "drops", drops)
+              except OSError as error:
+                  print("WARN: eth0 capture incomplete", error)
+              tap.close()
+          sys.exit(result.returncode)
+          DHCP_TRACE
           cat /tmp/ci-lease
           ip -4 addr show dev eth0
           ip route get "$WAN_SERVER_IP"
@@ -458,10 +547,12 @@ jobs:
           then
             echo "FAIL: DHCP lease, gateway or DNS"
             docker exec "$container" /bin/sh -c '
+              dnsmasq --version | head -n 1
+              ip neigh show dev br-lan
               ubus call network.interface.lan status
               ubus call service list "{\"name\":\"dnsmasq\"}"
               netstat -lnup
-              grep -E "^(interface|except-interface|no-dhcp-interface|dhcp-range|listen-address|log-dhcp|quiet-dhcp)(=|$)" /var/etc/dnsmasq.conf.*
+              grep -E "^(interface|except-interface|no-dhcp-interface|dhcp-range|listen-address|log-dhcp|quiet-dhcp|no-ping|dhcp-broadcast)(=|$)" /var/etc/dnsmasq.conf.*
               logread -e dnsmasq
               logread -e https-dns-proxy
               cat /tmp/dhcp.leases
