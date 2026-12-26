@@ -1134,6 +1134,46 @@ jobs:
                                                  capture_output=True, timeout=10)
                       if operation.returncode or b"cannot encrypt config file" in (operation.stdout + operation.stderr).lower():
                           raise SystemExit("Config initialization failed. Check the CLI and network MAC.")
+
+                  # Initialization can create an unauthenticated config. Compare privately before
+                  # running license, which can itself touch the file. Never log either payload.
+                  def config_bytes():
+                      return source.read_bytes() if source.is_file() else b""
+
+                  def check_license(timeout):
+                      try:
+                          result = subprocess.run([cli, "license"], stdin=subprocess.DEVNULL,
+                                                  capture_output=True, timeout=timeout)
+                      except subprocess.TimeoutExpired:
+                          return "timeout", False
+                      except OSError:
+                          return "unavailable", False
+                      data = re.sub(rb"\x1b\[[0-9;]*m", b"", (result.stdout + b"\n" + result.stderr).lower())
+                      identities = re.findall(rb"[^\s<>()\[\],:]+@[a-z0-9.-]+", data)
+                      return result.returncode, result.returncode == 0 and user.lower() in identities
+
+                  # Output labels only. An exit code alone cannot distinguish MFA from email.
+                  email_prompt = re.compile(rb"unusual login|sent to (?:your )?(?:e-?mail|inbox)|e-?mail verification|check your e-?mail")
+                  browser_prompt = re.compile(rb"open link in browser|speed up check")
+                  bad_code = re.compile(rb"(?:incorrect|invalid|expired|wrong)\s+(?:(?:mfa|2fa|totp|verification)\s+)?(?:code|otp)")
+                  responses = (
+                      ("email", email_prompt),
+                      ("browser", browser_prompt),
+                      ("code_rejected", bad_code),
+                      ("code_rejected", re.compile(rb"(?:2fa|mfa|totp|verification) code (?:is )?(?:invalid|incorrect|expired|wrong)|invalid totp")),
+                      ("rate_limit", re.compile(rb"too many (?:requests|attempts)|rate limit|try again later")),
+                      ("account", re.compile(rb"account (?:is )?(?:locked|blocked|disabled|suspended)|user (?:is )?not registered|invalid credentials|(?:invalid|incorrect|wrong) (?:username|password)")),
+                      ("network", re.compile(rb"timed out|timeout|cannot resolve|could not resolve|connection (?:refused|reset|failed)|network (?:error|is unreachable)|tls handshake|certificate verify")),
+                      ("config", re.compile(rb"cannot (?:encrypt|decrypt) config file")),
+                      ("login_success", re.compile(rb"successfully logged in|logged in successfully")),
+                      ("request_failed", re.compile(rb"request failed|unknown error")),
+                  )
+
+                  def classify(data):
+                      return next((label for label, pattern in responses if pattern.search(data)),
+                                  "unknown" if data.strip() else "empty")
+
+                  before_login = config_bytes()
                   # Match R0's terminal geometry. Keep all PTY content private.
                   pid, fd = pty.fork()
                   if pid == 0:
@@ -1152,7 +1192,10 @@ jobs:
                   candidate = b""
                   stable_since = started
                   status = None
-                  eof = False
+                  eof = drained_data = False
+                  clean = b""
+                  exit_code = drain_until = stop_at = None
+                  blocked = None
                   # Only submit on a recognized, stable input prompt. Redraws of the
                   # same prompt must not restart the timer or prevent a deadline check.
                   challenge = re.compile(
@@ -1178,26 +1221,36 @@ jobs:
                               eof = not chunk
                               if chunk:
                                   received = True
-                                  tail = (tail + chunk)[-4096:]
+                                  tail = (tail + chunk)[-16384:]
                                   ansi |= b"\x1b" in tail
                                   cursor |= b"\x1b[6n" in tail
                                   clean = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", tail).lower()
-                                  if re.search(rb"unusual login|sent to (?:your )?(?:e-?mail|inbox)|e-?mail verification|check your e-?mail", clean):
-                                      category = "email"
-                                      raise SystemExit("Email verification required. No config exported.")
-                                  if b"open link in browser" in clean or b"speed up check" in clean:
-                                      category = "browser"
-                                      raise SystemExit("Browser authorization required. No config exported.")
-                                  line = re.split(rb"[\r\n]", clean.strip())[-1].strip()
-                                  # The historical tmux login accepts this exact initial prompt.
-                                  # A split read may deliver the trailing colon in the next chunk.
-                                  rejection = re.search(rb"(?:incorrect|invalid|expired|wrong)\s+(?:(?:mfa|2fa|totp|verification)\s+)?(?:code|otp)", clean)
-                                  legacy = not sent and re.fullmatch(rb"incorrect 2fa code\s*:", line)
-                                  partial = not sent and line == b"incorrect 2fa code"
-                                  if rejection and not ((legacy or partial) and rejection.start() == len(clean.rstrip()) - len(line)):
-                                      category = "rejected" if sent else "pre_submit_error"
-                                      raise SystemExit("Verification error. No further input sent.")
-                                  if not sent:
+                                  drained_data |= pid is None
+                                  if sent:
+                                      # A terminal echo alone is not a CLI response.
+                                      clean = clean.removeprefix(payload[:-1]).lstrip(b"\r\n")
+                                      # No further input. Give an explicit failure a short window
+                                      # to finish printing and return its own exit status.
+                                      label = classify(clean)
+                                      if label in ("email", "browser", "code_rejected") and blocked is None:
+                                          blocked = label
+                                          stop_at = time.monotonic() + 1
+                                  else:
+                                      if email_prompt.search(clean):
+                                          category = "email"
+                                          raise SystemExit("Email verification required. No config exported.")
+                                      if browser_prompt.search(clean):
+                                          category = "browser"
+                                          raise SystemExit("Browser authorization required. No config exported.")
+                                      line = re.split(rb"[\r\n]", clean.strip())[-1].strip()
+                                      # The historical tmux login accepts this exact initial prompt.
+                                      # A split read may deliver the trailing colon in the next chunk.
+                                      rejection = bad_code.search(clean)
+                                      legacy = re.fullmatch(rb"incorrect 2fa code\s*:", line)
+                                      partial = line == b"incorrect 2fa code"
+                                      if rejection and not ((legacy or partial) and rejection.start() == len(clean.rstrip()) - len(line)):
+                                          category = "pre_submit_error"
+                                          raise SystemExit("Verification error. No further input sent.")
                                       current = line if legacy or (not partial and challenge.search(line)) else b""
                                       if current != candidate:
                                           candidate = current
@@ -1210,10 +1263,20 @@ jobs:
                                       else:
                                           category = "unknown"
 
-                          done, status = os.waitpid(pid, os.WNOHANG)
-                          if done:
-                              pid = None
-                              break
+                          if pid is not None:
+                              done, status = os.waitpid(pid, os.WNOHANG)
+                              if done:
+                                  pid = None
+                                  exit_code = os.waitstatus_to_exitcode(status)
+                                  print(f"R0.2 login_exit={exit_code}")
+                                  # The PTY can contain more than one read after the child exits.
+                                  drain_until = time.monotonic() + 1
+                          if pid is None:
+                              if eof or time.monotonic() >= drain_until:
+                                  break
+                              continue
+                          if stop_at is not None and time.monotonic() >= stop_at:
+                              raise SystemExit("Verification failed. No further input sent.")
                           if eof or sent:
                               continue
                           try:
@@ -1236,15 +1299,13 @@ jobs:
                           if os.write(fd, payload) != len(payload):
                               raise SystemExit("Incomplete terminal write. No retry.")
                           sent = True
-                          tail = b""  # Do not reclassify the initial prompt as a rejection.
+                          tail = clean = b""  # Classify only new output after submission.
                           print("R0.2 totp_submitted=yes enter_submitted=yes")
                       else:
                           stage = "after_submission" if sent else "before_submission" if matched else "before_prompt"
                           raise SystemExit(f"Login timed out. R0.2 timeout_stage={stage}")
-                      exit_code = os.waitstatus_to_exitcode(status)
-                      print(f"R0.2 login_exit={exit_code}")
-                      if exit_code:
-                          raise SystemExit("Login failed. No config exported.")
+                      if exit_code != 0 or blocked or not eof:
+                          raise SystemExit("Login failed or PTY output incomplete. No config exported.")
                   finally:
                       try:
                           rows, cols = termios.tcgetwinsize(fd)
@@ -1260,14 +1321,20 @@ jobs:
                               pass
                           os.waitpid(pid, 0)
 
+                      label = blocked or classify(clean)
+                      print(f"R0.2 response_stage={'after_submission' if sent else 'before_submission'} "
+                            f"response_category={label} pty_eof={eof} drained_data={drained_data}")
+                      after_login = config_bytes()
+                      print(f"R0.2 config_before={bool(before_login)} config_after={bool(after_login)} "
+                            f"config_changed={before_login != after_login}")
+                      # Diagnostic only on failure. A matching license never overrides a failed login.
+                      license_exit, verified = check_license(30 if exit_code == 0 and not blocked and eof else 10)
+                      print(f"R0.2 license_exit={license_exit} account_match={verified}")
+
                   print(f"R0.2 login=PASS totp_configured={key is not None} totp_submitted={sent}")
-                  license_result = subprocess.run([cli, "license"], stdin=subprocess.DEVNULL,
-                                                  capture_output=True, timeout=30)
-                  identities = re.findall(rb"[^\s<>()\[\],:]+@[a-z0-9.-]+", re.sub(
-                      rb"\x1b\[[0-9;]*m", b"", (license_result.stdout + b"\n" + license_result.stderr).lower()))
-                  if license_result.returncode or user.lower() not in identities:
+                  if not verified:
                       raise SystemExit("Could not confirm account via license. No config exported.")
-                  if not source.is_file() or not source.stat().st_size:
+                  if not after_login or not config_bytes():
                       raise SystemExit("No config generated")
                   with target.open("xb") as output:
                       output.write(source.read_bytes())
