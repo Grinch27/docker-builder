@@ -866,7 +866,7 @@ jobs:
             --tag local/adguardvpn-cli:release \
             application/adguardvpn-cli
 
-      - name: (R0) Build the shared AdGuard PTY generator
+      - name: (R0) Build the AdGuard PTY generator
         id: adguard_generator
         if: ${{ !cancelled() && steps.adguardvpn-cli_build.outcome == 'success' }}
         timeout-minutes: 10
@@ -915,7 +915,6 @@ jobs:
                   from pathlib import Path
 
                   os.umask(0o077)
-                  phase = os.environ.get("ADGUARD_STAGE", "R0.2")
                   target = Path("/out/adguardvpn-cli.conf")
                   if target.exists():
                       raise SystemExit("Account output already exists")
@@ -1005,7 +1004,7 @@ jobs:
                       rb"|(?:^|\s)(?:2fa|mfa|totp|authenticator(?: app)?)\s+(?:verification\s+)?code(?:\s+required)?\s*[:?]?\s*\Z"
                       rb"|^(?:please\s+)?(?:enter|input|provide|type)\s+(?:(?:your|the)\s+)?(?:verification|authentication)\s+code\Z"
                   )
-                  print(f"{phase} pty_created=yes totp_configured={key is not None}")
+                  print(f"R0.2 pty_created=yes totp_configured={key is not None}")
                   try:
                       while time.monotonic() < deadline:
                           if eof:
@@ -1056,7 +1055,7 @@ jobs:
                                           stable_since = time.monotonic()
                                       if candidate:
                                           if not matched:
-                                              print(f"{phase} prompt_matched=yes")
+                                              print("R0.2 prompt_matched=yes")
                                           matched = True
                                           category = "mfa" if re.search(rb"mfa|2fa|totp|authenticator|two[- ]factor", line) else "code"
                                       else:
@@ -1067,7 +1066,7 @@ jobs:
                               if done:
                                   pid = None
                                   exit_code = os.waitstatus_to_exitcode(status)
-                                  print(f"{phase} login_exit={exit_code}")
+                                  print(f"R0.2 login_exit={exit_code}")
                                   # The PTY can contain more than one read after the child exits.
                                   drain_until = time.monotonic() + 1
                           if pid is None:
@@ -1099,10 +1098,10 @@ jobs:
                               raise SystemExit("Incomplete terminal write. No retry.")
                           sent = True
                           tail = clean = b""  # Classify only new output after submission.
-                          print(f"{phase} totp_submitted=yes enter_submitted=yes")
+                          print("R0.2 totp_submitted=yes enter_submitted=yes")
                       else:
                           stage = "after_submission" if sent else "before_submission" if matched else "before_prompt"
-                          raise SystemExit(f"Login timed out. {phase} timeout_stage={stage}")
+                          raise SystemExit(f"Login timed out. R0.2 timeout_stage={stage}")
                       if exit_code != 0 or blocked or not eof:
                           raise SystemExit("Login failed or PTY output incomplete. No config exported.")
                   finally:
@@ -1110,7 +1109,7 @@ jobs:
                           rows, cols = termios.tcgetwinsize(fd)
                       except (OSError, termios.error):
                           rows, cols = 0, 0
-                      print(f"{phase} tty_size={cols}x{rows} terminal_output={received} prompt_category={category} prompt_matched={matched} "
+                      print(f"R0.2 tty_size={cols}x{rows} terminal_output={received} prompt_category={category} prompt_matched={matched} "
                             f"totp_submitted={sent} ansi={ansi} cursor_query={cursor} echo_off={echo_off}")
                       os.close(fd)
                       if pid is not None:
@@ -1121,29 +1120,34 @@ jobs:
                           os.waitpid(pid, 0)
 
                       label = blocked or classify(clean)
-                      print(f"{phase} response_stage={'after_submission' if sent else 'before_submission'} "
+                      print(f"R0.2 response_stage={'after_submission' if sent else 'before_submission'} "
                             f"response_category={label} pty_eof={eof} drained_data={drained_data}")
                       after_login = config_bytes()
-                      print(f"{phase} config_before={bool(before_login)} config_after={bool(after_login)} "
+                      print(f"R0.2 config_before={bool(before_login)} config_after={bool(after_login)} "
                             f"config_changed={before_login != after_login}")
                       # Diagnostic only on failure. A matching license never overrides a failed login.
                       license_exit, verified = check_license(30 if exit_code == 0 and not blocked and eof else 10)
-                      print(f"{phase} license_exit={license_exit} account_match={verified}")
+                      print(f"R0.2 license_exit={license_exit} account_match={verified}")
 
-                  print(f"{phase} login=PASS totp_configured={key is not None} totp_submitted={sent}")
                   if not verified:
                       raise SystemExit("Could not confirm account via license. No config exported.")
-                  if not after_login or not config_bytes():
-                      raise SystemExit("No config generated")
-                  with target.open("xb") as output:
-                      output.write(source.read_bytes())
-                  print(f"{phase} account verified, config exported")
-                  # Only the standalone test logs out after exporting its private copy.
-                  if phase == "R0":
-                      result = subprocess.run([cli, "logout"], stdin=subprocess.DEVNULL,
-                                              capture_output=True, timeout=10)
+                  print(f"R0.2 login=PASS totp_configured={key is not None} totp_submitted={sent}")
+                  # Export a separate file before logging out of the disposable CLI profile.
+                  try:
+                      if not after_login or not config_bytes():
+                          raise SystemExit("No config generated")
+                      with target.open("xb") as output:
+                          output.write(source.read_bytes())
+                      print("R0.2 account verified, config exported")
+                  finally:
+                      try:
+                          result = subprocess.run([cli, "logout"], stdin=subprocess.DEVNULL,
+                                                  capture_output=True, timeout=10)
+                      except subprocess.TimeoutExpired:
+                          raise SystemExit("R0.2 logout timed out") from None
+                      print(f"R0.2 logout_exit={result.returncode}")
                       if result.returncode:
-                          raise SystemExit("R0 logout failed")
+                          raise SystemExit("R0.2 logout failed")
 
           networks:
             vpn:
@@ -1183,15 +1187,29 @@ jobs:
           } </dev/null >/dev/null
           LOAD
 
-          cat > "$root/generate.py" <<'PY'
+          # Build once, before the account step receives credentials.
+          CONFIG_DIR="$root" docker compose -f "$compose_file" build generate
+
+      - name: (R0.2) Generate AdGuard VPN account configs via Compose
+        id: adguard_accounts
+        if: ${{ !cancelled() && steps.adguard_generator.outcome == 'success' }}
+        env:
+          # Default: keep the existing TOTP account. For a batch, replace these three mappings
+          # with ADGUARD_ACCOUNTS_JSON: ${{ secrets.APP_ADGUARDVPN_CLI_ACCOUNTS }}
+          # Account fields: username, password, and optional Base32 totp.
+          ACCOUNT_secret_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
+          ACCOUNT_secret_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
+          ACCOUNT_secret_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
+          ADGUARD_ACTIVE_ACCOUNT: ""  # Empty selects the first alias.
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          python3 -I -u - "$ADGUARD_ACCOUNT_ROOT" <<'PY'
           import base64, json, os, re, stat, subprocess, sys
           from pathlib import Path
 
-          phase, = sys.argv[1:]
-          if phase not in ("R0", "R0.2"):
-              raise SystemExit("Expected R0 or R0.2")
-          standalone = phase == "R0"
-          root = Path(__file__).parent
+          root = Path(sys.argv[1])
           compose = ["docker", "compose", "-f", str(root / "compose.adguard-config.yml")]
           def unique(pairs):
               obj = dict(pairs)
@@ -1202,7 +1220,7 @@ jobs:
           baseline = {name: os.environ.pop("ACCOUNT_secret_" + name.upper(), "")
                       for name in ("username", "password", "totp")}
           raw = os.environ.pop("ADGUARD_ACCOUNTS_JSON", None)
-          if standalone or raw is None:
+          if raw is None:
               accounts = {"secret": baseline}
           else:
               try:
@@ -1212,7 +1230,7 @@ jobs:
 
           if not isinstance(accounts, dict) or not accounts:
               raise SystemExit("Expected a non-empty account object")
-          active = "secret" if standalone else os.environ.get("ADGUARD_ACTIVE_ACCOUNT") or next(iter(accounts))
+          active = os.environ.get("ADGUARD_ACTIVE_ACCOUNT") or next(iter(accounts))
           if active not in accounts:
               raise SystemExit("Unknown active account")
           for alias, account in accounts.items():
@@ -1240,13 +1258,11 @@ jobs:
           os.environ["CONFIG_DIR"] = str(root)
           try:
               for alias, account in accounts.items():
-                  # A dot cannot start an account alias, so the two stages never collide.
-                  folder = root / (".r0" if standalone else alias)
+                  folder = root / alias
                   folder.mkdir(mode=0o700)
-                  print(f"{phase} generate account={alias}")
+                  print(f"R0.2 generate account={alias}")
                   env = dict(os.environ, CONFIG_DIR=str(folder), ADGUARD_ONE_ACCOUNT=json.dumps(account))
-                  subprocess.run(compose + ["run", "--rm", "-T", "--no-deps",
-                                            "-e", f"ADGUARD_STAGE={phase}", "generate"],
+                  subprocess.run(compose + ["run", "--rm", "-T", "--no-deps", "generate"],
                                  check=True, env=env)
                   info = (folder / "adguardvpn-cli.conf").lstat()
                   if (not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_uid != 0
@@ -1255,8 +1271,6 @@ jobs:
           finally:
               subprocess.run(compose + ["down", "--volumes", "--remove-orphans"], check=True, timeout=25)
 
-          if standalone:
-              sys.exit(0)
           # Publish only after the whole batch and generator cleanup succeed.
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
               print(f"ADGUARD_CONFIG={root / active / 'adguardvpn-cli.conf'}", file=out)
@@ -1264,31 +1278,14 @@ jobs:
           print(f"R0.2 generated={len(accounts)} active={active}")
           PY
 
-          # Build once, before either step receives account credentials.
-          CONFIG_DIR="$root" docker compose -f "$compose_file" build generate
-
-      - name: (R0) Prepare and log in to AdGuard VPN
-        id: adguardvpn-cli_config
-        if: ${{ !cancelled() && steps.adguard_generator.outcome == 'success' }}
-        timeout-minutes: 10
-        env:
-          ACCOUNT_secret_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
-          ACCOUNT_secret_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-          ACCOUNT_secret_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
-        run: |
-          set -euo pipefail
-          set +x
-          # Non-loopback SOCKS listeners require authentication in AdGuard CLI.
           # Generate a disposable, job-local proxy password; never reuse VPN credentials.
-          umask 077
           SOCKS_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
           echo "::add-mask::$SOCKS_PASSWORD"
           printf 'SOCKS_PASSWORD=%s\n' "$SOCKS_PASSWORD" >> "$GITHUB_ENV"
-          python3 -I -u "$ADGUARD_ACCOUNT_ROOT/generate.py" R0
 
       - name: (R0) Test AdGuard VPN standalone (60s)
         id: adguardvpn-cli_test
-        if: ${{ !cancelled() && steps.adguardvpn-cli_config.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.adguard_accounts.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           set -euo pipefail
@@ -1297,7 +1294,6 @@ jobs:
           cleanup() {
             local rc=$? cleanup_rc=0
             trap - EXIT
-            timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli logout || cleanup_rc=$?
             timeout -k 1s 15s docker stop --timeout 10 adguardvpn-cli || cleanup_rc=$?
             timeout -k 1s 15s docker rm --force --volumes adguardvpn-cli || cleanup_rc=$?
             if (( cleanup_rc != 0 )); then
@@ -1305,8 +1301,7 @@ jobs:
             fi
             exit "$(( rc != 0 ? rc : cleanup_rc ))"
           }
-          config="$ADGUARD_ACCOUNT_ROOT/.r0/adguardvpn-cli.conf"
-          test -s "$config"
+          test -s "$ADGUARD_CONFIG"
           docker run --detach \
             --name adguardvpn-cli \
             --platform linux/amd64 \
@@ -1317,7 +1312,7 @@ jobs:
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
-            --volume "$config:/tmp/adguardvpn-cli.conf:ro" \
+            --volume "$ADGUARD_CONFIG:/tmp/adguardvpn-cli.conf:ro" \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:release -euxc 'exec sleep infinity'
           trap cleanup EXIT
@@ -1326,7 +1321,7 @@ jobs:
             adguardvpn-cli --help-all
             adguardvpn-cli --version
           '
-          docker exec -i --env SOCKS_PASSWORD adguardvpn-cli /bin/sh -eu < "$ADGUARD_ACCOUNT_ROOT/load.sh"
+          docker exec -i --env SOCKS_PASSWORD adguardvpn-cli /bin/sh -eu < "$ADGUARD_INIT"
           docker exec --detach adguardvpn-cli /bin/sh -euxc '
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
             '
@@ -1414,26 +1409,9 @@ jobs:
           sudo chmod 600 "$RUNNER_TEMP/mdm.xml"
           docker rm --force --volumes warp-cli
 
-      - name: (R0.2) Generate AdGuard VPN account configs via Compose
-        id: adguard_accounts
-        if: ${{ !cancelled() && steps.ecs_ready.outcome == 'success' && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
-        env:
-          # Default: keep the existing TOTP account. For a batch, replace these three mappings
-          # with ADGUARD_ACCOUNTS_JSON: ${{ secrets.APP_ADGUARDVPN_CLI_ACCOUNTS }}
-          # Account fields: username, password, and optional Base32 totp.
-          ACCOUNT_secret_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
-          ACCOUNT_secret_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-          ACCOUNT_secret_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
-          ADGUARD_ACTIVE_ACCOUNT: ""  # Empty selects the first alias.
-        run: |
-          set -euo pipefail
-          set +x
-          umask 077
-          python3 -I -u "$ADGUARD_ACCOUNT_ROOT/generate.py" R0.2
-
       - name: (R1) Create integration containers
         id: warp-cli_and_adguardvpn-cli_r1_create
-        if: ${{ !cancelled() && steps.adguard_accounts.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 3
         run: |
@@ -1568,7 +1546,7 @@ jobs:
 
       - name: (R1.5) Docker Compose Test
         id: warp-cli_and_adguardvpn-cli_compose_test
-        if: ${{ !cancelled() && steps.adguard_accounts.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 5
         run: |
@@ -2001,7 +1979,7 @@ jobs:
 
       - name: (R2) Create integration containers
         id: warp-cli_and_adguardvpn-cli_create
-        if: ${{ !cancelled() && steps.adguard_accounts.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 3
         run: |
@@ -2535,7 +2513,7 @@ jobs:
 
       - name: (R4-B1-F1) CloudflareWARP Native Bound path diagnosis
         id: warp_adguard_dualstack_bound_test
-        if: ${{ !cancelled() && steps.adguard_accounts.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 8
         run: |
@@ -3054,7 +3032,7 @@ jobs:
 
       - name: (R3) Create isolated WARP gateway
         id: warp_gateway_create
-        if: ${{ !cancelled() && steps.adguard_accounts.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 3
         run: |
