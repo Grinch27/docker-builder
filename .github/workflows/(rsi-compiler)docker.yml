@@ -6,6 +6,11 @@ name: "(rsi-compiler)docker"
 
 'on':
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/(rsi-compiler)docker.yml'
 
 run-name: Docker RSI R1 - ${{ github.ref_name }}
 
