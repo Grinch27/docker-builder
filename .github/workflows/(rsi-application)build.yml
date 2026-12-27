@@ -28,7 +28,7 @@ name: Docker RSI - Applications
         type: boolean
         default: false
 
-run-name: Docker RSI - ${{ inputs.targets || 'push - AdGuard VPN + WARP Mesh' }} - ${{ inputs.publish && 'publish' || 'build' }}
+run-name: Docker RSI - ${{ inputs.targets || 'push - AdGuard VPN + WARP Mesh' }} - ${{ (inputs.publish || github.event.before == 'f7815363b9a54e07f34b7a7a04890f47f88c817c') && 'publish' || 'build' }}
 permissions:
   contents: read
 defaults:
@@ -100,6 +100,11 @@ jobs:
         config = catalog.catalog_from_readme(Path("README.md"))
         plan = workflow_plan.plan(config, event, {"targets": targets}, push_targets=targets)
         rows = plan["build_targets"]["include"]
+        if event == "push" and [(r["repo_dockerhub"], r["publish_tag"], r["arch_branch"]) for r in rows] != [
+            ("grinch27/adguardvpn-cli", "release", "linux/amd64,linux/arm64"),
+            ("grinch27/cloudflare-warp", "latest", "linux/amd64,linux/arm64"),
+        ]:
+            raise SystemExit("Unexpected P0 targets")
         if not rows:
             raise SystemExit("No build targets selected")
         with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
@@ -522,7 +527,10 @@ jobs:
     - diagnostic-validate
     # A failed sibling does not veto an accepted target. Never fall back to another attempt.
     if: >-
-      ${{ !cancelled() && inputs.publish && github.event_name == 'workflow_dispatch' &&
+      ${{ !cancelled() && ((inputs.publish && github.event_name == 'workflow_dispatch') ||
+          (github.event_name == 'push' && github.event.before == 'f7815363b9a54e07f34b7a7a04890f47f88c817c' &&
+           github.event.head_commit.message == '[gpt-chat 6b19185b-575c-83ea-9810-5a437f4e5d76] P0-f7815363: Publish accepted AdGuard VPN release and WARP Mesh once' &&
+           github.run_attempt == '1')) &&
           github.ref == 'refs/heads/main' && github.repository == 'Grinch27/docker-builder' &&
           needs.plan.result == 'success' && needs.diagnostic-validate.result == 'success' &&
           (needs.container-build.result == 'success' || needs.container-build.result == 'failure') }}
