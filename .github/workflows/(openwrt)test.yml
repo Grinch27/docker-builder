@@ -83,8 +83,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: (R0) Build OpenWrt image
-        id: build_openwrt_image
+      - name: (R0) Resolve latest main x86_64 Rootfs
+        id: resolve_openwrt_rootfs
         if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
         timeout-minutes: 1
         env:
@@ -174,9 +174,18 @@ jobs:
             end
           ')
           printf 'Selected OpenWrt rootfs: %s\n' "$rootfs"
+          # Metadata pagination and BuildKit export have separate one-minute budgets.
+          printf 'rootfs=%s\n' "$rootfs" >> "$GITHUB_OUTPUT"
+
+      - name: (R0) Build OpenWrt image
+        id: build_openwrt_image
+        if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' && steps.resolve_openwrt_rootfs.outcome == 'success' }}
+        timeout-minutes: 1
+        env:
+          rootfs: ${{ steps.resolve_openwrt_rootfs.outputs.rootfs }}
+        run: |
           rootfs_url=$(jq -er '.url' <<< "$rootfs")
           rootfs_digest=$(jq -er '.digest' <<< "$rootfs")
-          unset GH_TOKEN
           docker buildx build \
             --platform linux/amd64 \
             --load \
