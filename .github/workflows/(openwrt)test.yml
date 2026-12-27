@@ -4793,6 +4793,328 @@ jobs:
         run: |
           bash "$RUNNER_TEMP/openwrt-dns/run.sh" ecs_dallas
 
+      - name: (R6) Prepare isolated native OpenWrt router
+        id: procd_prepare
+        if: ${{ !cancelled() && steps.setup_recovery_files.outcome == 'success' && steps.dns_live_prepare.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          # Disposable procd router only, on a separate internal LAN. Preserve R1-R5.
+          router="$container-r6"
+          work="$RUNNER_TEMP/r6"
+          source "$RUNNER_TEMP/r4-setup_dnscrypt_config.sh"
+          source "$RUNNER_TEMP/r4-setup_recovery_files.sh"
+          prefix=${dns_ip%.*}
+          mkdir -p "$work/install/etc/init.d" "$work/install/etc/dnscrypt-proxy2" "$work/install/usr/libexec"
+          # Reuse R5's stock x86 settings. Each instance now needs its own files
+          # because all six processes share one OpenWrt filesystem.
+          python3 - "$work" "$LAN_PREFIX.53" "$dns_ip" "${instances[@]}" <<'PY'
+          from pathlib import Path
+          import sys
+          import tomllib
+
+          work = Path(sys.argv[1])
+          for name in sys.argv[4:]:
+              directory = work / "instances" / name
+              (directory / "cache").mkdir(parents=True)
+              text = (work.parent / "openwrt-dns" / f"{name}.toml").read_text()
+              text = text.replace(f"'{sys.argv[2]}:53'", f"'{sys.argv[3]}:53'")
+              text = text.replace("'/tmp/query.log'", f"'/tmp/r6-{name}.log'")
+              text = text.replace("cache_file = '/tmp/", f"cache_file = '/etc/dnscrypt-proxy2/instances/{name}/cache/")
+              cfg = tomllib.loads(text)
+              if name == "ecs" and f"{sys.argv[3]}:53" not in cfg["listen_addresses"]:
+                  raise SystemExit("Missing dedicated ECS listener")
+              print(name, cfg["listen_addresses"], cfg["bootstrap_resolvers"])
+              (directory / "dnscrypt-proxy.toml").write_text(text)
+          PY
+          compat=/usr/sbin/dnscrypt-proxy
+          setup_recovery_files
+          mv "$work/instances" "$work/install/etc/dnscrypt-proxy2/"
+          for instance in "${instances[@]}"; do
+            install -m 0755 "$work/dnscrypt-proxy_$instance" "$work/install/etc/init.d/"
+          done
+          install -m 0755 "$work/recovery-worker" "$work/install/usr/libexec/dnscrypt-chain-ready"
+          install -m 0755 "$work/recovery.init" "$work/install/etc/init.d/dnscrypt-chain-ready"
+          # Keep the hotplug hook outside the live event directory for a controlled replay.
+          install -m 0755 "$work/recovery.hotplug" "$work/install/usr/libexec/r6-iface-event"
+          docker network create --driver bridge --internal --subnet "$prefix.0/24" --gateway "$prefix.254" "$router-lan"
+          docker run --detach --platform linux/amd64 --name "$router" --cap-add NET_ADMIN \
+            --network "name=$router-lan,ip=$prefix.1,driver-opt=com.docker.network.endpoint.ifname=eth0" \
+            --network "name=$wan,driver-opt=com.docker.network.endpoint.ifname=eth1" "$image"
+          wan_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$wan\").IPAddress}}" "$router")
+          [[ $wan_ip == "$WAN_PREFIX".* ]]
+          until docker exec "$router" sh -ec '
+            test "$(cat /proc/1/comm)" = procd
+            ubus call network.interface.lan status | jsonfilter -e "@.up" | grep -qx true
+          ' 2>/dev/null; do sleep 1; done
+          docker cp "$work/install/." "$router:/"
+          docker exec -i "$router" bash -seuo pipefail -- "$prefix.1" "$dns_ip" "$wan_ip" "$WAN_GATEWAY_IP" <<'NETWORK'
+          # Free the loopback DNS ports on the next boot of this disposable container.
+          for service in dnsmasq https-dns-proxy dnscrypt-proxy; do
+            "/etc/init.d/$service" disable
+          done
+          uci set "network.lan.ipaddr=$1/24"
+          if uci -q get network.lan.netmask >/dev/null; then uci delete network.lan.netmask; fi
+          uci set network.dns_local=interface
+          uci set network.dns_local.proto=static
+          uci set network.dns_local.device=@lan
+          uci set "network.dns_local.ipaddr=$2/32"
+          uci set network.wan=interface
+          uci set network.wan.proto=static
+          uci set network.wan.device=eth1
+          uci set "network.wan.ipaddr=$3"
+          uci set network.wan.netmask=255.255.255.0
+          uci set "network.wan.gateway=$4"
+          uci set network.wan.peerdns=0
+          uci commit network
+          zone=$(uci -X show firewall | awk -F= '$1~/\.name$/ && $2=="\047lan\047" {sub(/\.name$/,"",$1);print $1}')
+          uci add_list "$zone.network=dns_local"
+          uci commit firewall
+          /etc/init.d/dnscrypt-chain-ready enable
+          /etc/init.d/dnscrypt-chain-ready enabled
+          NETWORK
+          cat > "$RUNNER_TEMP/r6-check.sh" <<'R6_CHECK'
+          # R6 functions run inside the disposable PID-1 procd container.
+          set -Eeuo pipefail
+          [[ $(cat /proc/1/comm) == procd && $(uname -m) == x86_64 && -f /.dockerenv ]]
+          declare -A address=([bootstrap_ali]="$first" [bootstrap_cisco]="$cisco"
+                              [bootstrap_quad9]="$quad9" [bootstrap_google]="$google"
+                              [ecs]="$ecs" [ecs_dallas]="$dallas")
+          diagnose() {
+            echo "R6 failure at line $1"
+            ip -4 addr show dev br-lan
+            ip -4 route
+            netstat -lnut | grep -E ':53 |:153[0-9]+ ' || true
+            ubus call service list '{"name":"dnscrypt-chain-ready"}'
+            for unit in "${instances[@]}"; do
+              ubus call service list "{\"name\":\"dnscrypt-proxy_$unit\"}"
+              if [[ -f /tmp/r6-$unit.log ]]; then tail -n 4 "/tmp/r6-$unit.log"; fi
+            done
+            logread | grep -Ei 'dnscrypt|chain-ready|respawn' | tail -n 40 || true
+          }
+          trap 'diagnose "$LINENO"' ERR
+
+          native_pid() {
+            local id=$1 service="dnscrypt-proxy_$1" pid
+            pid=$(ubus call service list "{\"name\":\"$service\"}" |
+              jsonfilter -e "@['$service'].instances['$id'].pid") || return 1
+            [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef /usr/sbin/dnscrypt-proxy ]] || return 1
+            grep -Eq '^PPid:[[:space:]]+1$' "/proc/$pid/status" || return 1
+            tr '\0' '\n' < "/proc/$pid/cmdline" | grep -Fx "$dns_root/$id/dnscrypt-proxy.toml" >/dev/null || return 1
+            printf '%s\n' "$pid"
+          }
+          answer() {
+            timeout 4 nslookup -type=A connectivity.cloudflareclient.com "$1" 2>/dev/null |
+              awk '/^Name:/ {seen=1} seen && /^Address/ {ok=1} END {exit !ok}'
+          }
+          wait_native() {
+            local id=$1 old=${2:-} limit=$((SECONDS+18)) pid
+            while (( SECONDS < limit )); do
+              if pid=$(native_pid "$id") && [[ $pid != "$old" ]] && answer "${address[$id]}"; then
+                printf 'PROCD_READY %s pid=%s old=%s endpoint=%s\n' "$id" "$pid" "${old:-none}" "${address[$id]}"
+                return 0
+              fi
+              sleep 1
+            done
+            echo "No healthy new instance for $id" >&2
+            return 1
+          }
+          declare -A saved
+          snapshot() {
+            local id
+            for id in "${instances[@]}"; do saved[$id]=$(native_pid "$id"); done
+          }
+          check_peers() {
+            local id
+            for id in "${instances[@]}"; do
+              [[ $id != "$1" ]] || continue
+              [[ $(native_pid "$id") == "${saved[$id]}" ]]
+              answer "${address[$id]}"
+              echo "UNCHANGED $id pid=${saved[$id]}"
+            done
+          }
+          worker_idle() {
+            ! /etc/init.d/dnscrypt-chain-ready running
+          }
+          # Count only fresh dns.google bootstrap answers, never ordinary test queries.
+          hits() {
+            awk -F '\t' 'NF == 8 && $4 ~ /^(A|AAAA)$/ && $5 == "PASS" && tolower($3) ~ /^dns[.]google[.]?$/ {n++}
+              END {print n+0}' "/tmp/r6-$1.log"
+          }
+          rebootstrap() {
+            local target=$1 upstream=$2 before after old
+            old=$(native_pid "$target")
+            before=$(hits "$upstream")
+            "/etc/init.d/dnscrypt-proxy_$target" restart
+            wait_native "$target" "$old"
+            after=$(hits "$upstream")
+            printf 'BOOTSTRAP %s via=%s new_answers=%d\n' "$target" "$upstream" "$((after-before))"
+            (( after > before ))
+            if [[ $target == ecs ]]; then
+              answer 127.0.0.1
+              answer ::1
+              answer "$dns_ip"
+            fi
+          }
+          R6_CHECK
+
+      - name: (R6) Boot the OpenWrt router and start Google DoH and Cisco
+        id: procd_boot
+        if: ${{ !cancelled() && steps.procd_prepare.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          # Restart this single disposable router with its persisted UCI and enabled boot hook.
+          docker restart --timeout 3 "$container-r6"
+          until docker exec "$container-r6" sh -ec '
+            test "$(cat /proc/1/comm)" = procd
+            ubus call system board >/dev/null
+          ' 2>/dev/null; do sleep 1; done
+          {
+            cat "$RUNNER_TEMP/r4-setup_dnscrypt_config.sh" "$RUNNER_TEMP/r6-check.sh" &&
+            cat <<'R6_TEST'
+          limit=$((SECONDS+38))
+          until native_pid bootstrap_cisco >/dev/null; do
+            if (( SECONDS >= limit )); then echo "Boot chain did not reach Cisco"; diagnose "$LINENO"; exit 1; fi
+            sleep 1
+          done
+          ip -4 route show default
+          ip -4 addr show dev br-lan | grep -F "inet $dns_ip/32 "
+          wait_native bootstrap_ali
+          wait_native bootstrap_cisco
+          R6_TEST
+          } | docker exec -i "$container-r6" bash -s
+
+      - name: (R6) Verify all six native services and dedicated LAN DNS
+        id: procd_ready
+        if: ${{ !cancelled() && steps.procd_boot.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          {
+            cat "$RUNNER_TEMP/r4-setup_dnscrypt_config.sh" "$RUNNER_TEMP/r6-check.sh" &&
+            cat <<'R6_TEST'
+          limit=$((SECONDS+40))
+          until logread -e 'Six DNSCrypt Proxy instances ready' | grep -F 'Six DNSCrypt Proxy instances ready' && worker_idle; do
+            if (( SECONDS >= limit )); then diagnose "$LINENO"; exit 1; fi
+            sleep 1
+          done
+          for id in "${instances[@]}"; do wait_native "$id"; done
+          for endpoint in "$first_v6" "$first_alt" 127.0.0.1 ::1 "$dns_ip"; do
+            answer "$endpoint"
+            echo "NATIVE_DNS $endpoint"
+          done
+          printf 'BOOTSTRAP initial google=%s quad9=%s\n' "$(hits bootstrap_google)" "$(hits bootstrap_quad9)"
+          R6_TEST
+          } | docker exec -i "$container-r6" bash -s
+
+          source "$RUNNER_TEMP/r4-setup_dnscrypt_config.sh"
+          docker run --rm --network "$container-r6-lan" --ip "${dns_ip%.*}.10" "$peer" \
+            nslookup -type=A connectivity.cloudflareclient.com "$dns_ip" |
+            awk '{print} /^Name:/ {seen=1} seen && /^Address/ {ok=1} END {exit !ok}'
+          echo PASS_PROCD_BOOT
+
+      - name: (R6) Observe ECS respawn without restarting peers
+        id: procd_respawn
+        if: ${{ !cancelled() && steps.procd_ready.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          {
+            cat "$RUNNER_TEMP/r4-setup_dnscrypt_config.sh" "$RUNNER_TEMP/r6-check.sh" &&
+            cat <<'R6_TEST'
+          worker_idle
+          snapshot
+          start=$SECONDS
+          # Only the named CI service is signalled. No manual start or recovery trigger.
+          ubus call service signal '{"name":"dnscrypt-proxy_ecs","instance":"ecs","signal":9}'
+          wait_native ecs "${saved[ecs]}"
+          elapsed=$((SECONDS-start))
+          worker_idle
+          check_peers ecs
+          answer 127.0.0.1
+          answer ::1
+          answer "$dns_ip"
+          echo "PASS_PROCD_RESPAWN elapsed_s=$elapsed peers=5"
+          R6_TEST
+          } | docker exec -i "$container-r6" bash -s
+
+      - name: (R6) Replay DNS interface event after stopping Dallas
+        id: procd_recovery
+        if: ${{ !cancelled() && steps.procd_ready.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          {
+            cat "$RUNNER_TEMP/r4-setup_dnscrypt_config.sh" "$RUNNER_TEMP/r6-check.sh" &&
+            cat <<'R6_TEST'
+          worker_idle
+          snapshot
+          /etc/init.d/dnscrypt-proxy_ecs_dallas stop
+          if native_pid ecs_dallas || answer "$dallas"; then echo "Dallas still active"; exit 1; fi
+          answer 127.0.0.1
+          # Dispatch only the R4 hook, without flapping a live network interface.
+          ACTION=ifup INTERFACE=dns_local /usr/libexec/r6-iface-event
+          wait_native ecs_dallas "${saved[ecs_dallas]}"
+          limit=$((SECONDS+15))
+          until worker_idle; do
+            if (( SECONDS >= limit )); then diagnose "$LINENO"; exit 1; fi
+            sleep 1
+          done
+          check_peers ecs_dallas
+          echo "PASS_PROCD_HOTPLUG peers=5"
+          R6_TEST
+          } | docker exec -i "$container-r6" bash -s
+
+      - name: (R6) Cold bootstrap ECS and Dallas with Google bootstrap offline
+        id: procd_quad9
+        if: ${{ !cancelled() && steps.procd_ready.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          {
+            cat "$RUNNER_TEMP/r4-setup_dnscrypt_config.sh" "$RUNNER_TEMP/r6-check.sh" &&
+            cat <<'R6_TEST'
+          worker_idle
+          snapshot
+          # This is a bootstrap resolver loss. The Google DoH provider remains public.
+          service=/etc/init.d/dnscrypt-proxy_bootstrap_google
+          trap '"$service" start' EXIT
+          "$service" stop
+          if native_pid bootstrap_google || answer "$google"; then echo "Google bootstrap still active"; exit 1; fi
+          answer "$ecs"
+          answer "$dallas"
+          for target in ecs ecs_dallas; do
+            rebootstrap "$target" bootstrap_quad9
+            if native_pid bootstrap_google; then echo "Unexpected Google bootstrap recovery"; exit 1; fi
+          done
+          [[ $(native_pid bootstrap_quad9) == "${saved[bootstrap_quad9]}" ]]
+          "$service" start
+          trap - EXIT
+          wait_native bootstrap_google "${saved[bootstrap_google]}"
+          echo PASS_PROCD_QUAD9_BOOTSTRAP
+          R6_TEST
+          } | docker exec -i "$container-r6" bash -s
+
+      - name: (R6) Recheck preferred bootstrap after Google returns
+        id: procd_google
+        if: ${{ !cancelled() && steps.procd_quad9.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          {
+            cat "$RUNNER_TEMP/r4-setup_dnscrypt_config.sh" "$RUNNER_TEMP/r6-check.sh" &&
+            cat <<'R6_TEST'
+          worker_idle
+          # Explicit restarts test fresh selection, not automatic failback of running processes.
+          for target in ecs ecs_dallas; do
+            rebootstrap "$target" bootstrap_google
+          done
+          for id in "${instances[@]}"; do wait_native "$id"; done
+          echo PASS_PROCD_GOOGLE_RESELECTION
+          R6_TEST
+          } | docker exec -i "$container-r6" bash -s
+
       - name: Print OpenWrt module source
         id: print_module_source
         if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
