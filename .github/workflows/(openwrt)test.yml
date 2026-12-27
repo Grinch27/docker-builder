@@ -5126,6 +5126,223 @@ jobs:
           R6_TEST
           } | docker exec -i "$container-r6" bash -s
 
+      - name: (R7) Observe six native processes before the outage
+        id: dns_watch_before
+        if: ${{ !cancelled() && steps.procd_google.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          # Bounded CI samples. Use the same read-only sampler over a full day on the target.
+          cat > "$RUNNER_TEMP/r7-observe.sh" <<'R7_OBSERVE'
+          #!/bin/sh
+          # OpenWrt R6/R7. Read-only local observation. Usage: sh observe.sh [rounds] [interval_s]
+          # Writes TSV to stdout. No changes to procd, UCI, routes or DNS policy.
+          set -u
+          rounds=${1:-1}
+          interval=${2:-60}
+          for n in "$rounds" "$interval"; do
+            case "$n" in ''|*[!0-9]*|0*) echo "Use positive whole numbers" >&2; exit 2 ;; esac
+          done
+          domain=connectivity.cloudflareclient.com
+          instances='bootstrap_ali bootstrap_cisco bootstrap_quad9 bootstrap_google ecs ecs_dallas'
+          printf 'utc\tup_s\tround\tinstance\tpid\tstart_ticks\trss_kib\tfd\tanswer\n'
+          next=$(cut -d. -f1 /proc/uptime)
+          round=1
+          result=0
+          while [ "$round" -le "$rounds" ]; do
+            for id in $instances; do
+              pid=$(ubus call service list "{\"name\":\"dnscrypt-proxy_$id\"}" |
+                jsonfilter -e "@['dnscrypt-proxy_$id'].instances['$id'].pid")
+              conf="/etc/dnscrypt-proxy2/instances/$id/dnscrypt-proxy.toml"
+              endpoint=$(awk -F"'" '/^listen_addresses = / {print $2; exit}' "$conf")
+              start=- rss=- fd=- state=DOWN
+              if [ -n "$pid" ] && [ -r "/proc/$pid/status" ] && [ -n "$endpoint" ]; then
+                start=$(awk '{print $22}' "/proc/$pid/stat")
+                rss=$(awk '$1=="VmRSS:" {print $2}' "/proc/$pid/status")
+                set -- "/proc/$pid/fd/"*
+                if [ -L "$1" ]; then fd=$#; fi
+                state=NO_ANSWER
+                if reply=$(timeout 4 nslookup -type=A "$domain" "$endpoint" 2>/dev/null) &&
+                    printf '%s\n' "$reply" | awk '/^Name:/ {seen=1} seen && /^Address/ {ok=1} END {exit !ok}'; then
+                  state=OK
+                fi
+              fi
+              if [ "$state" != OK ] || [ -z "$rss" ] || [ -z "$start" ] || [ "$fd" = - ]; then result=1; fi
+              printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" \
+                "$(cut -d. -f1 /proc/uptime)" "$round" "$id" "${pid:--}" "${start:--}" "${rss:--}" "$fd" "$state"
+            done
+            round=$((round+1))
+            if [ "$round" -le "$rounds" ]; then
+              next=$((next+interval))
+              delay=$((next-$(cut -d. -f1 /proc/uptime)))
+              if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
+            fi
+          done
+          exit "$result"
+          R7_OBSERVE
+          docker exec -i "$container-r6" sh -s -- 4 10 < "$RUNNER_TEMP/r7-observe.sh" |
+            tee "$RUNNER_TEMP/r7-before.tsv"
+
+      - name: (R7) Check uncached DNS with all test WAN egress blocked
+        id: dns_wan_outage
+        if: ${{ !cancelled() && steps.dns_watch_before.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          {
+            cat "$RUNNER_TEMP/r4-setup_dnscrypt_config.sh" "$RUNNER_TEMP/r6-check.sh" &&
+            cat <<'R7_TEST'
+          # This namespace belongs to the disposable R6 router. No host rules, link
+          # changes, interface events or service commands. Prove real drops via counters.
+          worker_idle
+          snapshot
+          ip -4 route show default | grep -F 'dev eth1'
+          if nft list table inet r7_dns >/dev/null 2>&1; then
+            echo "Unexpected existing table, refusing to change it"
+            exit 1
+          fi
+          : > /tmp/r7-pids
+          for id in "${instances[@]}"; do
+            printf '%s %s\n' "$id" "${saved[$id]}" >> /tmp/r7-pids
+            # The regular R6 checks warmed other names. Never count cached A answers
+            # as evidence that an external resolver remained reachable.
+            if grep -Fiq 'example.net' "/tmp/r6-$id.log"; then
+              echo "Outage test name was already queried at $id"
+              exit 1
+            fi
+          done
+          nft -f - <<'NFT'
+          table inet r7_dns {
+            chain wan_out {
+              type filter hook output priority -10; policy accept;
+              oifname "eth1" counter drop
+            }
+          }
+          NFT
+          trap 'nft delete table inet r7_dns' EXIT
+          trap 'exit 1' INT TERM
+          start=$SECONDS
+          for round in 1 2; do
+            pids=()
+            for id in "${instances[@]}"; do
+              (
+                rc=0
+                reply=$(timeout 4 nslookup -type=A example.net "${address[$id]}" 2>&1) || rc=$?
+                printf 'R7_OFFLINE round=%s id=%s rc=%s\n' "$round" "$id" "$rc"
+                case "$rc" in 0|1|124|143) ;; *) echo "$reply"; exit 1 ;; esac
+                if awk '/^Name:/ {seen=1} seen && /^Address/ {ok=1} END {exit !ok}' <<< "$reply"; then
+                  echo "Unexpected A answer during outage at $id: $reply"
+                  exit 1
+                fi
+              ) &
+              pids+=("$!")
+            done
+            failed=0
+            for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+            (( failed == 0 ))
+            if (( round == 1 )); then sleep 20; fi
+          done
+          stats=$(nft list chain inet r7_dns wan_out)
+          printf '%s\n' "$stats"
+          packets=$(awk '/counter packets/ {for(i=1;i<NF;i++) if($i=="packets") print $(i+1)}' <<< "$stats")
+          (( packets >= 6 ))
+          for id in "${instances[@]}"; do [[ $(native_pid "$id") == "${saved[$id]}" ]]; done
+          worker_idle
+          nft delete table inet r7_dns
+          trap - EXIT INT TERM
+          cut -d' ' -f1 /proc/uptime > /tmp/r7-restored
+          echo "PASS_R7_OUTAGE duration_s=$((SECONDS-start)) dropped_packets=$packets"
+          R7_TEST
+          } | docker exec -i "$container-r6" bash -s
+
+      - name: (R7) Verify recovery without restarting any DNS service
+        id: dns_wan_restored
+        if: ${{ !cancelled() && steps.dns_wan_outage.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          {
+            cat "$RUNNER_TEMP/r4-setup_dnscrypt_config.sh" "$RUNNER_TEMP/r6-check.sh" &&
+            cat <<'R7_TEST'
+          # No restart or interface event. Count the elapsed time to the first observed
+          # answer from each original process, including the Actions step transition.
+          worker_idle
+          restored=$(cat /tmp/r7-restored)
+          pids=()
+          while read -r id original; do
+            (
+              limit=$((SECONDS+36))
+              while (( SECONDS < limit )); do
+                [[ $(native_pid "$id") == "$original" ]] || { echo "PID changed: $id"; exit 1; }
+                if reply=$(timeout 4 nslookup -type=A example.net "${address[$id]}" 2>&1) &&
+                    awk '/^Name:/ {seen=1} seen && /^Address/ {ok=1} END {exit !ok}' <<< "$reply"; then
+                  elapsed=$(awk -v start="$restored" '{printf "%.2f", $1-start}' /proc/uptime)
+                  echo "R7_RESUMED id=$id pid=$original observed_s=$elapsed"
+                  exit 0
+                fi
+                sleep 1
+              done
+              echo "DNS still unavailable at $id: $reply"
+              exit 1
+            ) &
+            pids+=("$!")
+          done < /tmp/r7-pids
+          (( ${#pids[@]} == 6 ))
+          failed=0
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          (( failed == 0 ))
+          worker_idle
+          for endpoint in 127.0.0.1 ::1 "$dns_ip"; do answer "$endpoint"; done
+          echo PASS_R7_AUTO_RECOVERY
+          R7_TEST
+          } | docker exec -i "$container-r6" bash -s
+
+          source "$RUNNER_TEMP/r4-setup_dnscrypt_config.sh"
+          docker run --rm --network "$container-r6-lan" --ip "${dns_ip%.*}.10" "$peer" \
+            nslookup -type=A example.net "$dns_ip" |
+            awk '{print} /^Name:/ {seen=1} seen && /^Address/ {ok=1} END {exit !ok}'
+
+      - name: (R7) Check post-recovery DNS, process identity and resource usage
+        id: dns_watch_after
+        if: ${{ !cancelled() && steps.dns_wan_restored.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          docker exec -i "$container-r6" sh -s -- 5 10 < "$RUNNER_TEMP/r7-observe.sh" |
+            tee "$RUNNER_TEMP/r7-after.tsv"
+          cat > "$RUNNER_TEMP/r7-summary.awk" <<'R7_AWK'
+          # Usage: awk -f summarize.awk native.tsv
+          BEGIN { FS="\t" }
+          $1=="utc" { next }
+          NF!=9 { print "Bad observation row at line " NR; bad=1; next }
+          {
+            id=$4
+            current=$5 "/" $6
+            if (id in last && current!=last[id]) changed[id]++
+            if (!(id in last)) { start[id]=$2; first_rss[id]=$7; first_fd[id]=$8 }
+            last[id]=current
+            end[id]=$2
+            count[id]++
+            if ($9=="OK") ok[id]++
+            if ($7+0>peak[id]+0) peak[id]=$7
+            rss[id]=$7; fd[id]=$8
+            if ($8+0>fdmax[id]+0) fdmax[id]=$8
+            if ($9!="OK" || $5!~/^[0-9]+$/ || $6!~/^[0-9]+$/ || $7!~/^[0-9]+$/ || $8!~/^[0-9]+$/) bad=1
+          }
+          END {
+            n=split("bootstrap_ali bootstrap_cisco bootstrap_quad9 bootstrap_google ecs ecs_dallas", ids, " ")
+            for(i=1;i<=n;i++) {
+              id=ids[i]
+              printf "R7_SAMPLE id=%s span_s=%d answers=%d/%d pid_changes=%d rss_kib=%d/%d/%d fd=%d/%d/%d\n",
+                id,end[id]-start[id],ok[id],count[id],changed[id],first_rss[id],rss[id],peak[id],first_fd[id],fd[id],fdmax[id]
+              if (!count[id] || count[id]!=count[ids[1]] || (expected && count[id]!=expected) || changed[id]) bad=1
+            }
+            if (bad) exit 1
+          }
+          R7_AWK
+          awk -v expected=9 -f "$RUNNER_TEMP/r7-summary.awk" "$RUNNER_TEMP/r7-before.tsv" "$RUNNER_TEMP/r7-after.tsv"
+          echo PASS_R7_OBSERVATION
+
       - name: Print OpenWrt module source
         id: print_module_source
         if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
