@@ -1,0 +1,176 @@
+"""Exercise the RSI workflow's real shell with disposable files and no registry credentials.
+
+The catalog remains authoritative. These fixtures check selection, Mesh version failures
+and the release boundary. Actual multi-platform builds require a manual run on main.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+import catalog
+
+ROOT = Path(__file__).resolve().parents[2]
+FLOW = (ROOT / ".github/workflows/(rsi-application)build.yml").read_text()
+
+
+def step(title):
+    block = FLOW.split("    - name: " + title + "\n", 1)[1].split("\n    - ", 1)[0]
+    body = block.split("      run: |\n", 1)[1]
+    return textwrap.dedent(re.split(r"\n(?= {0,7}\S)", body, maxsplit=1)[0])
+
+
+def shell(script, **env):
+    return subprocess.run(["bash", "-euo", "pipefail"], cwd=ROOT, input=script,
+                          env={**os.environ, **env}, text=True, capture_output=True)
+
+
+class ApplicationTests(unittest.TestCase):
+    def test_selection(self):
+        script = step("Plan the full platform list for each target")
+        default = re.search(r"targets:.*?default: '([^']+)'", FLOW, re.S)[1]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "out"
+            for request, count, platforms in [(default, 2, 4), ("cloudflare-warp", 1, 2),
+                                              ("samba:alpine,curl", 2, 4), ("daily", 24, 42),
+                                              ("all", 30, 52)]:
+                path.write_text("")
+                result = shell(script, TARGETS=request, GITHUB_EVENT_NAME="workflow_dispatch",
+                               GITHUB_OUTPUT=str(path))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                outputs = dict(line.split("=", 1) for line in path.read_text().splitlines())
+                rows = json.loads(outputs["build_targets"])["include"]
+                self.assertEqual(len(rows), count)
+                self.assertEqual(sum(len(r["arch_branch"].split(",")) for r in rows), platforms)
+                if request == default:
+                    self.assertEqual([(r["repo_dockerhub"], r["publish_tag"]) for r in rows],
+                                     [("grinch27/adguardvpn-cli", "release"),
+                                      ("grinch27/cloudflare-warp", "latest")])
+                    self.assertEqual(rows[0]["build_arg"], "update_channel=release")
+                    for row in rows:
+                        self.assertEqual(row["arch_branch"], "linux/amd64,linux/arm64")
+            for bad in [" ", "adguardvpn-cli", "cloudflare-warp:mesh", "curl,curl:latest"]:
+                result = shell(script, TARGETS=bad, GITHUB_EVENT_NAME="workflow_dispatch",
+                               GITHUB_OUTPUT=str(path))
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_mesh_probe_checks_both_platforms(self):
+        probe = catalog.embedded_meta_from_text((ROOT / "README.md").read_text())["cloudflare-warp"]
+        script = step("Probe Meta-app on every configured platform")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "meta-app").mkdir()
+            (root / "meta-app/meta-app.sh").write_text(probe)
+            # Supply the real README probe in a temporary checkout. No network or Docker.
+            mock = """
+python3() {
+  if [[ "$1" != scripts/ci/materialize_test_hooks.py ]]; then command python3 "$@"; fi
+}
+docker() {
+  case "$1" in
+    cp) grep -Fq 'apt-cache policy cloudflare-mesh ' "$2" ;;
+    exec)
+      echo "version=${EXPECTED}"
+      if [[ "$platform" == linux/arm64 ]]; then
+        echo "version=${ARM_VERSION}"
+        return "$ARM_STATUS"
+      fi
+      ;;
+  esac
+}
+"""
+            output = root / "env"
+            for version, status, ok in [("1.2", "0", True), ("1.3", "0", False),
+                                        ("1.2", "7", False), ("unknown", "0", False)]:
+                output.write_text("")
+                result = shell(mock + script, RUNNER_TEMP=directory, PATH_app=directory,
+                               PATH_metadata=directory, GITHUB_ENV=str(output), EXPECTED="1.2",
+                               ARM_VERSION=version, ARM_STATUS=status, app_branch="cloudflare-warp",
+                               tag_repo="latest", build_arg="", base_image="ubuntu:devel",
+                               arch_branch="linux/amd64,linux/arm64")
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+                self.assertEqual(output.read_text(), "version=1.2\n" if ok else "")
+
+    def test_only_complete_targets_can_be_accepted(self):
+        script = step("Enforce complete Container acceptance")
+        ids = ["baseline", "meta-app", "buildx", "registry", "build", "test-export",
+               "free-storage", "compress", "split", "verify-outputs", "report"]
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "acceptance.json"
+            for failed in [*ids, None]:
+                steps = {key: {"conclusion": "failure" if key == failed else "success"} for key in ids}
+                result = shell(script, STEP_RESULTS=json.dumps(steps), PATH_metadata=directory,
+                               GITHUB_SHA="fixture", app_branch="cloudflare-warp", tag_repo="latest",
+                               repo_dockerhub="grinch27/cloudflare-warp", publish_tag="latest",
+                               version="1.2", arch_branch="linux/amd64,linux/arm64")
+                self.assertEqual(result.returncode == 0, failed is None, result.stderr)
+                self.assertEqual(marker.exists(), failed is None)
+            self.assertEqual(json.loads(marker.read_text())["platforms"], ["linux/amd64", "linux/arm64"])
+
+    def test_publish_requires_accepted_archive_before_login(self):
+        first, publish = FLOW.split("\n  publish-image:\n")
+        self.assertNotIn("secrets.", first)
+        self.assertIn("inputs.publish", publish)
+        self.assertIn("needs.diagnostic-validate.result == 'success'", publish)
+        self.assertIn("github.ref == 'refs/heads/main'", publish)
+        self.assertIn("default: false", first)
+        self.assertNotIn("  schedule:", first)
+        self.assertNotIn("  push:", first)
+        name = "name: container-acceptance-${{ matrix.app_branch }}-${{ matrix.tag_repo }}-a${{ github.run_attempt }}"
+        self.assertIn(name, first)
+        self.assertIn(name, publish)
+        with tempfile.TemporaryDirectory() as directory:
+            result = shell('bash scripts/ci/publish-accepted-image.sh "$RUNNER_TEMP/missing"',
+                           RUNNER_TEMP=directory, GITHUB_REF="refs/heads/main",
+                           GITHUB_REPOSITORY="Grinch27/docker-builder", app_branch="adguardvpn-cli",
+                           tag_repo="release", repo_dockerhub="grinch27/adguardvpn-cli",
+                           publish_tag="release", DOCKER_USERNAME="", DOCKER_PASSWORD="")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("no successful Container acceptance", result.stdout + result.stderr)
+
+    def test_legacy_warp_version_and_unavailable_registry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "test").mkdir()
+            script = catalog.embedded_tests_from_text((ROOT / "README.md").read_text())["cloudflare-warp"]
+            (root / "test/test.sh").write_text(script)
+            docker = root / "docker"
+            docker.write_text("""#!/bin/bash
+if [[ $1 == run ]]; then
+  echo dir_current=/tmp
+  echo version=2026.9.1
+  exit "$PROBE_STATUS"
+fi
+if [[ $4 == ghcr.io/* ]]; then
+  echo 'denied: not found' >&2
+  exit 1
+fi
+if [[ $5 == --raw ]]; then
+  printf '{"manifests":[{"platform":{"os":"linux","architecture":"amd64"},"digest":"sha256:%064d"}]}' 1
+else
+  echo '{"os":"linux","architecture":"amd64","config":{}}'
+fi
+""")
+            docker.chmod(0o755)
+            # Keep generated hooks out of the checked-out build context during tests.
+            script = """python3() {
+  if [[ "$1" != scripts/ci/materialize_test_hooks.py ]]; then command python3 "$@"; fi
+}
+source scripts/rsi/inspect-baseline.sh
+"""
+            for status in ["0", "7"]:
+                result = shell(script, PATH=f"{root}:{os.environ['PATH']}", PATH_app=directory,
+                               PATH_metadata=directory, GITHUB_REPOSITORY_OWNER="Grinch27",
+                               app_branch="cloudflare-warp", repo_dockerhub="grinch27/cloudflare-warp",
+                               publish_tag="latest", arch_branch="linux/amd64", tag_repo="latest",
+                               PROBE_STATUS=status)
+                self.assertEqual(result.returncode == 0, status == "0", result.stderr)
+                if status == "0":
+                    regs = json.loads((root / "baseline.json").read_text())["registries"]
+                    row = regs["dockerhub"]["source"]["platforms"]["linux/amd64"]
+                    self.assertEqual(row["observed_version"], "2026.9.1")
+                    self.assertEqual(regs["ghcr"]["status"], "unobservable")

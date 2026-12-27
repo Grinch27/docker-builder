@@ -1,0 +1,540 @@
+# Manual RSI builds. Keep application inputs and platform lists in the README catalog.
+# Each target exports only to the runner registry. Only the publishing job sees Docker Hub credentials.
+# The initial pair needs live amd64/arm64 acceptance. Never promote a partial platform set.
+name: Docker RSI - Applications
+
+# https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
+'on':
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'app[:tag], comma-separated targets, daily or all'
+        required: true
+        type: string
+        default: 'adguardvpn-cli:release,cloudflare-warp:latest'
+      publish:
+        description: Publish accepted targets to Docker Hub after diagnostics
+        type: boolean
+        default: false
+
+run-name: Docker RSI - ${{ inputs.targets }} - ${{ inputs.publish && 'publish' || 'build' }}
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  DEBIAN_FRONTEND: noninteractive
+  TZ: Etc/UTC
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+  GIT_TERMINAL_PROMPT: '0'
+  CONTAINER_IMAGE: ghcr.io/grinch27/rsi-compiler-docker@sha256:bc810349712b8c4861f19edc3893c15ff0b626ff807bc523b95b85a394886c5f
+
+jobs:
+  runner-image:
+    name: ubuntu-latest - runner-image
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      RUNNER_IMAGE: ${{ steps.resolve-runner-image.outputs.RUNNER_IMAGE }}
+      CONTAINER_IMAGE: ${{ env.CONTAINER_IMAGE }}
+    steps:
+    - name: Resolve runner-image
+      id: resolve-runner-image
+      uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+
+  plan:
+    name: Validate the catalog and select application targets
+    needs: runner-image
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    outputs:
+      build_targets: ${{ steps.plan.outputs.build_targets }}
+      images: ${{ steps.plan.outputs.images }}
+    steps:
+    - uses: actions/checkout@main
+      with:
+        persist-credentials: false
+    - name: Validate application inputs and archive contracts
+      run: |
+        set -euo pipefail
+        python3 scripts/ci/catalog.py validate
+        python3 scripts/ci/catalog.py summary --check
+        export PYTHONPATH="$PWD/scripts/ci:$PWD/tests/ci"
+        python3 -m unittest test_catalog test_workflow_plan test_materialize_test_hooks \
+          test_tag_layout test_aggregate_layers test_compare_image_snapshot test_verify_image_archive
+        python3 -m unittest discover -s tests/rsi
+    - name: Plan the full platform list for each target
+      id: plan
+      env:
+        TARGETS: ${{ inputs.targets }}
+      run: |
+        set -euo pipefail
+        [[ "$TARGETS" =~ [^[:space:]] ]] || { echo '::error::Specify at least one target'; exit 1; }
+        WORKFLOW_INPUTS=$(jq -cn --arg targets "$TARGETS" '{targets:$targets}')
+        export WORKFLOW_INPUTS
+        python3 scripts/ci/workflow_plan.py
+
+  # Inspect each fixed base once per run, independently of the number of selected applications.
+  diagnostic-layers:
+    name: OCI diagnostics - ${{ matrix.image_name }}
+    needs: [runner-image, plan]
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        image_name: ${{ fromJSON(needs.plan.outputs.images) }}
+    steps:
+    - uses: actions/checkout@main
+      with:
+        persist-credentials: false
+    - name: Inspect Linux layers and record amd64 and arm64 details
+      id: inspect
+      env:
+        IMAGE_NAME: ${{ matrix.image_name }}
+      run: |
+        set -euo pipefail
+        sudo apt-get -qq update
+        sudo apt-get -qq install -y skopeo jq
+        base=${IMAGE_NAME//:/-}
+        echo "base=$base" >> "$GITHUB_OUTPUT"
+        out="$RUNNER_TEMP/evidence"
+        mkdir -p "$out"
+        ref="docker://docker.io/$IMAGE_NAME"
+        skopeo inspect --retry-times 4 --raw "$ref" > "$out/index.json"
+        jq -er '.manifests[] | select(.platform.os == "linux") | .digest' \
+          "$out/index.json" > "$out/linux-digests"
+        while read -r digest; do
+          skopeo inspect --retry-times 4 --raw "docker://docker.io/${IMAGE_NAME%:*}@$digest" \
+            | jq -er '.layers[].digest' >> "$out/layers.txt"
+        done < "$out/linux-digests"
+        jq -Rn --arg image "$IMAGE_NAME" '{image_name:$image, Layers:([inputs] | unique)}' \
+          < "$out/layers.txt" > "$out/layer-$base.json"
+        for arch in amd64 arm64; do
+          bash scripts/ci/inspect-image-platform.sh "$IMAGE_NAME" "$arch"
+          mkdir -p "$out/$arch"
+          cp "$RUNNER_TEMP/diagnostics/layers.json" "$RUNNER_TEMP/diagnostics/image_${base}_${arch}.json" "$out/$arch/"
+        done
+    - uses: actions/upload-artifact@main
+      with:
+        name: layers-${{ steps.inspect.outputs.base }}-a${{ github.run_attempt }}
+        path: ${{ runner.temp }}/evidence/
+        retention-days: 1
+        if-no-files-found: error
+
+  diagnostic-validate:
+    name: Check all fixed OCI diagnostics
+    needs: [runner-image, plan, diagnostic-layers]
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    steps:
+    - uses: actions/checkout@main
+      with:
+        persist-credentials: false
+    - uses: actions/download-artifact@main
+      with:
+        pattern: layers-*-a${{ github.run_attempt }}
+        path: ${{ runner.temp }}/layers
+    - name: Verify the aggregate and each platform record
+      env:
+        IMAGES: ${{ needs.plan.outputs.images }}
+      run: |
+        set -euo pipefail
+        python3 scripts/ci/aggregate-layer-artifacts.py "$RUNNER_TEMP/layers" "$RUNNER_TEMP/summary"
+        python3 - <<'PY'
+        import json
+        import os
+        from pathlib import Path
+
+        root = Path(os.environ['RUNNER_TEMP'])
+        images = json.loads(os.environ['IMAGES'])
+        layers = json.loads((root / 'summary/base_layers.json').read_text())
+        assert set(layers) == set(images) and all(layers.values())
+        assert json.loads((root / 'summary/aggregated_layers.json').read_text())['Layers']
+        for image in images:
+            base = image.replace(':', '-')
+            for arch in ('amd64', 'arm64'):
+                path = root / 'layers' / f"layers-{base}-a{os.environ['GITHUB_RUN_ATTEMPT']}" / arch
+                record = json.loads((path / f'image_{base}_{arch}.json').read_text())
+                assert record['image'] == image and record['architecture'] == arch
+                raw = record['raw_data']
+                assert raw['Os'] == 'linux' and raw['Architecture'] == arch
+                assert raw['Layers'] and raw['Layers'] == json.loads((path / 'layers.json').read_text())
+        PY
+    - uses: actions/upload-artifact@main
+      with:
+        name: diagnostics-layer-summary-a${{ github.run_attempt }}
+        path: ${{ runner.temp }}/summary/*.json
+        retention-days: 1
+        if-no-files-found: error
+
+  container-build:
+    name: RSI build ${{ matrix.app_branch }}:${{ matrix.tag_repo }}
+    needs:
+    - runner-image
+    - plan
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.build_targets).include }}
+    container:
+      image: ${{ needs.runner-image.outputs.CONTAINER_IMAGE }}
+      options: --user=0:0
+      volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    env:
+      app_branch: ${{ matrix.app_branch }}
+      tag_repo: ${{ matrix.tag_repo }}
+      registry_local: 127.0.0.1:5000
+      PATH_self: ${{ github.workspace }}
+      PATH_app: ${{ github.workspace }}/application/${{ matrix.app_branch }}
+      PATH_output: ${{ github.workspace }}/container-artifacts/output
+      PATH_metadata: ${{ github.workspace }}/container-artifacts/metadata
+      PATH_release: ${{ github.workspace }}/container-artifacts/release.md
+      DOCKER_HOST: unix:///var/run/docker.sock
+    steps:
+    - name: Prepare the RSI client and archive tools
+      run: |
+        set -euo pipefail
+        : "${RSI_BUILDKIT_IMAGE:?RSI worker is required}"
+        docker buildx version
+        apt-get -o APT::Update::Error-Mode=any -qq update
+        apt-get -yqq install --no-install-recommends python3 jq xz-utils procps
+        apt-get clean
+    - name: Checkout exact source
+      uses: actions/checkout@main
+      with:
+        persist-credentials: false
+    - name: Load configured Target and inspect daemon storage
+      run: |
+        set -euo pipefail
+        mkdir -p "$PATH_output" "$PATH_metadata"
+        python3 scripts/ci/catalog.py env --app "$app_branch" --tag "$tag_repo" --output "$GITHUB_ENV"
+        docker version --format '{{json .}}' > "$PATH_metadata/docker-version.json"
+        docker info --format '{{json .}}' > "$PATH_metadata/docker-info.json"
+        api=$(jq -r '.Server.ApiVersion' "$PATH_metadata/docker-version.json")
+        python3 - "$api" <<'CHECK'
+        import sys
+        assert tuple(map(int, sys.argv[1].split('.'))) >= (1, 49), 'Docker API 1.49+ is required for platform-specific inspect/save'
+        CHECK
+        root=$(jq -er '.DockerRootDir | select(startswith("/"))' "$PATH_metadata/docker-info.json")
+        # Inspect the actual daemon-side filesystem; never reconfigure/restart the host daemon.
+        docker run --rm --mount "type=bind,src=$root,dst=/data,readonly" alpine:latest df -Pk /data | tee "$PATH_metadata/docker-disk.txt"
+        printf 'DockerRootDir=%s\n' "$root"
+        df -Pk "$PATH_output" | tee "$PATH_metadata/output-disk.txt"
+    - name: Enable configured emulated platforms
+      run: |
+        set -euo pipefail
+        if [[ "$arch_branch" != linux/amd64 ]]; then
+          docker run --privileged --rm tonistiigi/binfmt --install all
+        fi
+    - name: Inspect published images without login
+      id: baseline
+      run: bash scripts/rsi/inspect-baseline.sh
+    - name: Probe Meta-app on every configured platform
+      id: meta-app
+      run: |
+        set -euo pipefail
+        python3 scripts/ci/materialize_test_hooks.py --app "$app_branch" --kind meta
+        script="$PATH_app/meta-app/meta-app.sh"
+        [[ -s "$script" ]] || { echo "::error::$app_branch has no Meta-app probe; deferred application, no synthetic version"; exit 1; }
+        # The shared README originally queried the desktop package. Keep its signed APT
+        # setup and change only the package lookup in this job's temporary probe.
+        if [[ "$app_branch" == cloudflare-warp ]]; then
+          sed -e 's/apt-cache policy cloudflare-warp /apt-cache policy cloudflare-mesh /' \
+              -e 's/No cloudflare-warp APT candidate/No cloudflare-mesh APT candidate/' \
+              "$script" > "$RUNNER_TEMP/mesh-probe.sh"
+          script="$RUNNER_TEMP/mesh-probe.sh"
+          grep -Fq 'apt-cache policy cloudflare-mesh ' "$script"
+        fi
+        cleanup() { docker rm -f meta-probe >/dev/null 2>&1 || true; }
+        trap cleanup EXIT
+        printf '{"app":"%s","tag":"%s","platforms":[]}\n' "$app_branch" "$tag_repo" > "$PATH_metadata/meta-app.json"
+        IFS=',' read -ra platforms <<< "$arch_branch"
+        for platform in "${platforms[@]}"; do
+          label=${platform//\//_}
+          docker pull --platform "$platform" "$base_image"
+          docker run --name meta-probe --detach --platform "$platform" --entrypoint /bin/sh "$base_image" -c 'sleep infinity'
+          docker cp "$script" meta-probe:/tmp/meta-app.sh
+          docker exec --user 0 --workdir /tmp --env "build_arg=$build_arg" --env "build_tag=$tag_repo" \
+            meta-probe /bin/sh /tmp/meta-app.sh | tee "$PATH_metadata/$label.meta.log"
+          detected=$(awk '/^version=/{sub(/^version=/, ""); v=$0} END{print v}' "$PATH_metadata/$label.meta.log")
+          jq --arg platform "$platform" --arg version "$detected" '.platforms += [{platform:$platform,version:$version}]' "$PATH_metadata/meta-app.json" > "$PATH_metadata/meta-app.tmp"
+          mv "$PATH_metadata/meta-app.tmp" "$PATH_metadata/meta-app.json"
+          cleanup
+        done
+        python3 - <<'CHECK'
+        import json
+        import os
+        from pathlib import Path
+        rows = json.loads((Path(os.environ['PATH_metadata']) / 'meta-app.json').read_text())['platforms']
+        expected = os.environ['arch_branch'].split(',')
+        assert len(rows) == len(expected) and {r['platform'] for r in rows} == set(expected)
+        for row in rows:
+            value = row['version']
+            assert value.strip().lower() not in {'', 'unknown', 'null'} and not any(c in value for c in '\r\n\0'), row
+        if os.environ['app_branch'] in {'adguardvpn-cli', 'cloudflare-warp'}:
+            assert len({r['version'] for r in rows}) == 1, 'Upstream version differs by platform'
+        preferred = next((r for r in rows if r['platform'] == 'linux/amd64'), rows[0])
+        with open(os.environ['GITHUB_ENV'], 'a') as stream:
+            stream.write('version=' + preferred['version'] + '\n')
+        CHECK
+    - name: Configure local Buildx exporter
+      id: buildx
+      run: |
+        set -euo pipefail
+        config="$PATH_metadata/buildkitd.toml"
+        printf '[registry."127.0.0.1:5000"]\n  http = true\n  insecure = true\n' > "$config"
+        # rsi-build creates an isolated worker. The local registry needs host networking.
+        docker buildx create --name container-builder --driver docker-container \
+          --driver-opt "image=$RSI_BUILDKIT_IMAGE" --driver-opt network=host \
+          --buildkitd-config "$config" --use
+        docker buildx inspect container-builder --bootstrap
+    - name: Start daemon-facing local registry
+      id: registry
+      run: |
+        set -euo pipefail
+        docker run --name registry-local --detach --network host --env REGISTRY_HTTP_ADDR=127.0.0.1:5000 registry:latest
+        for _ in {1..30}; do
+          if docker run --rm --network host curlimages/curl:8.12.1 -fsS --connect-timeout 2 http://127.0.0.1:5000/v2/; then
+            exit 0
+          fi
+          sleep 2
+        done
+        docker logs registry-local
+        exit 1
+    - name: Build all configured platforms into local registry
+      id: build
+      env:
+        BUILDX_BUILDER: container-builder
+      working-directory: ${{ env.PATH_app }}
+      run: |
+        set -euo pipefail
+        bash "$PATH_self/scripts/ci/build-image.sh"
+    - name: Test, compare and export every configured platform
+      id: test-export
+      run: |
+        set -euo pipefail
+        python3 scripts/ci/materialize_test_hooks.py --app "$app_branch" --kind test
+        cleanup() { docker rm -f image-test >/dev/null 2>&1 || true; }
+        trap cleanup EXIT
+        printf '{"archives":[]}\n' > "$PATH_metadata/exports.json"
+        IFS=',' read -ra platforms <<< "$arch_branch"
+        for platform in "${platforms[@]}"; do
+          label=${platform//\//_}
+          ref="${registry_local}/${repo_dockerhub}:${tag_repo}"
+          evidence="$PATH_metadata/$label"
+          mkdir -p "$evidence"
+          phase=pull
+          record_failure() {
+            code=$?
+            trap - EXIT
+            if [[ "$code" != 0 ]]; then
+              jq -n --arg sha "$GITHUB_SHA" --arg app "$app_branch" --arg tag "$tag_repo" --arg platform "$platform" --arg phase "$phase" --argjson code "$code" '{sha:$sha,app:$app,tag:$tag,platform:$platform,phase:$phase,exit_code:$code}' > "$evidence/result.json"
+            fi
+            cleanup
+            exit "$code"
+          }
+          trap record_failure EXIT
+          docker pull --platform "$platform" "$ref"
+          docker image inspect --platform "$platform" "$ref" > "$evidence/image.json"
+          docker image history --platform "$platform" --no-trunc --human=false --format '{{json .}}' "$ref" | jq -s . > "$evidence/history.json"
+          phase=platform
+          python3 - "$evidence/image.json" "$platform" <<'PLATFORM'
+        import json
+        import sys
+        row = json.load(open(sys.argv[1]))[0]
+        expected = sys.argv[2].split('/')
+        assert [row['Os'], row['Architecture']] == expected[:2], 'Image platform mismatch'
+        assert len(expected) < 3 or row.get('Variant') == expected[2], 'Image variant mismatch'
+        PLATFORM
+          phase='test'
+          docker run --name image-test --detach --platform "$platform" --entrypoint /bin/sh "$ref" -c 'sleep infinity'
+          if [[ "$app_branch" == cloudflare-warp ]]; then
+            docker exec image-test dpkg-query -W -f='${Status} ${Version}\n' cloudflare-mesh \
+              | grep -Fx "install ok installed $version"
+            docker exec image-test test -x /bin/warp-svc
+          fi
+          docker cp "$PATH_app/test" image-test:/tmp/test
+          docker exec --user 0 --workdir /tmp/test image-test /bin/sh /tmp/test/test.sh | tee "$evidence/test.log"
+          cleanup
+          phase=version
+          actual_version=$(awk '/^version=/{sub(/^version=/, ""); v=$0} END{print v}' "$evidence/test.log")
+          python3 - "$actual_version" "$evidence/image.json" <<'VERSION'
+        import json
+        import os
+        import sys
+        value = sys.argv[1]
+        assert value.strip().lower() not in {'', 'unknown', 'null'} and not any(c in value for c in '\r\n\0'), 'Actual test version missing/invalid'
+        expected = os.environ['version']
+        assert value == expected, f'Actual version {value!r} differs from build metadata {expected!r}'
+        image = json.load(open(sys.argv[2]))[0]
+        label = (image.get('Config', {}).get('Labels') or {}).get('version')
+        assert label == expected, f'Image version label {label!r} differs from build metadata {expected!r}'
+        VERSION
+          phase=compare
+          jq -n --arg platform "$platform" --arg actual_version "$actual_version" --slurpfile image "$evidence/image.json" --slurpfile history "$evidence/history.json" '{platform:$platform,actual_version:$actual_version,test_result:"success",source:{image_inspect:$image[0],image_history:$history[0]}}' > "$evidence/snapshot.json"
+          python3 scripts/ci/compare_image_snapshot.py "$PATH_metadata/baseline.json" "$evidence/snapshot.json" "$platform" "$evidence/comparison.json"
+          [[ "$(jq -r '.comparison.result' "$evidence/comparison.json")" != UNKNOWN ]] || { echo '::error::OCI comparison UNKNOWN'; exit 1; }
+          phase='export'
+          # Archive names do not depend on untrusted/free-form version strings.
+          version_file=$(python3 -c 'import os,re; print(re.sub(r"[^A-Za-z0-9_.-]+", "-", os.environ["version"]))')
+          name="${app_branch}_${tag_repo}_${version_file}_${label}.tar"
+          docker tag "$ref" "${repo_dockerhub}:${tag_repo}"
+          docker image save --platform "$platform" --output "$PATH_output/$name" "${repo_dockerhub}:${tag_repo}"
+          python3 scripts/ci/verify_image_archive.py "$PATH_output/$name" "$platform"
+          digest=$(sha256sum "$PATH_output/$name" | cut -d' ' -f1)
+          jq --arg platform "$platform" --arg filename "$name" --arg sha256 "$digest" '.archives += [{platform:$platform,filename:$filename,sha256:$sha256}]' "$PATH_metadata/exports.json" > "$PATH_metadata/exports.tmp"
+          mv "$PATH_metadata/exports.tmp" "$PATH_metadata/exports.json"
+          jq -n --arg sha "$GITHUB_SHA" --arg platform "$platform" --arg app "$app_branch" --arg tag "$tag_repo" '{sha:$sha,app:$app,tag:$tag,platform:$platform,phase:"complete",exit_code:0}' > "$evidence/result.json"
+        done
+        trap cleanup EXIT
+        python3 - <<'CONSISTENCY'
+        import json
+        import os
+        from pathlib import Path
+        root = Path(os.environ['PATH_metadata'])
+        versions = [json.loads((root / p.replace('/', '_') / 'snapshot.json').read_text())['actual_version'] for p in os.environ['arch_branch'].split(',')]
+        assert len(set(versions)) == 1, 'Declared platforms produced different actual versions'
+        CONSISTENCY
+    - name: Free build storage before compression
+      id: free-storage
+      run: |
+        set -euo pipefail
+        docker buildx rm container-builder
+        docker rm -fv registry-local
+        docker image rm "${registry_local}/${repo_dockerhub}:${tag_repo}" "${repo_dockerhub}:${tag_repo}"
+        df -Pk "$PATH_output"
+    - name: Compress image archives
+      id: compress
+      uses: Grinch27/github-actions/.github/actions/compress-xz@main
+      with:
+        path_target: ${{ env.PATH_output }}
+        pattern_match: ^\./.*\.tar$
+    - name: Split large compressed archives
+      id: split
+      uses: Grinch27/github-actions/.github/actions/file-split@main
+      with:
+        path_target: ${{ env.PATH_output }}
+        pattern_match: ^\./.*\.tar\.xz$
+        split_size: 1900M
+    - name: Verify complete compressed export set
+      id: verify-outputs
+      run: |
+        set -euo pipefail
+        python3 scripts/ci/verify_image_archive.py --outputs "$PATH_output" --manifest "$PATH_metadata/exports.json" --platforms "$arch_branch" --metadata "$PATH_metadata/metadata_sum.json"
+    - name: Write offline artifact report
+      id: report
+      run: |
+        set -euo pipefail
+        {
+          printf '# %s:%s\n\n' "$app_branch" "$tag_repo"
+          printf 'Source: %s\n\nPlatforms: %s\n\n' "$GITHUB_SHA" "$arch_branch"
+          printf 'Container acceptance: local Registry, README Test, OCI comparison, platform archives and xz integrity.\n\n'
+          printf 'For split files, concatenate .partNNN in numeric order, then decompress with xz -d and load with docker load.\n\n'
+          printf 'Raw tar and uploaded-file SHA256 values: metadata/metadata_sum.json.\n'
+        } > "$PATH_release"
+        cat "$PATH_release" >> "$GITHUB_STEP_SUMMARY"
+    - name: Enforce complete Container acceptance
+      env:
+        STEP_RESULTS: ${{ toJSON(steps) }}
+      run: |
+        set -euo pipefail
+        python3 - <<'CHECK'
+        import json
+        import os
+        from pathlib import Path
+        steps = json.loads(os.environ['STEP_RESULTS'])
+        for key in ['baseline', 'meta-app', 'buildx', 'registry', 'build', 'test-export', 'free-storage', 'compress', 'split', 'verify-outputs', 'report']:
+            assert steps[key]['conclusion'] == 'success', key + ' did not succeed'
+        accepted = {key: os.environ[key] for key in ('app_branch', 'tag_repo', 'repo_dockerhub', 'publish_tag', 'version')}
+        accepted.update(sha=os.environ['GITHUB_SHA'], platforms=os.environ['arch_branch'].split(','))
+        (Path(os.environ['PATH_metadata']) / 'acceptance.json').write_text(json.dumps(accepted) + '\n')
+        print('Container acceptance: all configured platforms/build/test/compare/export/xz PASS')
+        CHECK
+    - name: Upload only the accepted target
+      uses: actions/upload-artifact@main
+      with:
+        name: container-acceptance-${{ matrix.app_branch }}-${{ matrix.tag_repo }}-a${{ github.run_attempt }}
+        path: ${{ github.workspace }}/container-artifacts/
+        compression-level: 0
+        if-no-files-found: error
+        retention-days: 1
+    - name: Save failed target diagnostics without publishing an archive
+      if: failure()
+      uses: actions/upload-artifact@main
+      with:
+        name: failed-${{ matrix.app_branch }}-${{ matrix.tag_repo }}-a${{ github.run_attempt }}
+        path: ${{ github.workspace }}/container-artifacts/metadata/
+        if-no-files-found: warn
+        retention-days: 1
+    - name: Clean only this build resources
+      if: always()
+      run: |
+        set -euo pipefail
+        docker rm -fv meta-probe image-test registry-local >/dev/null 2>&1 || true
+        docker buildx rm container-builder >/dev/null 2>&1 || true
+
+  publish-image:
+    name: Publish ${{ matrix.app_branch }}:${{ matrix.publish_tag }} to Docker Hub
+    needs:
+    - runner-image
+    - plan
+    - container-build
+    - diagnostic-validate
+    # A failed sibling does not veto an accepted target. Never fall back to another attempt.
+    if: >-
+      ${{ !cancelled() && inputs.publish && github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' && github.repository == 'Grinch27/docker-builder' &&
+          needs.plan.result == 'success' && needs.diagnostic-validate.result == 'success' &&
+          (needs.container-build.result == 'success' || needs.container-build.result == 'failure') }}
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.build_targets).include }}
+    concurrency:
+      group: dockerhub-${{ matrix.repo_dockerhub }}-${{ matrix.publish_tag }}
+      cancel-in-progress: false
+    env:
+      app_branch: ${{ matrix.app_branch }}
+      tag_repo: ${{ matrix.tag_repo }}
+      repo_dockerhub: ${{ matrix.repo_dockerhub }}
+      publish_tag: ${{ matrix.publish_tag }}
+      arch_branch: ${{ matrix.arch_branch }}
+    steps:
+    - name: Checkout accepted source
+      uses: actions/checkout@main
+      with:
+        persist-credentials: false
+    - name: Download accepted platform archives
+      uses: actions/download-artifact@main
+      with:
+        name: container-acceptance-${{ matrix.app_branch }}-${{ matrix.tag_repo }}-a${{ github.run_attempt }}
+        path: ${{ runner.temp }}/image-acceptance
+    - name: Install regctl
+      run: |
+        set -euo pipefail
+        case "$RUNNER_ARCH" in
+          X64) arch=amd64 ;;
+          ARM64) arch=arm64 ;;
+          *) echo "::error::Unsupported runner architecture $RUNNER_ARCH"; exit 1 ;;
+        esac
+        curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 \
+          -o "$RUNNER_TEMP/regctl" \
+          "https://github.com/regclient/regclient/releases/download/v0.11.7/regctl-linux-$arch"
+        chmod 0700 "$RUNNER_TEMP/regctl"
+    - name: Publish and verify release index
+      env:
+        DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+        DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+      run: |
+        set -euo pipefail
+        bash scripts/ci/publish-accepted-image.sh "$RUNNER_TEMP/image-acceptance"
