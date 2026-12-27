@@ -3960,119 +3960,219 @@ jobs:
           R4_TEST
           } | docker exec -i "$container" bash -s
 
-      - name: (R4) Render and parse Quad9 DNSCrypt settings (CONFIG_ONLY)
-        id: setup_quad9_config
+      - name: (R4) Render and verify six DNSCrypt Proxy instances (CONFIG_ONLY)
+        id: setup_dnscrypt_config
         if: ${{ !cancelled() && steps.create_integration_containers.outcome == 'success' && steps.prepare_config_helpers_2.outcome == 'success' }}
         timeout-minutes: 1
         shell: bash --noprofile --norc -euo pipefail {0}
         run: |
-          cat > "$RUNNER_TEMP/r4-setup_quad9_config.sh" <<'R4_FUNCTIONS'
-          _dnscrypt_render_quad9() {
-              [[ $# == 5 ]] || return 2
-              local out=$1 listen_v4=$2 listen_v6=$3 bootstrap=$4 cache_file=$5
-              # 测试入口传入 IPv4/IPv6 临时监听；正式调用传入主地址/IPv6 和动态 LAN .53。
-              local dns_ip=${_DNSCRYPT_QUAD9_LAN_LISTEN:-}
-              local addr_list="'${listen_v4}', '${listen_v6}'"
-              [[ -z "$dns_ip" ]] || addr_list+=", '${dns_ip}:53'"
-              cat > "$out" <<__SETUP_DNSCRYPT_TOML__
-          server_names = [
-            'quad9-dnscrypt-ip4-nofilter-ecs-pri',
-            'quad9-dnscrypt-ip4-nofilter-ecs-alt',
-            'quad9-dnscrypt-ip6-nofilter-ecs-pri',
-            'quad9-dnscrypt-ip6-nofilter-ecs-alt',
-          ]
-          listen_addresses = [${addr_list}]
-          max_clients = 1024
+          cat > "$RUNNER_TEMP/r4-setup_dnscrypt_config.sh" <<'R4_FUNCTIONS'
+          # R4 only. Mirror (dnscrypt-proxy)test.yml R3, preserving OpenWrt's
+          # Quad9 compatibility binary, DNSSEC, synthetic ECS ranges and disabled UI.
+          # bootstrap_ali is the historical service ID for Stage 1 Google DoH.
+          instances=(bootstrap_ali bootstrap_cisco bootstrap_quad9 bootstrap_google ecs ecs_dallas)
+          first=127.53.1.1
+          first_alt=127.0.0.151
+          first_v6='[::1]:15311'
+          cisco=127.0.0.1:15321
+          quad9=127.0.0.1:15331
+          google=127.0.0.1:15332
+          ecs=127.0.0.1:15341
+          dallas=127.0.0.1:15342
+          dns_ip=192.168.0.53
+          compat=/usr/libexec/dnscrypt-proxy-quad9_261013011548
+          dns_root=/etc/dnscrypt-proxy2/instances
+
+          render_dnscrypt_configs() {
+              local instance dir names listeners bootstrap encrypted doh
+              for instance in "${instances[@]}"; do
+                  dir="$work/instances/$instance"
+                  mkdir -p "$dir/cache"
+                  names="'google-doh'"
+                  encrypted=false
+                  doh=true
+                  case "$instance" in
+                      bootstrap_ali)
+                          # The temporary Chrony helper uses IPv4 127.0.0.1:15311.
+                          listeners="'$first:53', '$first_v6', '$first_alt:53'"
+                          bootstrap="'8.8.8.8:53', '[2001:4860:4860::8888]:53', '8.8.4.4:53', '[2001:4860:4860::8844]:53'" ;;
+                      bootstrap_cisco)
+                          names="'cisco'"
+                          encrypted=true
+                          doh=false
+                          listeners="'$cisco'"
+                          bootstrap="'$first:53'" ;;
+                      bootstrap_quad9)
+                          names="'quad9-dnscrypt-ip4-nofilter-ecs-pri', 'quad9-dnscrypt-ip4-nofilter-ecs-alt', 'quad9-dnscrypt-ip6-nofilter-ecs-pri', 'quad9-dnscrypt-ip6-nofilter-ecs-alt'"
+                          encrypted=true
+                          doh=false
+                          listeners="'$quad9'"
+                          bootstrap="'$cisco'" ;;
+                      bootstrap_google)
+                          listeners="'$google'"
+                          bootstrap="'$cisco'" ;;
+                      ecs|ecs_dallas)
+                          bootstrap="'$google', '$quad9'"
+                          if [[ $instance == ecs ]]; then
+                              listeners="'$ecs', '127.0.0.1:53', '[::1]:53', '$dns_ip:53'"
+                          else
+                              listeners="'$dallas'"
+                          fi ;;
+                      *) return 2 ;;
+                  esac
+                  {
+                      cat <<TOML
+          server_names = [$names]
+          listen_addresses = [$listeners]
+          bootstrap_resolvers = [$bootstrap]
+          ignore_system_dns = true
+          netprobe_timeout = -1
           ipv4_servers = true
-          ipv6_servers = true
-          dnscrypt_servers = true
-          doh_servers = false
+          dnscrypt_servers = $encrypted
+          doh_servers = $doh
           odoh_servers = false
-          require_dnssec = true
           require_nolog = false
           require_nofilter = false
-          disabled_server_names = []
           force_tcp = false
           http3 = false
-          http3_probe = false
-          timeout = 5000
-          dnscrypt_tcp_padding_limit = 320
+          block_ipv6 = false
+          use_syslog = false
+          TOML
+                      if [[ $instance == bootstrap_ali || $instance == bootstrap_quad9 ]]; then
+                          cat <<'TOML'
+          max_clients = 1024
+          ipv6_servers = true
           keepalive = 30
+          http3_probe = false
           edns_client_subnet = ['192.0.2.0/24', '2001:db8:1::/56']
           tls_disable_session_tickets = true
           dnscrypt_ephemeral_keys = false
-          bootstrap_resolvers = [${bootstrap}]
-          ignore_system_dns = true
-          netprobe_timeout = -1
-          netprobe_address = '1.1.1.1:443'
-          block_ipv6 = false
           block_unqualified = false
           block_undelegated = true
           reject_ttl = 600
           cache = true
           cache_size = 8192
-          cache_min_ttl = 60
           cache_max_ttl = 86400
-          cache_neg_min_ttl = 60
           cache_neg_max_ttl = 86400
           log_level = 6
-          log_file = ""
-          use_syslog = false
-          [sources]
-            [sources.quad9-resolvers]
-              urls = [
-                'https://raw.githubusercontent.com/Quad9DNS/dnscrypt-settings/main/dnscrypt/quad9-resolvers.md',
-              ]
-              minisign_key = "RWTp2E4t64BrL651lEiDLNon+DqzPG4jhZ97pfdNkcq1VDdocLKvl5FW"
-              cache_file = "${cache_file}"
-              refresh_delay = 72
-              prefix = "quad9-"
-          [monitoring_ui]
-          enabled = false
-          enable_query_log = false
-          __SETUP_DNSCRYPT_TOML__
-          }
-
-          # Render only. The ARM64 compatibility build is not executable on this runner.
-          render_quad9_config() {
-              _DNSCRYPT_QUAD9_LAN_LISTEN=192.168.0.53 _dnscrypt_render_quad9 "$work/quad9.toml" \
-                  127.53.3.1:53 '[::1]:15331' "'127.53.2.1:53', '[::1]:15321'" \
-                  /etc/dnscrypt-proxy2/instances/quad9/cache/quad9-resolvers.md
-              grep -Fxq 'dnscrypt_tcp_padding_limit = 320' "$work/quad9.toml"
+          TOML
+                      else
+                          printf '%s\n' 'max_clients = 128' 'ipv6_servers = false' 'cache = false' 'log_level = 2'
+                      fi
+                      if [[ $instance == bootstrap_quad9 ]]; then
+                          cat <<'TOML'
+          require_dnssec = true
+          timeout = 5000
+          dnscrypt_tcp_padding_limit = 320
+          cache_min_ttl = 60
+          cache_neg_min_ttl = 60
+          TOML
+                      else
+                          printf '%s\n' 'require_dnssec = false' 'timeout = 10000'
+                      fi
+                      if [[ $instance == bootstrap_ali ]]; then
+                          printf '%s\n' 'cache_min_ttl = 10800' 'cache_neg_min_ttl = 10800'
+                      fi
+                      printf '%s\n' '[monitoring_ui]' 'enabled = false' 'enable_query_log = false'
+                      case "$instance" in
+                          bootstrap_cisco)
+                              cat <<TOML
+          [sources.public-resolvers]
+          urls = ['https://raw.githubusercontent.com/DNSCrypt/dnscrypt-resolvers/master/v3/public-resolvers.md', 'https://download.dnscrypt.info/dnscrypt-resolvers/v3/public-resolvers.md']
+          minisign_key = 'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3'
+          cache_file = '$dns_root/$instance/cache/public-resolvers.md'
+          refresh_delay = 72
+          prefix = ''
+          TOML
+                              ;;
+                          bootstrap_quad9)
+                              cat <<TOML
+          [sources.quad9-resolvers]
+          urls = ['https://raw.githubusercontent.com/Quad9DNS/dnscrypt-settings/main/dnscrypt/quad9-resolvers.md', 'https://quad9.net/dnscrypt/quad9-resolvers.md']
+          minisign_key = 'RWTp2E4t64BrL651lEiDLNon+DqzPG4jhZ97pfdNkcq1VDdocLKvl5FW'
+          cache_file = '$dns_root/$instance/cache/quad9-resolvers.md'
+          refresh_delay = 72
+          prefix = 'quad9-'
+          TOML
+                              ;;
+                          *)
+                              # dns.google /dns-query, as in the Docker Compose reference.
+                              cat <<'TOML'
+          [static.google-doh]
+          stamp = 'sdns://AgAAAAAAAAAAAAAKZG5zLmdvb2dsZQovZG5zLXF1ZXJ5'
+          TOML
+                              ;;
+                      esac
+                  } > "$dir/dnscrypt-proxy.toml"
+              done
           }
           R4_FUNCTIONS
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" \
-                "$RUNNER_TEMP/r4-setup_quad9_config.sh" &&
+                "$RUNNER_TEMP/r4-setup_dnscrypt_config.sh" &&
             cat <<'R4_TEST'
           require_container
           fixture
-          render_quad9_config
-          cat "$work/quad9.toml"
+          render_dnscrypt_configs
+          for instance in "${instances[@]}"; do
+              printf '## instance %s\n' "$instance"
+              cat "$work/instances/$instance/dnscrypt-proxy.toml"
+          done
           R4_TEST
-          } | docker exec -i "$container" bash -s > "$RUNNER_TEMP/r4-quad9.toml"
-          python3 - "$RUNNER_TEMP/r4-quad9.toml" <<'TOML_CHECK'
+          } | docker exec -i "$container" bash -s > "$RUNNER_TEMP/r4-dnscrypt.toml.txt"
+          python3 - "$RUNNER_TEMP/r4-dnscrypt.toml.txt" <<'TOML_CHECK'
           import sys
           import tomllib
+          from pathlib import Path
 
-          with open(sys.argv[1], "rb") as source:
-              cfg = tomllib.load(source)
+          # Compare the rendered TOML with the independent Docker Builder deployment contract.
+          first = "127.53.1.1:53"
+          cisco = "127.0.0.1:15321"
+          quad9 = "127.0.0.1:15331"
+          google = "127.0.0.1:15332"
+          upstream = ["8.8.8.8:53", "[2001:4860:4860::8888]:53", "8.8.4.4:53", "[2001:4860:4860::8844]:53"]
           expected = {
-              "listen_addresses": ["127.53.3.1:53", "[::1]:15331", "192.168.0.53:53"],
-              "bootstrap_resolvers": ["127.53.2.1:53", "[::1]:15321"],
-              "server_names": [f"quad9-dnscrypt-ip{ip}-nofilter-ecs-{tier}"
-                               for ip in (4, 6) for tier in ("pri", "alt")],
-              "dnscrypt_tcp_padding_limit": 320,
-              "require_dnssec": True,
-              "ignore_system_dns": True,
-              "monitoring_ui": {"enabled": False, "enable_query_log": False},
+              "bootstrap_ali": ([first, "[::1]:15311", "127.0.0.151:53"], upstream),
+              "bootstrap_cisco": ([cisco], [first]),
+              "bootstrap_quad9": ([quad9], [cisco]),
+              "bootstrap_google": ([google], [cisco]),
+              "ecs": (["127.0.0.1:15341", "127.0.0.1:53", "[::1]:53", "192.168.0.53:53"], [google, quad9]),
+              "ecs_dallas": (["127.0.0.1:15342"], [google, quad9]),
           }
-          for key, value in expected.items():
-              if cfg[key] != value:
-                  raise SystemExit(f"Unexpected Quad9 setting: {key}")
-          if not cfg["sources"]["quad9-resolvers"]["minisign_key"]:
-              raise SystemExit("Missing Quad9 signature key")
-          print("PASS_CONFIG_ONLY setup_quad9_config", cfg["listen_addresses"])
+          seen = set()
+          configs = Path(sys.argv[1]).read_text().split("## instance ")
+          if configs[0].strip() or len(configs) != len(expected) + 1:
+              raise SystemExit("Expected exactly six DNSCrypt configurations")
+          for name, block in zip(expected, configs[1:]):
+              label, contents = block.split("\n", 1)
+              cfg = tomllib.loads(contents)
+              listeners, bootstrap = expected[name]
+              if label != name or cfg["listen_addresses"] != listeners or cfg["bootstrap_resolvers"] != bootstrap:
+                  raise SystemExit(f"Unexpected listener or bootstrap chain for {name}")
+              if seen.intersection(listeners) or (seen and not seen.issuperset(bootstrap)):
+                  raise SystemExit(f"Duplicate listener or unresolved upstream for {name}")
+              seen.update(listeners)
+              encrypted = name in ("bootstrap_cisco", "bootstrap_quad9")
+              if (not cfg["ignore_system_dns"] or cfg["dnscrypt_servers"] != encrypted
+                      or cfg["doh_servers"] == encrypted or cfg["monitoring_ui"]["enabled"]):
+                  raise SystemExit(f"Unexpected DNS protocol or fallback for {name}")
+              if encrypted:
+                  key = "quad9-resolvers" if name == "bootstrap_quad9" else "public-resolvers"
+                  source = cfg["sources"][key]
+                  if not source["minisign_key"] or not source["cache_file"].endswith(f"/{name}/cache/{key}.md"):
+                      raise SystemExit(f"Missing resolver source or isolated cache for {name}")
+                  if name == "bootstrap_quad9":
+                      names = [f"quad9-dnscrypt-ip{ip}-nofilter-ecs-{tier}"
+                               for ip in (4, 6) for tier in ("pri", "alt")]
+                      if cfg["server_names"] != names or cfg["dnscrypt_tcp_padding_limit"] != 320 or not cfg["require_dnssec"]:
+                          raise SystemExit("OpenWrt Quad9 compatibility settings changed")
+                  elif cfg["server_names"] != ["cisco"]:
+                      raise SystemExit("Unexpected Cisco upstream")
+              elif (cfg["server_names"] != ["google-doh"] or
+                    cfg["static"]["google-doh"]["stamp"] != "sdns://AgAAAAAAAAAAAAAKZG5zLmdvb2dsZQovZG5zLXF1ZXJ5"):
+                  raise SystemExit(f"Expected Google DoH for {name}")
+              print(name, listeners, "via", bootstrap)
+          print("PASS_CONFIG_ONLY setup_dnscrypt_config 6/6")
           TOML_CHECK
 
       - name: (R4) Bind Wi-Fi profile and derive NAS ID from WAN (CONFIG_ONLY)
@@ -4149,7 +4249,7 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/r4-setup_apply_lan.sh" <<'R4_FUNCTIONS'
           setup_apply_lan() {
-              local TARGET=192.168.0.1 DNS_IP=192.168.0.53 section value
+              local TARGET=192.168.0.1 DNS_IP=$dns_ip section value
               fu set network.lan.ipaddr="$TARGET/24"
               _uci_optional delete network.lan.netmask
               fu set network.dns_local=interface
@@ -4175,16 +4275,20 @@ jobs:
               _uci_optional delete dhcp.lan.dhcp_option
               fu add_list dhcp.lan.dhcp_option="6,$TARGET"
               fu delete dhcp.localdns.server
-              for value in '/*.ntsc.ac.cn/127.53.1.1' '/*.nim.ac.cn/127.53.1.1' \
-                  '/*.ntsc.ac.cn/223.5.5.5' '/*.nim.ac.cn/223.5.5.5' '/*.opendns.com/127.53.1.1#53' \
-                  '/*.quad9.net/127.53.2.1#53' '/openwrt.org/127.53.2.1#53' '/*github.com/127.53.2.1#53' \
-                  '/*.hkjc.com/127.53.2.1#53' '/*.cloudflareaccess.com/127.53.2.1#53' '127.53.1.1#53'; do
+              # Keep the setup.sh split rules. The default goes to ECS, never Dallas.
+              local cisco_dns=${cisco/:/#} ecs_dns=${ecs/:/#}
+              for value in "/*.ntsc.ac.cn/$first" "/*.nim.ac.cn/$first" \
+                  '/*.ntsc.ac.cn/223.5.5.5' '/*.nim.ac.cn/223.5.5.5' "/*.opendns.com/$first#53" \
+                  "/*.quad9.net/$cisco_dns" "/openwrt.org/$cisco_dns" "/*github.com/$cisco_dns" \
+                  "/*.hkjc.com/$cisco_dns" "/*.cloudflareaccess.com/$cisco_dns" "$ecs_dns"; do
                   fu add_list "dhcp.localdns.server=$value"
               done
               for value in listen_address addsubnet; do
                   _uci_optional delete "dhcp.localdns.$value"
               done
-              for value in 127.0.0.1 ::1 "$TARGET"; do fu add_list "dhcp.localdns.listen_address=$value"; done
+              # Reserve both loopbacks and the dedicated /32 for ECS. DHCP still advertises the router.
+              _uci_optional delete dhcp.localdns.interface
+              fu add_list "dhcp.localdns.listen_address=$TARGET"
               # Synthetic LAN addresses only. Never take addresses from the live WAN.
               for value in fd00:1::1/64 fe80::1/64; do
                   fu add_list "dhcp.localdns.listen_address=${value%/*}"
@@ -4199,15 +4303,16 @@ jobs:
               [[ $(fu get dhcp.lan.start) == 100 && $(fu get dhcp.lan.limit) == 150 && $(fu get dhcp.lan.leasetime) == 24h ]]
               [[ $(fu get network.wan.dns) == 127.0.0.1 && $(fu get network.wan6.dns) == ::1 ]]
               [[ $(fu get network.wan.proto) == dhcp && $(fu get network.wan6.proto) == dhcpv6 ]]
-              [[ $(fu get dhcp.localdns.listen_address) == '127.0.0.1 ::1 192.168.0.1 fd00:1::1 fe80::1' ]]
+              [[ $(fu get dhcp.localdns.listen_address) == '192.168.0.1 fd00:1::1 fe80::1' ]]
               [[ -z $(_uci_read_optional dhcp.localdns.addsubnet) && $(fu get dhcp.localdns.nonwildcard) == 1 ]]
               local -a routes
               read -r -a routes <<< "$(fu get dhcp.localdns.server)"
-              [[ ${#routes[@]} == 11 && ${routes[5]} == '/*.quad9.net/127.53.2.1#53' && ${routes[10]} == '127.53.1.1#53' ]]
+              [[ ${#routes[@]} == 11 && ${routes[5]} == "/*.quad9.net/$cisco_dns" && ${routes[10]} == "$ecs_dns" ]]
           }
           R4_FUNCTIONS
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" \
+                "$RUNNER_TEMP/r4-setup_dnscrypt_config.sh" \
                 "$RUNNER_TEMP/r4-setup_all_preflight.sh" \
                 "$RUNNER_TEMP/r4-setup_apply_lan.sh" &&
             cat <<'R4_TEST'
@@ -4225,7 +4330,7 @@ jobs:
           R4_TEST
           } | docker exec -i "$container" bash -s
 
-      - name: (R4) Check Quad9 init, boot, hotplug and upgrade templates (CONFIG_ONLY)
+      - name: (R4) Check six procd services, recovery and upgrade templates (CONFIG_ONLY)
         id: setup_recovery_files
         if: ${{ !cancelled() && steps.create_integration_containers.outcome == 'success' && steps.prepare_config_helpers_2.outcome == 'success' }}
         timeout-minutes: 1
@@ -4233,77 +4338,109 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/r4-setup_recovery_files.sh" <<'R4_FUNCTIONS'
           setup_recovery_files() {
-              # Syntax and ownership boundaries only. No generated service is started.
-              cat > "$work/quad9.init" <<'QUAD9_INIT'
+              # The six procd definitions and the worker are rendered, never installed.
+              local instance prog file value
+              for instance in "${instances[@]}"; do
+                  test -s "$work/instances/$instance/dnscrypt-proxy.toml"
+                  prog=/usr/sbin/dnscrypt-proxy
+                  if [[ $instance == bootstrap_quad9 ]]; then prog=$compat; fi
+                  file="$work/dnscrypt-proxy_$instance"
+                  {
+                      cat <<INIT
           #!/bin/sh /etc/rc.common
-          # dns-multi-owned-v1；待确认：长期/大问题；风险：填充范围减少；验证：认证不变及实机冷查询。
-          # 歧义：只替代Quad9运行服务，原始二进制/init保留；后续研究/优化：上游兼容支持。
           START=22
           STOP=85
           USE_PROCD=1
-          PROG=/usr/libexec/dnscrypt-proxy-quad9_261013011548
-          CONF=/etc/dnscrypt-proxy2/dnscrypt-proxy.toml
+          PROG=$prog
+          CONF=$dns_root/$instance/dnscrypt-proxy.toml
+          INSTANCE=$instance
+          INIT
+                      cat <<'INIT'
+          # Boot is coordinated by dnscrypt-chain-ready after upstream readiness.
+          boot() { :; }
           start_service() {
               [ -x "$PROG" ] && [ -r "$CONF" ] || exit 1
               timeout 20 "$PROG" -check -config "$CONF" >/dev/null 2>&1 || exit 1
-              procd_open_instance quad9
+              procd_open_instance "$INSTANCE"
               procd_set_param command "$PROG" -config "$CONF"
               procd_set_param file "$CONF"
               procd_set_param respawn 3600 5 5
               procd_set_param env GOMEMLIMIT=64MiB
-              procd_set_param stdout 0
-              procd_set_param stderr 0
               procd_close_instance
           }
-          QUAD9_INIT
-              cat > "$work/recovery-worker" <<'WORKER'
+          INIT
+                  } > "$file"
+                  sh -n "$file"
+                  grep -Fxq "CONF=$dns_root/$instance/dnscrypt-proxy.toml" "$file"
+              done
+              grep -Fxq "PROG=$compat" "$work/dnscrypt-proxy_bootstrap_quad9"
+              {
+                  cat <<ENDPOINTS
           #!/bin/sh
-          # dns-multi-owned-v1；待确认：长期/WAN时延；歧义：DNS缓存成功不证明公网连通。
-          # 后续研究/优化：实际恢复时间；风险：只恢复缺失的服务，最多180秒，查询/日志有界。
-          # 验证：WAN晚到、LAN .53晚到、独立故障、不重启已健康服务，不禁用TLS/签名。
-          # 当前DoH helper入口127.0.0.1:15311；Ali/Cisco/Quad9分别占用127.53.1/2/3.1:53。
+          first=$first
+          first_alt=$first_alt
+          first_v6='$first_v6'
+          cisco=$cisco
+          quad9=$quad9
+          google=$google
+          ecs=$ecs
+          dallas=$dallas
+          expected_ip=$dns_ip
+          ENDPOINTS
+                  cat <<'WORKER'
           deadline=$(( $(cut -d. -f1 /proc/uptime) + 180 ))
-          last_ali=0
-          last_cisco=0
-          last_quad9=0
+          last_first=-20 last_cisco=-20 last_quad9=-20 last_google=-20 last_ecs=-20 last_dallas=-20
           dns_ok() {
               timeout 5 nslookup -type=A example.org "$1" 2>/dev/null |
-                awk '/^Name:/ {seen=1} seen && /^Address/ {ok=1} END {exit !ok}'
+                  awk '/^Name:/ {seen=1} seen && /^Address/ {ok=1} END {exit !ok}'
+          }
+          # Return a per-instance restart time in last. Only retry a failed service.
+          check_service() {
+              service=$1
+              last=$2
+              shift 2
+              for address; do
+                  if ! dns_ok "$address"; then
+                      if [ $((now-last)) -ge 20 ]; then
+                          timeout 25 "/etc/init.d/dnscrypt-proxy_$service" restart
+                          last=$now
+                      fi
+                      return 1
+                  fi
+              done
+              return 0
           }
           while [ "$(cut -d. -f1 /proc/uptime)" -lt "$deadline" ]; do
               now=$(cut -d. -f1 /proc/uptime)
               if ! { ip -4 route show default; ip -6 route show default; } | grep -q '^default'; then sleep 3; continue; fi
-              if ! dns_ok 127.0.0.1:15311; then sleep 3; continue; fi
-              if ! dns_ok 127.53.1.1; then
-                  if [ $((now-last_ali)) -ge 20 ]; then
-                      /etc/init.d/dnscrypt-proxy_bootstrap_ali restart
-                      last_ali=$now
-                  fi
-                  sleep 3; continue
+              if ! check_service bootstrap_ali "$last_first" "$first" "$first_v6" "$first_alt"; then
+                  last_first=$last; sleep 3; continue
               fi
-              if ! dns_ok 127.53.2.1; then
-                  if [ $((now-last_cisco)) -ge 20 ]; then
-                      /etc/init.d/dnscrypt-proxy_bootstrap_cisco restart
-                      last_cisco=$now
-                  fi
-                  sleep 3; continue
+              if ! check_service bootstrap_cisco "$last_cisco" "$cisco"; then
+                  last_cisco=$last; sleep 3; continue
               fi
+              ready=1
+              check_service bootstrap_quad9 "$last_quad9" "$quad9" || { last_quad9=$last; ready=0; }
+              check_service bootstrap_google "$last_google" "$google" || { last_google=$last; ready=0; }
+              if [ "$ready" != 1 ]; then sleep 3; continue; fi
+              # Dallas has its own port and never takes over the ECS system listeners.
               dns_ip=$(uci -q get network.dns_local.ipaddr)
-              dns_ip=${dns_ip%/32}
-              if ! ip -4 addr show dev br-lan | grep -Fq "inet $dns_ip/32"; then sleep 3; continue; fi
-              if ! dns_ok 127.53.3.1 || ! dns_ok "$dns_ip"; then
-                  if [ $((now-last_quad9)) -ge 20 ]; then
-                      /etc/init.d/dnscrypt-proxy_quad9 restart
-                      last_quad9=$now
-                  fi
-                  sleep 3; continue
+              if [ "$dns_ip" = "$expected_ip/32" ] && ip -4 addr show dev br-lan | grep -Fq "inet $dns_ip "; then
+                  check_service ecs "$last_ecs" "$ecs" 127.0.0.1 ::1 "$expected_ip" || { last_ecs=$last; ready=0; }
+              else
+                  ready=0
               fi
-              logger -t dnscrypt-chain-ready 'DoH helper + Ali/Cisco/Quad9 DNS ready'
-              exit 0
+              check_service ecs_dallas "$last_dallas" "$dallas" || { last_dallas=$last; ready=0; }
+              if [ "$ready" = 1 ]; then
+                  logger -t dnscrypt-chain-ready 'Six DNSCrypt Proxy instances ready'
+                  exit 0
+              fi
+              sleep 3
           done
           logger -t dnscrypt-chain-ready 'readiness deadline exceeded; next interface event retries'
           exit 1
           WORKER
+              } > "$work/recovery-worker"
               cat > "$work/recovery.init" <<'RECOVERY'
           #!/bin/sh /etc/rc.common
           # dns-multi-owned-v1；待确认：事件频率；后续研究/优化：恢复时延。
@@ -4349,37 +4486,37 @@ jobs:
           sleep 3
           /etc/init.d/firewall reload
           /etc/init.d/dnsmasq restart
-          /etc/init.d/dnscrypt-proxy_quad9 restart
           /etc/init.d/dnscrypt-chain-ready trigger --force
           SWITCH
 
-              local file value
-              for file in quad9.init recovery-worker recovery.init recovery.hotplug switch.sh; do
+              for file in recovery-worker recovery.init recovery.hotplug switch.sh; do
                   test -s "$work/$file"
                   sh -n "$work/$file"
               done
-              grep -Fq 'GOMEMLIMIT=64MiB' "$work/quad9.init"
               grep -Fq 'ifup:dns_local' "$work/recovery.hotplug"
               grep -Fq 'flock 9' "$work/recovery.init"
-              grep -Fq 'dns_ok 127.53.3.1' "$work/recovery-worker"
-              grep -Fq 'dns_ok "$dns_ip"' "$work/recovery-worker"
               grep -Fq 'dnscrypt-chain-ready trigger --force' "$work/switch.sh"
               touch "$work/sysupgrade.conf"
-              for value in /etc/dnscrypt-proxy2/ /etc/init.d/dnscrypt-proxy_bootstrap_ali \
-                      /etc/init.d/dnscrypt-proxy_bootstrap_cisco /etc/init.d/dnscrypt-chain-ready \
-                      /usr/libexec/dnscrypt-chain-ready /etc/hotplug.d/iface/95-dnscrypt-chain \
-                      /usr/libexec/dnscrypt-proxy-quad9_261013011548 /etc/init.d/dnscrypt-proxy_quad9; do
+              for value in /etc/dnscrypt-proxy2/ /etc/init.d/dnscrypt-chain-ready \
+                      /usr/libexec/dnscrypt-chain-ready /etc/hotplug.d/iface/95-dnscrypt-chain "$compat"; do
                   grep -Fxq "$value" "$work/sysupgrade.conf" || printf '%s\n' "$value" >> "$work/sysupgrade.conf"
               done
-              [[ $(wc -l < "$work/sysupgrade.conf") -eq 8 ]]
+              for instance in "${instances[@]}"; do
+                  grep -Fq "check_service $instance " "$work/recovery-worker"
+                  value="/etc/init.d/dnscrypt-proxy_$instance"
+                  grep -Fxq "$value" "$work/sysupgrade.conf" || printf '%s\n' "$value" >> "$work/sysupgrade.conf"
+              done
+              [[ $(wc -l < "$work/sysupgrade.conf") -eq 11 ]]
           }
           R4_FUNCTIONS
           {
             cat "$RUNNER_TEMP/openwrt-config-common.sh" \
+                "$RUNNER_TEMP/r4-setup_dnscrypt_config.sh" \
                 "$RUNNER_TEMP/r4-setup_recovery_files.sh" &&
             cat <<'R4_TEST'
           require_container
           fixture
+          render_dnscrypt_configs
           setup_recovery_files
           setup_recovery_files
           cat "$work/sysupgrade.conf"
@@ -4399,7 +4536,7 @@ jobs:
                 "$RUNNER_TEMP/r4-setup_all_wifi_input.sh" \
                 "$RUNNER_TEMP/r4-setup_all_preflight.sh" \
                 "$RUNNER_TEMP/r4-setup_prepare_chrony.sh" \
-                "$RUNNER_TEMP/r4-setup_quad9_config.sh" \
+                "$RUNNER_TEMP/r4-setup_dnscrypt_config.sh" \
                 "$RUNNER_TEMP/r4-setup_wifi_ap.sh" \
                 "$RUNNER_TEMP/r4-setup_recovery_files.sh" \
                 "$RUNNER_TEMP/r4-setup_apply_lan.sh" &&
@@ -4414,13 +4551,18 @@ jobs:
           setup_all_wifi_input "$work/profile"
           check_initial_config "$SETUP_WIFI_RADIO" "$SETUP_WIFI_IFACE"
           prepare_time_sources
-          render_quad9_config
+          render_dnscrypt_configs
           setup_wifi_ap
           setup_recovery_files
           setup_apply_lan
           [[ $(fu get chrony.dns_multi_ntsc.prefer) == 1 && $(fu get wireless.wifinet0.mode) == ap ]]
           [[ $(fu get dhcp.localdns.noresolv) == 1 && $(fu get network.wan.peerdns) == 0 && $(fu get network.wan6.peerdns) == 0 ]]
-          [[ $(uci get network.lan.ipaddr) == "$before" && ! -e /etc/init.d/dnscrypt-proxy_quad9 ]]
+          [[ $(uci get network.lan.ipaddr) == "$before" ]]
+          [[ $(fu get network.dns_local.ipaddr) == "$dns_ip/32" ]]
+          grep -Fq "'$dns_ip:53'" "$work/instances/ecs/dnscrypt-proxy.toml"
+          for instance in bootstrap_quad9 bootstrap_google ecs ecs_dallas; do
+              [[ ! -e /etc/init.d/dnscrypt-proxy_$instance ]]
+          done
           # A fresh, unused Wi-Fi name must still be rejected after the LAN migration.
           if check_initial_config radio0 unused_ap; then exit 1; fi
           show_products
