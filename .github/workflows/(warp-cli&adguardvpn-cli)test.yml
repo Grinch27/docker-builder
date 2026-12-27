@@ -1545,7 +1545,7 @@ jobs:
           fi
           exit "$trace_rc"
 
-      - name: (R1.5) Autonomous Compose (WARP ON, HTTP/2, CloudflareWARP)
+      - name: (R1.5) Autonomous Compose (WARP ON, QUIC, CloudflareWARP)
         id: warp-cli_and_adguardvpn-cli_compose_test
         if: ${{ !cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
         continue-on-error: true
@@ -1553,7 +1553,7 @@ jobs:
         run: |
           set -euo pipefail
           # WARP MDM still uses the F6 secret. Mount the generated AdGuard file directly.
-          # Round 2: keep one up and three service commands. Only the services control startup.
+          # Round 3: keep one up and three service commands. Only the services control startup.
           test -n "${SOCKS_PASSWORD:?Missing job-local SOCKS password}"
           test -s "$RUNNER_TEMP/mdm.xml"
           test -s "$ADGUARD_CONFIG"
@@ -1566,7 +1566,7 @@ jobs:
           compose_file="$RUNNER_TEMP/warp-adguardvpn-r15.yml"
           cat > "$compose_file" <<'COMPOSE'
           # ==================== R1.5 代理配置 ====================
-          # WARP 连接并创建接口后，AdGuard 在共享网络命名空间内使用 HTTP/2，绑定 CloudflareWARP。
+          # WARP 连接并创建接口后，AdGuard 在共享网络命名空间内使用 QUIC，绑定 CloudflareWARP。
           # 127.0.0.1:14664 直连 AdGuard SOCKS5，127.0.0.1:1080 经 3proxy 转发。
           # 3proxy 使用网桥网关上的 ECS 解析目标域名，父代理为 10.53.0.2:14664。
           # 账号配置只读挂载，运行参数在各服务的 command 中设置。
@@ -1715,7 +1715,7 @@ jobs:
                     adguardvpn-cli config set-change-system-dns off
                     adguardvpn-cli config set-crash-reporting off
                     adguardvpn-cli config set-telemetry off
-                    adguardvpn-cli config set-protocol http2
+                    adguardvpn-cli config set-protocol quic
                     adguardvpn-cli config set-bound-if-override CloudflareWARP
 
                     # 日志与通知
@@ -1724,7 +1724,7 @@ jobs:
                     adguardvpn-cli config set-show-notifications off
                   } </dev/null >/dev/null
 
-                  echo "R1.5 AdGuard starting HTTP/2 bound to CloudflareWARP"
+                  echo "R1.5 AdGuard starting QUIC bound to CloudflareWARP"
                   exec adguardvpn-cli connect --location "$$ADGUARD_LOCATION" --no-fork --verbose
 
             # ========== Group 3 / 3proxy · ECS 解析及 SOCKS5 转发 ==========
@@ -1879,20 +1879,23 @@ jobs:
           # Read back the running settings without logging the rest of the account configuration.
           if ! timeout -k 1s 8s docker compose -f "$compose_file" exec -T adguardvpn_cli adguardvpn-cli config show 2>&1 |
             awk '
-              /^[[:space:]]*Protocol: http2[[:space:]]*$/ {protocol=1}
+              /^[[:space:]]*Protocol: quic[[:space:]]*$/ {protocol=1}
               /^[[:space:]]*Outbound interface override: CloudflareWARP[[:space:]]*$/ {bound=1}
               END {exit !(protocol && bound)}'; then
-            echo '::error::R1.5 could not verify HTTP/2 and CloudflareWARP binding'
+            echo '::error::R1.5 could not verify QUIC and CloudflareWARP binding'
             exit 1
           fi
-          echo 'R1.5 AdGuard HTTP/2 binding=CloudflareWARP PASS'
+          echo 'R1.5 AdGuard QUIC binding=CloudflareWARP PASS'
           # The public trace observes the AdGuard exit. Check WARP separately in its namespace.
           verify_http() {
             awk '/^warp=/ {print}
                  /http=[0-9][0-9][0-9] tls=/ {print; ok=($0 ~ /http=200 tls=0( |$)/)}
                  END {exit !ok}'
           }
+          # Match Docker's UTC timestamps. Reuse the three existing probes without extra requests.
+          probe_time() { date -u +%FT%T.%NZ; }
           trace_rc=0
+          host_start="$(probe_time)"
           curl --disable --fail --silent --show-error \
             --proxy socks5h://127.0.0.1:14664 --noproxy '' \
             --proxy-user "runner:$SOCKS_PASSWORD" \
@@ -1920,6 +1923,7 @@ jobs:
                 test "$code" = 287082
                 printf "R1.5 public TOTP stdin handoff=PASS\n"
               '
+            curl_start="$(probe_time)"
             printf 'proxy-user = "runner:%s"\n' "$SOCKS_PASSWORD" |
               docker compose -f "$compose_file" run --rm -T --no-deps curl \
                 --disable --config - --fail --silent --show-error \
@@ -1939,6 +1943,7 @@ jobs:
           }
           before="$(count_proxy_queries)"
           proxy_rc=0
+          proxy_start="$(probe_time)"
           curl --disable --fail --silent --show-error \
             --proxy socks5h://127.0.0.1:1080 --noproxy '' \
             --connect-timeout 5 --max-time 20 \
@@ -1962,7 +1967,32 @@ jobs:
             if (( proxy_rc == 0 )); then proxy_rc=1; fi
           fi
           if (( trace_rc == 0 && proxy_rc == 0 )); then
-            echo 'R1.5 autonomous startup WARP=ON HTTP/2 business=PASS (cleanup pending)'
+            # As in R4-B1, correlate the successful SOCKS tunnel with its upstream close.
+            # A configured QUIC preference or a background handshake alone is insufficient.
+            timeout -k 1s 10s docker logs --timestamps adguardvpn-cli-r15 2>&1 | python3 -c '
+          import re, sys
+          logs = [line.partition(" ") for line in sys.stdin]
+          passed = 0
+          for label, start, end in zip(("host", "curl", "3proxy"), sys.argv[1:-1], sys.argv[2:], strict=True):
+              window = "".join(msg for ts, _, msg in logs if start <= ts < end)
+              remote = re.findall(r"TUNNEL upstream_handler: \[\d+\] \[L:\d+-R:(\d+)\] Successfully made tunnel \(endpoint upstream\)", window)
+              result = "INCONCLUSIVE"
+              if len(remote) == 1 and re.search(r"SOCKS5_LISTENER socks5_listener_complete_connect_request:.*Connection succeeded", window):
+                  closes = set(re.findall(r"(H[23])_UPSTREAM close_tcp_connection: \[(\d+)\] \[R:" + remote[0] + r"\] Closing", window))
+                  if any(proto == "H2" for proto, _ in closes):
+                      result = "H2"
+                  elif len(closes) == 1:
+                      _, upstream = next(iter(closes))
+                      handshake = f"H3_UPSTREAM on_handshake_completed: [{upstream}] Handshake completed"
+                      connect = f"H3_UPSTREAM send_connect_request: [{upstream}] CONNECT * HTTP/3.0"
+                      if connect in window and any(handshake in msg for ts, _, msg in logs if ts < end):
+                          result = "H3"
+                          passed += 1
+              print(f"R1.5 {label} upstream={result}")
+          if passed != 3:
+              sys.exit(f"::error::R1.5 QUIC evidence H3={passed}/3")
+          ' "$host_start" "$curl_start" "$proxy_start" "$(probe_time)"
+            echo 'R1.5 autonomous startup WARP=ON QUIC business=PASS H3=3/3 (cleanup pending)'
           fi
           exit "$(( trace_rc != 0 ? trace_rc : proxy_rc ))"
 
