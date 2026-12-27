@@ -1,7 +1,7 @@
 """Exercise the RSI workflow's real shell with disposable files and no registry credentials.
 
 The catalog remains authoritative. These fixtures check selection, Mesh version failures
-and the release boundary. Actual multi-platform builds require a manual run on main.
+and the release boundary. Live acceptance requires a main push or manual run.
 """
 import json
 import os
@@ -32,7 +32,7 @@ def shell(script, **env):
 class ApplicationTests(unittest.TestCase):
     def test_selection(self):
         script = step("Plan the full platform list for each target")
-        default = re.search(r"targets:.*?default: '([^']+)'", FLOW, re.S)[1]
+        default = re.search(r"default: &initial_targets '([^']+)'", FLOW)[1]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "out"
             for request, count, platforms in [(default, 2, 4), ("cloudflare-warp", 1, 2),
@@ -57,6 +57,27 @@ class ApplicationTests(unittest.TestCase):
                 result = shell(script, TARGETS=bad, GITHUB_EVENT_NAME="workflow_dispatch",
                                GITHUB_OUTPUT=str(path))
                 self.assertNotEqual(result.returncode, 0)
+
+    def test_push_builds_only_initial_pair_and_cannot_publish(self):
+        trigger = FLOW.split("'on':", 1)[1].split("  workflow_dispatch:", 1)[0]
+        self.assertIn("  push:\n    branches: [main]", trigger)
+        self.assertIn("'.github/workflows/(rsi-application)build.yml'", trigger)
+        self.assertIn("github.event_name == 'push'", FLOW.split("  plan:\n", 1)[0])
+        self.assertIn("PUSH_TARGETS: *initial_targets", FLOW)
+        self.assertIn("inputs.publish && github.event_name == 'workflow_dispatch'",
+                      FLOW.split("\n  publish-image:\n", 1)[1])
+        default = re.search(r"default: &initial_targets '([^']+)'", FLOW)[1]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            result = shell(step("Plan the full platform list for each target"),
+                           GITHUB_EVENT_NAME="push", GITHUB_OUTPUT=str(output),
+                           PUSH_TARGETS=default, TARGETS="all")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+            rows = json.loads(values["build_targets"])["include"]
+            self.assertEqual([(r["app_branch"], r["build_tag"]) for r in rows],
+                             [("adguardvpn-cli", "release"), ("cloudflare-warp", "latest")])
+            self.assertTrue(all(r["arch_branch"] == "linux/amd64,linux/arm64" for r in rows))
 
     def test_mesh_probe_checks_both_platforms(self):
         probe = catalog.embedded_meta_from_text((ROOT / "README.md").read_text())["cloudflare-warp"]
@@ -119,7 +140,7 @@ docker() {
         self.assertIn("github.ref == 'refs/heads/main'", publish)
         self.assertIn("default: false", first)
         self.assertNotIn("  schedule:", first)
-        self.assertNotIn("  push:", first)
+        self.assertIn("github.event_name == 'workflow_dispatch'", publish)
         name = "name: container-acceptance-${{ matrix.app_branch }}-${{ matrix.tag_repo }}-a${{ github.run_attempt }}"
         self.assertIn(name, first)
         self.assertIn(name, publish)

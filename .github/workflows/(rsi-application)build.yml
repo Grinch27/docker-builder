@@ -1,23 +1,34 @@
-# Manual RSI builds. Keep application inputs and platform lists in the README catalog.
+# Push validates the initial pair. Manual builds can select any README targets.
 # Each target exports only to the runner registry. Only the publishing job sees Docker Hub credentials.
 # The initial pair needs live amd64/arm64 acceptance. Never promote a partial platform set.
 name: Docker RSI - Applications
 
 # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
 'on':
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/(rsi-application)build.yml'
+      - 'scripts/rsi/**'
+      - 'tests/rsi/**'
+      - 'scripts/ci/**'
+      - 'README.md'
+      - 'application/adguardvpn-cli/release.Dockerfile'
+      - 'application/adguardvpn-cli/.dockerignore'
+      - 'application/cloudflare-warp/**'
   workflow_dispatch:
     inputs:
       targets:
         description: 'app[:tag], comma-separated targets, daily or all'
         required: true
         type: string
-        default: 'adguardvpn-cli:release,cloudflare-warp:latest'
+        default: &initial_targets 'adguardvpn-cli:release,cloudflare-warp:latest'
       publish:
         description: Publish accepted targets to Docker Hub after diagnostics
         type: boolean
         default: false
 
-run-name: Docker RSI - ${{ inputs.targets }} - ${{ inputs.publish && 'publish' || 'build' }}
+run-name: Docker RSI - ${{ inputs.targets || 'push - AdGuard VPN + WARP Mesh' }} - ${{ inputs.publish && 'publish' || 'build' }}
 permissions:
   contents: read
 defaults:
@@ -34,7 +45,9 @@ env:
 jobs:
   runner-image:
     name: ubuntu-latest - runner-image
-    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    if: >-
+      github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     outputs:
       RUNNER_IMAGE: ${{ steps.resolve-runner-image.outputs.RUNNER_IMAGE }}
@@ -68,12 +81,33 @@ jobs:
       id: plan
       env:
         TARGETS: ${{ inputs.targets }}
+        PUSH_TARGETS: *initial_targets
       run: |
-        set -euo pipefail
-        [[ "$TARGETS" =~ [^[:space:]] ]] || { echo '::error::Specify at least one target'; exit 1; }
-        WORKFLOW_INPUTS=$(jq -cn --arg targets "$TARGETS" '{targets:$targets}')
-        export WORKFLOW_INPUTS
-        python3 scripts/ci/workflow_plan.py
+        # Use the shared selector without the retired workflow's push-to-daily rules.
+        PYTHONPATH=scripts/ci python3 - <<'PY'
+        import json
+        import os
+        from pathlib import Path
+        import catalog
+        import workflow_plan
+
+        event = os.environ["GITHUB_EVENT_NAME"]
+        if event not in ("push", "workflow_dispatch"):
+            raise SystemExit("Unsupported event")
+        targets = os.environ["PUSH_TARGETS" if event == "push" else "TARGETS"]
+        if not targets.strip():
+            raise SystemExit("Specify at least one target")
+        config = catalog.catalog_from_readme(Path("README.md"))
+        plan = workflow_plan.plan(config, event, {"targets": targets}, push_targets=targets)
+        rows = plan["build_targets"]["include"]
+        if not rows:
+            raise SystemExit("No build targets selected")
+        with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
+            for key in ("build_targets", "images"):
+                print(key + "=" + json.dumps(plan[key], separators=(",", ":")), file=stream)
+        for row in rows:
+            print(f"{row['app_branch']}:{row['build_tag']} -> {row['arch_branch']}")
+        PY
 
   # Inspect each fixed base once per run, independently of the number of selected applications.
   diagnostic-layers:
