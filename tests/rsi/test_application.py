@@ -153,6 +153,42 @@ docker() {
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("no successful Container acceptance", result.stdout + result.stderr)
 
+    def test_publish_imports_only_intact_tar_bytes(self):
+        from test_verify_image_archive import ImageArchiveTests
+        from verify_image_archive import verify_outputs
+
+        for split in (False, True):
+            with self.subTest(split=split), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                output, manifest = ImageArchiveTests().exported(directory, split)
+                data = verify_outputs(output, manifest, "linux/amd64")
+                metadata = root / "metadata"
+                metadata.mkdir()
+                target = dict(app_branch="adguardvpn-cli", tag_repo="release",
+                              repo_dockerhub="grinch27/adguardvpn-cli", publish_tag="release")
+                accepted = dict(target, sha="fixture", platforms=["linux/amd64"], version="1.0")
+                (metadata / "acceptance.json").write_text(json.dumps(accepted))
+                (metadata / "metadata_sum.json").write_text(json.dumps(data))
+                # Stop at import. No registry access or real credentials.
+                stub = root / "regctl"
+                stub.write_text("""#!/bin/bash
+set -eu
+echo called >> "$RUNNER_TEMP/calls"
+[[ $1 == image && $2 == import ]]
+cmp "$4" "$RUNNER_TEMP/image.tar"
+exit 42
+""")
+                stub.chmod(0o700)
+                env = dict(target, RUNNER_TEMP=directory, GITHUB_REF="refs/heads/main",
+                           GITHUB_REPOSITORY="Grinch27/docker-builder", GITHUB_SHA="fixture",
+                           arch_branch="linux/amd64", DOCKER_USERNAME="dummy", DOCKER_PASSWORD="dummy")
+                command = 'bash scripts/ci/publish-accepted-image.sh "$RUNNER_TEMP"'
+                result = shell(command, **env)
+                self.assertEqual(result.returncode, 42, result.stderr)
+                (output / data["files"][-1]["filename"]).write_bytes(b"corrupt")
+                self.assertNotEqual(shell(command, **env).returncode, 0)
+                self.assertEqual((root / "calls").read_text().splitlines(), ["called"])
+
     def test_legacy_warp_version_and_unavailable_registry(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
