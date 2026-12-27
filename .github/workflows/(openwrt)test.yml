@@ -488,7 +488,9 @@ jobs:
           chmod +x /tmp/ci-dhcp.sh
           ip -4 addr flush dev eth0
           # Observe both directions on the disposable client without promiscuous mode.
-          python -u - udhcpc -n -q -t 5 -T 2 -i eth0 -s /tmp/ci-dhcp.sh <<'DHCP_TRACE'
+          # The first Discover seen on br-lan can be the fifth sent. Leave two
+          # more intervals for address probing within the same client transaction.
+          python -u - udhcpc -n -q -t 7 -T 2 -i eth0 -s /tmp/ci-dhcp.sh <<'DHCP_TRACE'
           import socket
           import struct
           import subprocess
