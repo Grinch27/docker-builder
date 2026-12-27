@@ -3734,6 +3734,700 @@ jobs:
           OPENWRT_MODULE
           } | docker exec -i "$container" bash -s -- --container network_interface_unmanaged
 
+      # Grinch27/openwrt-settings openwrt/setup.sh @ 1463e4d, blob 38b490db.
+      # Exercise the one-shot EA0326GMP configuration on private UCI fixtures.
+      # Never execute a downloaded script, change live addresses or load ARM binaries.
+      - name: (R4) Validate setup Wi-Fi profile (CONFIG_ONLY)
+        id: setup_all_wifi_input
+        if: ${{ !cancelled() && steps.create_integration_containers.outcome == 'success' && steps.prepare_config_helpers_2.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          cat > "$RUNNER_TEMP/r4-setup_all_wifi_input.sh" <<'R4_FUNCTIONS'
+          setup_all_wifi_input() {
+              local file=${1:-} line
+              SETUP_WIFI_SSID=''
+              SETUP_WIFI_PSK=''
+              SETUP_WIFI_RADIO=radio0
+              SETUP_WIFI_IFACE=wifinet0
+              if [[ -n "$file" ]]; then
+                  [[ -f "$file" && ! -L "$file" && -r "$file" ]] || {
+                      printf 'ERROR: Wi-Fi 配置文件不可读取或不是普通文件。\n' >&2; return 2;
+                  }
+                  # OpenWrt BusyBox may omit stat. Check numeric owner and the exact mode.
+                  local mode links uid rest
+                  read -r mode links uid rest < <(LC_ALL=C ls -ldn "$file") || return 1
+                  [[ $uid == 0 && ( $mode == -rw------- || $mode == -r-------- ) ]] || return 2
+                  while IFS= read -r line || [[ -n "$line" ]]; do
+                      case "$line" in
+                          ''|\#*) ;;
+                          WIFI_SSID=*) SETUP_WIFI_SSID=${line#WIFI_SSID=} ;;
+                          WIFI_PSK=*) SETUP_WIFI_PSK=${line#WIFI_PSK=} ;;
+                          WIFI_RADIO=*) SETUP_WIFI_RADIO=${line#WIFI_RADIO=} ;;
+                          WIFI_IFACE=*) SETUP_WIFI_IFACE=${line#WIFI_IFACE=} ;;
+                          *) printf 'ERROR: Wi-Fi 配置文件包含未知字段。\n' >&2; return 2 ;;
+                      esac
+                  done < "$file"
+              else
+                  return 2  # No interactive credentials in CI.
+              fi
+              local LC_ALL=C
+              [[ ${#SETUP_WIFI_SSID} -ge 1 && ${#SETUP_WIFI_SSID} -le 32 &&
+                 ${#SETUP_WIFI_PSK} -ge 8 && ${#SETUP_WIFI_PSK} -le 63 ]] || {
+                  printf 'ERROR: SSID 必须为 1–32 字节，WPA2 密码为 8–63 字节。\n' >&2; return 2;
+              }
+              [[ "$SETUP_WIFI_RADIO" =~ ^[a-zA-Z0-9_]+$ && "$SETUP_WIFI_IFACE" =~ ^[a-zA-Z0-9_]+$ ]] || return 2
+              # 与原 network_wireless_ap/_PARAMS_args 接受的 UCI 模板输入保持一致。
+              case "$SETUP_WIFI_SSID$SETUP_WIFI_PSK" in *$'\n'*|*$'\r'*|*'|'*|*'"'*|*"'"*|*'\'* )
+                  printf 'ERROR: 当前历史 Wi-Fi 模板不支持引号、竖线、反斜线或换行符。\n' >&2; return 2 ;;
+              esac
+          }
+
+          ci_profile() {
+              printf -v ci_psk '%04x' "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"
+              printf 'WIFI_SSID=lab=main\nWIFI_PSK=%s\n' "$ci_psk" > "$work/profile"
+              chmod 600 "$work/profile"
+          }
+          R4_FUNCTIONS
+          {
+            cat "$RUNNER_TEMP/openwrt-config-common.sh" \
+                "$RUNNER_TEMP/r4-setup_all_wifi_input.sh" &&
+            cat <<'R4_TEST'
+          require_container
+          fixture
+          ci_profile
+          setup_all_wifi_input "$work/profile"
+          [[ $SETUP_WIFI_SSID == lab=main && $SETUP_WIFI_PSK == "$ci_psk" ]]
+          [[ $SETUP_WIFI_RADIO == radio0 && $SETUP_WIFI_IFACE == wifinet0 ]]
+          printf 'WIFI_RADIO=radio1\nWIFI_IFACE=lab_ap' >> "$work/profile"
+          chmod 400 "$work/profile"
+          setup_all_wifi_input "$work/profile"
+          [[ $SETUP_WIFI_RADIO == radio1 && $SETUP_WIFI_IFACE == lab_ap ]]
+          reject_profile() {
+              local rc=0
+              setup_all_wifi_input "$1" 2>/dev/null || rc=$?
+              [[ $rc == 2 ]]
+          }
+          ln -s "$work/profile" "$work/link"
+          reject_profile "$work/link"
+          chmod 644 "$work/profile"
+          reject_profile "$work/profile"
+          chmod 600 "$work/profile"
+          for invalid in 'WIFI_PSK=short' 'WIFI_SSID=' 'WIFI_SSID=123456789012345678901234567890123' \
+                         'WIFI_IFACE=bad.name' 'WIFI_RADIO=bad-name' 'UNKNOWN=value' 'WIFI_SSID=a|b'; do
+              ci_profile
+              printf '%s\n' "$invalid" >> "$work/profile"
+              reject_profile "$work/profile"
+          done
+          ci_profile
+          printf 'WIFI_SSID=$HOME\n' >> "$work/profile"
+          setup_all_wifi_input "$work/profile"
+          [[ $SETUP_WIFI_SSID == '$HOME' ]]
+          echo 'PASS_CONFIG_ONLY setup_all_wifi_input'
+          R4_TEST
+          } | docker exec -i "$container" bash -s
+
+      - name: (R4) Check first-boot and hardware guards (CONFIG_ONLY)
+        id: setup_all_preflight
+        if: ${{ !cancelled() && steps.create_integration_containers.outcome == 'success' && steps.prepare_config_helpers_2.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          cat > "$RUNNER_TEMP/r4-setup_all_preflight.sh" <<'R4_FUNCTIONS'
+          # Keep the physical-device guard separate from the portable configuration checks.
+          setup_all_preflight() {
+              [[ $EUID == 0 && $(uname -m) == aarch64 ]] || return 1
+              [[ -r /etc/openwrt_release && -r /tmp/sysinfo/board_name && $(cat /tmp/sysinfo/board_name) == nokia,ea0326gmp ]]
+          }
+
+          setup_fixture() {
+              local LAN_ROUTER_IP=192.168.1.1
+              public_dns_fixture
+              fixture_wireless
+              fu set network.wan.device=eth1
+              fu set network.lan.netmask=255.255.255.0
+              fu commit network
+              new_config chrony
+              fu set chrony.dhcp_ntp_server=dhcp_ntp_server
+              fu set chrony.existing=server
+              fu set chrony.existing.hostname=preserve.example.test
+              fu commit chrony
+          }
+
+          check_initial_config() {
+              local radio=$1 iface=$2 pkg pending
+              for pkg in network wireless dhcp firewall chrony; do
+                  pending=$(fu changes "$pkg") || return 1
+                  [[ -z $pending ]] || return 1
+              done
+              [[ $(fu get network.lan.device) == br-lan && $(fu get network.lan.proto) == static ]] || return 1
+              case $(fu get network.lan.ipaddr) in 192.168.1.1|192.168.1.1/24) ;; *) return 1 ;; esac
+              [[ $(fu get "wireless.$radio") == wifi-device ]] || return 1
+              [[ -z $(_uci_read_optional "wireless.$iface") && -z $(_uci_read_optional dhcp.dns_local) ]] || return 1
+              [[ $(_uci_sections dhcp dnsmasq) == localdns && $(fu get firewall.lan.name) == lan ]] || return 1
+              SETUP_WAN_DEVICE=$(fu get network.wan.device) || return 1
+              [[ $SETUP_WAN_DEVICE =~ ^[a-zA-Z0-9_.:-]{1,15}$ ]] || return 1
+              ip link show dev "$SETUP_WAN_DEVICE" >/dev/null
+          }
+          R4_FUNCTIONS
+          {
+            cat "$RUNNER_TEMP/openwrt-config-common.sh" \
+                "$RUNNER_TEMP/r4-setup_all_preflight.sh" &&
+            cat <<'R4_TEST'
+          require_container
+          fixture
+          setup_fixture
+          rc=0
+          setup_all_preflight || rc=$?
+          [[ $rc == 1 && $(uname -m) == x86_64 ]]
+          echo 'ARM64 installation rejected as expected on x86_64'
+          check_initial_config radio0 wifinet0
+          if check_initial_config radio0 default_radio0; then exit 1; fi
+          if check_initial_config missing_radio wifinet0 2>/dev/null; then exit 1; fi
+          fu set network.lan.ipaddr=192.168.0.1/24
+          if check_initial_config radio0 wifinet0; then exit 1; fi
+          fu commit network
+          if check_initial_config radio0 wifinet0; then exit 1; fi
+          echo 'PASS_CONFIG_ONLY setup_all_preflight'
+          R4_TEST
+          } | docker exec -i "$container" bash -s
+
+      - name: (R4) Prepare NTP DNS routes and Chrony sources (CONFIG_ONLY)
+        id: setup_prepare_chrony
+        if: ${{ !cancelled() && steps.create_integration_containers.outcome == 'success' && steps.prepare_config_helpers_2.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          cat > "$RUNNER_TEMP/r4-setup_prepare_chrony.sh" <<'R4_FUNCTIONS'
+          prepare_time_sources() {
+              local addr
+              new_config https-dns-proxy
+              fu set https-dns-proxy.config=main
+              fu set https-dns-proxy.config.dnsmasq_config_update='-'
+              fu set https-dns-proxy.config.force_dns=0
+              fu set https-dns-proxy.config.notrack_dns=0
+              fu set https-dns-proxy.config.canary_domains_icloud=0
+              fu set https-dns-proxy.config.canary_domains_mozilla=0
+              fu set https-dns-proxy.config.heartbeat_domain='-'
+              fu commit https-dns-proxy
+              fu set https-dns-proxy.bootstrap_ali=https-dns-proxy
+              fu set https-dns-proxy.bootstrap_ali.resolver_url='https://223.5.5.5/dns-query'
+              fu set https-dns-proxy.bootstrap_ali.bootstrap_dns='223.5.5.5:53,[2400:3200::1]:53,223.6.6.6:53,[2400:3200:baba::1]:53'
+              fu set https-dns-proxy.bootstrap_ali.listen_addr=127.0.0.1
+              fu set https-dns-proxy.bootstrap_ali.listen_port=15311
+              fu commit https-dns-proxy
+              for addr in doh_backup_noresolv doh_backup_server doh_server interface server; do
+                  _uci_optional delete "dhcp.localdns.$addr"
+              done
+              fu set dhcp.localdns.noresolv=1
+              fu add_list dhcp.localdns.server='/*.ntsc.ac.cn/127.0.0.1#15311'
+              fu add_list dhcp.localdns.server='/*.nim.ac.cn/127.0.0.1#15311'
+              fu add_list dhcp.localdns.server='/*.ntsc.ac.cn/223.5.5.5'
+              fu add_list dhcp.localdns.server='/*.nim.ac.cn/223.5.5.5'
+              fu add_list dhcp.localdns.server='127.0.0.1#15311'
+              fu commit dhcp
+              fu set chrony.dns_multi_ntsc=server
+              fu set chrony.dns_multi_ntsc.hostname=ntp.ntsc.ac.cn
+              fu set chrony.dns_multi_ntsc.iburst=1
+              fu set chrony.dns_multi_ntsc.prefer=1
+              fu set chrony.dns_multi_nim=pool
+              fu set chrony.dns_multi_nim.hostname=ntp1.nim.ac.cn
+              fu set chrony.dns_multi_nim.iburst=1
+              fu set chrony.dhcp_ntp_server.disabled=1
+              fu commit chrony
+              [[ $(fu get https-dns-proxy.bootstrap_ali.listen_port) == 15311 ]]
+              [[ $(fu get https-dns-proxy.bootstrap_ali.listen_addr) == 127.0.0.1 ]]
+              [[ $(fu get dhcp.localdns.server) == '/*.ntsc.ac.cn/127.0.0.1#15311 /*.nim.ac.cn/127.0.0.1#15311 /*.ntsc.ac.cn/223.5.5.5 /*.nim.ac.cn/223.5.5.5 127.0.0.1#15311' ]]
+              [[ $(fu get chrony.dns_multi_ntsc.hostname) == ntp.ntsc.ac.cn && $(fu get chrony.dns_multi_ntsc.prefer) == 1 ]]
+              [[ $(fu get chrony.dns_multi_nim.hostname) == ntp1.nim.ac.cn && $(fu get chrony.dhcp_ntp_server.disabled) == 1 ]]
+              [[ $(fu get chrony.existing.hostname) == preserve.example.test ]]
+          }
+          R4_FUNCTIONS
+          {
+            cat "$RUNNER_TEMP/openwrt-config-common.sh" \
+                "$RUNNER_TEMP/r4-setup_all_preflight.sh" \
+                "$RUNNER_TEMP/r4-setup_prepare_chrony.sh" &&
+            cat <<'R4_TEST'
+          require_container
+          fixture
+          setup_fixture
+          fu add_list dhcp.localdns.server=192.0.2.53
+          fu commit dhcp
+          prepare_time_sources
+          prepare_time_sources
+          show_products
+          echo 'PASS_CONFIG_ONLY setup_prepare_chrony'
+          R4_TEST
+          } | docker exec -i "$container" bash -s
+
+      - name: (R4) Render and parse Quad9 DNSCrypt settings (CONFIG_ONLY)
+        id: setup_quad9_config
+        if: ${{ !cancelled() && steps.create_integration_containers.outcome == 'success' && steps.prepare_config_helpers_2.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          cat > "$RUNNER_TEMP/r4-setup_quad9_config.sh" <<'R4_FUNCTIONS'
+          _dnscrypt_render_quad9() {
+              [[ $# == 5 ]] || return 2
+              local out=$1 listen_v4=$2 listen_v6=$3 bootstrap=$4 cache_file=$5
+              # 测试入口传入 IPv4/IPv6 临时监听；正式调用传入主地址/IPv6 和动态 LAN .53。
+              local dns_ip=${_DNSCRYPT_QUAD9_LAN_LISTEN:-}
+              local addr_list="'${listen_v4}', '${listen_v6}'"
+              [[ -z "$dns_ip" ]] || addr_list+=", '${dns_ip}:53'"
+              cat > "$out" <<__SETUP_DNSCRYPT_TOML__
+          server_names = [
+            'quad9-dnscrypt-ip4-nofilter-ecs-pri',
+            'quad9-dnscrypt-ip4-nofilter-ecs-alt',
+            'quad9-dnscrypt-ip6-nofilter-ecs-pri',
+            'quad9-dnscrypt-ip6-nofilter-ecs-alt',
+          ]
+          listen_addresses = [${addr_list}]
+          max_clients = 1024
+          ipv4_servers = true
+          ipv6_servers = true
+          dnscrypt_servers = true
+          doh_servers = false
+          odoh_servers = false
+          require_dnssec = true
+          require_nolog = false
+          require_nofilter = false
+          disabled_server_names = []
+          force_tcp = false
+          http3 = false
+          http3_probe = false
+          timeout = 5000
+          dnscrypt_tcp_padding_limit = 320
+          keepalive = 30
+          edns_client_subnet = ['192.0.2.0/24', '2001:db8:1::/56']
+          tls_disable_session_tickets = true
+          dnscrypt_ephemeral_keys = false
+          bootstrap_resolvers = [${bootstrap}]
+          ignore_system_dns = true
+          netprobe_timeout = -1
+          netprobe_address = '1.1.1.1:443'
+          block_ipv6 = false
+          block_unqualified = false
+          block_undelegated = true
+          reject_ttl = 600
+          cache = true
+          cache_size = 8192
+          cache_min_ttl = 60
+          cache_max_ttl = 86400
+          cache_neg_min_ttl = 60
+          cache_neg_max_ttl = 86400
+          log_level = 6
+          log_file = ""
+          use_syslog = false
+          [sources]
+            [sources.quad9-resolvers]
+              urls = [
+                'https://raw.githubusercontent.com/Quad9DNS/dnscrypt-settings/main/dnscrypt/quad9-resolvers.md',
+              ]
+              minisign_key = "RWTp2E4t64BrL651lEiDLNon+DqzPG4jhZ97pfdNkcq1VDdocLKvl5FW"
+              cache_file = "${cache_file}"
+              refresh_delay = 72
+              prefix = "quad9-"
+          [monitoring_ui]
+          enabled = false
+          enable_query_log = false
+          __SETUP_DNSCRYPT_TOML__
+          }
+
+          # Render only. The ARM64 compatibility build is not executable on this runner.
+          render_quad9_config() {
+              _DNSCRYPT_QUAD9_LAN_LISTEN=192.168.0.53 _dnscrypt_render_quad9 "$work/quad9.toml" \
+                  127.53.3.1:53 '[::1]:15331' "'127.53.2.1:53', '[::1]:15321'" \
+                  /etc/dnscrypt-proxy2/instances/quad9/cache/quad9-resolvers.md
+              grep -Fxq 'dnscrypt_tcp_padding_limit = 320' "$work/quad9.toml"
+          }
+          R4_FUNCTIONS
+          {
+            cat "$RUNNER_TEMP/openwrt-config-common.sh" \
+                "$RUNNER_TEMP/r4-setup_quad9_config.sh" &&
+            cat <<'R4_TEST'
+          require_container
+          fixture
+          render_quad9_config
+          cat "$work/quad9.toml"
+          R4_TEST
+          } | docker exec -i "$container" bash -s > "$RUNNER_TEMP/r4-quad9.toml"
+          python3 - "$RUNNER_TEMP/r4-quad9.toml" <<'TOML_CHECK'
+          import sys
+          import tomllib
+
+          with open(sys.argv[1], "rb") as source:
+              cfg = tomllib.load(source)
+          expected = {
+              "listen_addresses": ["127.53.3.1:53", "[::1]:15331", "192.168.0.53:53"],
+              "bootstrap_resolvers": ["127.53.2.1:53", "[::1]:15321"],
+              "server_names": [f"quad9-dnscrypt-ip{ip}-nofilter-ecs-{tier}"
+                               for ip in (4, 6) for tier in ("pri", "alt")],
+              "dnscrypt_tcp_padding_limit": 320,
+              "require_dnssec": True,
+              "ignore_system_dns": True,
+              "monitoring_ui": {"enabled": False, "enable_query_log": False},
+          }
+          for key, value in expected.items():
+              if cfg[key] != value:
+                  raise SystemExit(f"Unexpected Quad9 setting: {key}")
+          if not cfg["sources"]["quad9-resolvers"]["minisign_key"]:
+              raise SystemExit("Missing Quad9 signature key")
+          print("PASS_CONFIG_ONLY setup_quad9_config", cfg["listen_addresses"])
+          TOML_CHECK
+
+      - name: (R4) Bind Wi-Fi profile and derive NAS ID from WAN (CONFIG_ONLY)
+        id: setup_wifi_ap
+        if: ${{ !cancelled() && steps.create_integration_containers.outcome == 'success' && steps.prepare_config_helpers_2.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          cat > "$RUNNER_TEMP/r4-setup_wifi_ap.sh" <<'R4_FUNCTIONS'
+          setup_wifi_ap() {
+              local wifinet=$SETUP_WIFI_IFACE wifi_device=$SETUP_WIFI_RADIO ssid=$SETUP_WIFI_SSID
+              local password=$SETUP_WIFI_PSK channel=11 country=CN cell_density=0 network=lan
+              local mode=ap encryption=psk2+ccmp isolate=0 rea_ddl=20000 proxy_arp=0 mac_addr
+              mac_addr=$(cat "/sys/class/net/$SETUP_WAN_DEVICE/address")
+              [[ $mac_addr =~ ^([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}$ ]]
+              mac_addr=${mac_addr//:/}
+              fu set "wireless.${wifi_device}.channel=${channel}" || return $?
+              fu set "wireless.${wifi_device}.country=${country}" || return $?
+              fu set "wireless.${wifi_device}.cell_density=${cell_density}" || return $?
+              fu set "wireless.${wifinet}=wifi-iface" || return $?
+              _uci_optional delete "wireless.${wifinet}.disabled" || return $?
+              fu set "wireless.${wifinet}.mode=${mode}" || return $?
+              fu set "wireless.${wifinet}.device=${wifi_device}" || return $?
+              fu set "wireless.${wifinet}.network=${network}" || return $?
+              fu set "wireless.${wifinet}.ssid=${ssid}" || return $?
+              fu set "wireless.${wifinet}.encryption=${encryption}" || return $?
+              fu set "wireless.${wifinet}.key=${password}" || return $?
+              fu set "wireless.${wifinet}.isolate=${isolate}" || return $?
+              fu set "wireless.${wifinet}.ieee80211k=1" || return $?
+              fu set "wireless.${wifinet}.bss_transition=1" || return $?
+              fu set "wireless.${wifinet}.time_advertisement=2" || return $?
+              fu set "wireless.${wifinet}.time_zone=CST-8" || return $?
+              fu set "wireless.${wifinet}.wnm_sleep_mode=1" || return $?
+              fu set "wireless.${wifinet}.wnm_sleep_mode_no_keys=1" || return $?
+              fu set "wireless.${wifinet}.ieee80211r=1" || return $?
+              fu set "wireless.${wifinet}.nasid=${mac_addr}" || return $?
+              fu set "wireless.${wifinet}.reassociation_deadline=${rea_ddl}" || return $?
+              fu set "wireless.${wifinet}.ft_over_ds=0" || return $?
+              fu set "wireless.${wifinet}.ft_psk_generate_local=1" || return $?
+              fu set "wireless.${wifinet}.pmk_r1_push=1" || return $?
+              fu set "wireless.${wifinet}.ieee80211w=1" || return $?
+              fu set "wireless.${wifinet}.ocv=2" || return $?
+              fu set "wireless.${wifinet}.proxy_arp=${proxy_arp}" || return $?
+              fu commit wireless
+              [[ $(fu get "wireless.$wifinet.ssid") == "$ssid" && $(fu get "wireless.$wifinet.key") == "$password" ]]
+              [[ $(fu get "wireless.$wifinet.nasid") == "$mac_addr" && $(fu get "wireless.$wifinet.device") == "$wifi_device" ]]
+              [[ $(fu get "wireless.$wifinet.encryption") == psk2+ccmp && $(fu get "wireless.$wifinet.ieee80211r") == 1 ]]
+              [[ $(fu get "wireless.$wifi_device.channel") == 11 && $(fu get wireless.unrelated.disabled) == 0 ]]
+          }
+          R4_FUNCTIONS
+          {
+            cat "$RUNNER_TEMP/openwrt-config-common.sh" \
+                "$RUNNER_TEMP/r4-setup_all_wifi_input.sh" \
+                "$RUNNER_TEMP/r4-setup_all_preflight.sh" \
+                "$RUNNER_TEMP/r4-setup_wifi_ap.sh" &&
+            cat <<'R4_TEST'
+          require_container
+          fixture
+          setup_fixture
+          ci_profile
+          setup_all_wifi_input "$work/profile"
+          check_initial_config "$SETUP_WIFI_RADIO" "$SETUP_WIFI_IFACE"
+          setup_wifi_ap
+          show_products
+          echo 'PASS_CONFIG_ONLY setup_wifi_ap'
+          R4_TEST
+          } | docker exec -i "$container" bash -s
+
+      - name: (R4) Apply LAN alias, single DHCP pool and split DNS (CONFIG_ONLY)
+        id: setup_apply_lan
+        if: ${{ !cancelled() && steps.create_integration_containers.outcome == 'success' && steps.prepare_config_helpers_2.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          cat > "$RUNNER_TEMP/r4-setup_apply_lan.sh" <<'R4_FUNCTIONS'
+          setup_apply_lan() {
+              local TARGET=192.168.0.1 DNS_IP=192.168.0.53 section value
+              fu set network.lan.ipaddr="$TARGET/24"
+              _uci_optional delete network.lan.netmask
+              fu set network.dns_local=interface
+              fu set network.dns_local.proto=static
+              fu set network.dns_local.device='@lan'
+              fu set network.dns_local.ipaddr="$DNS_IP/32"
+              for section in wan wan6; do
+                  if [[ -n $(_uci_read_optional "network.$section") ]]; then
+                      fu set "network.$section.peerdns=0"
+                      _uci_optional delete "network.$section.dns"
+                      if [[ "$section" == wan ]]; then fu add_list "network.$section.dns=127.0.0.1";
+                      else fu add_list "network.$section.dns=::1"; fi
+                  fi
+              done
+              local zone members
+              zone=$(fu -X show firewall | awk -F= '$1~/\.name$/ && $2=="\047lan\047" {sub(/\.name$/,"",$1);print $1}')
+              members=$(fu get "$zone.network")
+              [[ " $members " == *' dns_local '* ]] || fu add_list "$zone.network=dns_local"
+              fu set dhcp.lan.ignore=0
+              fu set dhcp.lan.start=100
+              fu set dhcp.lan.limit=150
+              fu set dhcp.lan.leasetime=24h
+              _uci_optional delete dhcp.lan.dhcp_option
+              fu add_list dhcp.lan.dhcp_option="6,$TARGET"
+              fu delete dhcp.localdns.server
+              for value in '/*.ntsc.ac.cn/127.53.1.1' '/*.nim.ac.cn/127.53.1.1' \
+                  '/*.ntsc.ac.cn/223.5.5.5' '/*.nim.ac.cn/223.5.5.5' '/*.opendns.com/127.53.1.1#53' \
+                  '/*.quad9.net/127.53.2.1#53' '/openwrt.org/127.53.2.1#53' '/*github.com/127.53.2.1#53' \
+                  '/*.hkjc.com/127.53.2.1#53' '/*.cloudflareaccess.com/127.53.2.1#53' '127.53.1.1#53'; do
+                  fu add_list "dhcp.localdns.server=$value"
+              done
+              for value in listen_address addsubnet; do
+                  _uci_optional delete "dhcp.localdns.$value"
+              done
+              for value in 127.0.0.1 ::1 "$TARGET"; do fu add_list "dhcp.localdns.listen_address=$value"; done
+              # Synthetic LAN addresses only. Never take addresses from the live WAN.
+              for value in fd00:1::1/64 fe80::1/64; do
+                  fu add_list "dhcp.localdns.listen_address=${value%/*}"
+              done
+              fu set dhcp.localdns.nonwildcard=1
+              fu set dhcp.localdns.noresolv=1
+              for section in network dhcp firewall; do fu commit "$section"; done
+              [[ $(fu get network.lan.ipaddr) == 192.168.0.1/24 && -z $(_uci_read_optional network.lan.netmask) ]]
+              [[ $(fu get network.dns_local.ipaddr) == 192.168.0.53/32 && $(fu get network.dns_local.device) == @lan ]]
+              [[ $(fu get firewall.lan.network) == 'lan dns_local' && -z $(_uci_read_optional dhcp.dns_local) ]]
+              [[ $(_uci_sections dhcp dhcp) == lan && $(fu get dhcp.lan.dhcp_option) == 6,192.168.0.1 ]]
+              [[ $(fu get dhcp.lan.start) == 100 && $(fu get dhcp.lan.limit) == 150 && $(fu get dhcp.lan.leasetime) == 24h ]]
+              [[ $(fu get network.wan.dns) == 127.0.0.1 && $(fu get network.wan6.dns) == ::1 ]]
+              [[ $(fu get network.wan.proto) == dhcp && $(fu get network.wan6.proto) == dhcpv6 ]]
+              [[ $(fu get dhcp.localdns.listen_address) == '127.0.0.1 ::1 192.168.0.1 fd00:1::1 fe80::1' ]]
+              [[ -z $(_uci_read_optional dhcp.localdns.addsubnet) && $(fu get dhcp.localdns.nonwildcard) == 1 ]]
+              local -a routes
+              read -r -a routes <<< "$(fu get dhcp.localdns.server)"
+              [[ ${#routes[@]} == 11 && ${routes[5]} == '/*.quad9.net/127.53.2.1#53' && ${routes[10]} == '127.53.1.1#53' ]]
+          }
+          R4_FUNCTIONS
+          {
+            cat "$RUNNER_TEMP/openwrt-config-common.sh" \
+                "$RUNNER_TEMP/r4-setup_all_preflight.sh" \
+                "$RUNNER_TEMP/r4-setup_apply_lan.sh" &&
+            cat <<'R4_TEST'
+          require_container
+          fixture
+          setup_fixture
+          fu add_list dhcp.localdns.server=192.0.2.53
+          fu set dhcp.localdns.addsubnet=1
+          fu add_list dhcp.lan.dhcp_option=6,192.0.2.53
+          fu commit dhcp
+          setup_apply_lan
+          setup_apply_lan
+          show_products
+          echo 'PASS_CONFIG_ONLY setup_apply_lan'
+          R4_TEST
+          } | docker exec -i "$container" bash -s
+
+      - name: (R4) Check Quad9 init, boot, hotplug and upgrade templates (CONFIG_ONLY)
+        id: setup_recovery_files
+        if: ${{ !cancelled() && steps.create_integration_containers.outcome == 'success' && steps.prepare_config_helpers_2.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          cat > "$RUNNER_TEMP/r4-setup_recovery_files.sh" <<'R4_FUNCTIONS'
+          setup_recovery_files() {
+              # Syntax and ownership boundaries only. No generated service is started.
+              cat > "$work/quad9.init" <<'QUAD9_INIT'
+          #!/bin/sh /etc/rc.common
+          # dns-multi-owned-v1；待确认：长期/大问题；风险：填充范围减少；验证：认证不变及实机冷查询。
+          # 歧义：只替代Quad9运行服务，原始二进制/init保留；后续研究/优化：上游兼容支持。
+          START=22
+          STOP=85
+          USE_PROCD=1
+          PROG=/usr/libexec/dnscrypt-proxy-quad9_261013011548
+          CONF=/etc/dnscrypt-proxy2/dnscrypt-proxy.toml
+          start_service() {
+              [ -x "$PROG" ] && [ -r "$CONF" ] || exit 1
+              timeout 20 "$PROG" -check -config "$CONF" >/dev/null 2>&1 || exit 1
+              procd_open_instance quad9
+              procd_set_param command "$PROG" -config "$CONF"
+              procd_set_param file "$CONF"
+              procd_set_param respawn 3600 5 5
+              procd_set_param env GOMEMLIMIT=64MiB
+              procd_set_param stdout 0
+              procd_set_param stderr 0
+              procd_close_instance
+          }
+          QUAD9_INIT
+              cat > "$work/recovery-worker" <<'WORKER'
+          #!/bin/sh
+          # dns-multi-owned-v1；待确认：长期/WAN时延；歧义：DNS缓存成功不证明公网连通。
+          # 后续研究/优化：实际恢复时间；风险：只恢复缺失的服务，最多180秒，查询/日志有界。
+          # 验证：WAN晚到、LAN .53晚到、独立故障、不重启已健康服务，不禁用TLS/签名。
+          # 当前DoH helper入口127.0.0.1:15311；Ali/Cisco/Quad9分别占用127.53.1/2/3.1:53。
+          deadline=$(( $(cut -d. -f1 /proc/uptime) + 180 ))
+          last_ali=0
+          last_cisco=0
+          last_quad9=0
+          dns_ok() {
+              timeout 5 nslookup -type=A example.org "$1" 2>/dev/null |
+                awk '/^Name:/ {seen=1} seen && /^Address/ {ok=1} END {exit !ok}'
+          }
+          while [ "$(cut -d. -f1 /proc/uptime)" -lt "$deadline" ]; do
+              now=$(cut -d. -f1 /proc/uptime)
+              if ! { ip -4 route show default; ip -6 route show default; } | grep -q '^default'; then sleep 3; continue; fi
+              if ! dns_ok 127.0.0.1:15311; then sleep 3; continue; fi
+              if ! dns_ok 127.53.1.1; then
+                  if [ $((now-last_ali)) -ge 20 ]; then
+                      /etc/init.d/dnscrypt-proxy_bootstrap_ali restart
+                      last_ali=$now
+                  fi
+                  sleep 3; continue
+              fi
+              if ! dns_ok 127.53.2.1; then
+                  if [ $((now-last_cisco)) -ge 20 ]; then
+                      /etc/init.d/dnscrypt-proxy_bootstrap_cisco restart
+                      last_cisco=$now
+                  fi
+                  sleep 3; continue
+              fi
+              dns_ip=$(uci -q get network.dns_local.ipaddr)
+              dns_ip=${dns_ip%/32}
+              if ! ip -4 addr show dev br-lan | grep -Fq "inet $dns_ip/32"; then sleep 3; continue; fi
+              if ! dns_ok 127.53.3.1 || ! dns_ok "$dns_ip"; then
+                  if [ $((now-last_quad9)) -ge 20 ]; then
+                      /etc/init.d/dnscrypt-proxy_quad9 restart
+                      last_quad9=$now
+                  fi
+                  sleep 3; continue
+              fi
+              logger -t dnscrypt-chain-ready 'DoH helper + Ali/Cisco/Quad9 DNS ready'
+              exit 0
+          done
+          logger -t dnscrypt-chain-ready 'readiness deadline exceeded; next interface event retries'
+          exit 1
+          WORKER
+              cat > "$work/recovery.init" <<'RECOVERY'
+          #!/bin/sh /etc/rc.common
+          # dns-multi-owned-v1；待确认：事件频率；后续研究/优化：恢复时延。
+          # 歧义：一次性有界任务；风险：只操作所属DNS服务；验证：boot及iface事件，不常驻、不respawn。
+          START=95
+          STOP=10
+          USE_PROCD=1
+          extra_command "trigger" "Start one bounded readiness task under an exclusive lock"
+          trigger() {
+              (
+                  flock 9 || exit 1
+                  if [ "${1:-}" != --force ] && /etc/init.d/dnscrypt-chain-ready status >/dev/null 2>&1; then exit 0; fi
+                  /etc/init.d/dnscrypt-chain-ready restart >/dev/null 2>&1 || exit 1
+                  # procd启动是异步的；锁覆盖登记窗口，后续事件只能在实例已就绪后检查状态。
+                  sleep 1
+              ) 9>/var/lock/dnscrypt-chain-trigger.lock
+          }
+          boot() { trigger; }
+          start_service() {
+              [ -x /usr/libexec/dnscrypt-chain-ready ] || exit 1
+              procd_open_instance ready
+              procd_set_param command /usr/libexec/dnscrypt-chain-ready
+              procd_set_param stdout 1
+              procd_set_param stderr 1
+              procd_close_instance
+          }
+          RECOVERY
+              cat > "$work/recovery.hotplug" <<'HOTPLUG'
+          #!/bin/sh
+          # dns-multi-owned-v1；待确认：iface事件；后续研究/优化：去抖；风险：只启动有界检查任务。
+          # 歧义：ifupdate不证明DNS可用；验证：LAN/WAN重连、无额外常驻任务。
+          case "$ACTION:$INTERFACE" in
+              ifup:wan|ifup:wan6|ifup:lan|ifup:dns_local|ifupdate:wan|ifupdate:wan6|ifupdate:lan)
+                  # 与开机共用加锁入口；活跃任务不再重复登记，已退出任务才重启。
+                  /etc/init.d/dnscrypt-chain-ready trigger >/dev/null 2>&1 ;;
+          esac
+          HOTPLUG
+              cat > "$work/switch.sh" <<'SWITCH'
+          #!/bin/sh
+          # 待确认：改址后管理链路；后续研究/优化：重连；风险：HIGH短时失联；验证：目标IP和真实DNS。
+          sleep 3
+          /etc/init.d/network reload
+          sleep 3
+          /etc/init.d/firewall reload
+          /etc/init.d/dnsmasq restart
+          /etc/init.d/dnscrypt-proxy_quad9 restart
+          /etc/init.d/dnscrypt-chain-ready trigger --force
+          SWITCH
+
+              local file value
+              for file in quad9.init recovery-worker recovery.init recovery.hotplug switch.sh; do
+                  test -s "$work/$file"
+                  sh -n "$work/$file"
+              done
+              grep -Fq 'GOMEMLIMIT=64MiB' "$work/quad9.init"
+              grep -Fq 'ifup:dns_local' "$work/recovery.hotplug"
+              grep -Fq 'flock 9' "$work/recovery.init"
+              grep -Fq 'dns_ok 127.53.3.1' "$work/recovery-worker"
+              grep -Fq 'dns_ok "$dns_ip"' "$work/recovery-worker"
+              grep -Fq 'dnscrypt-chain-ready trigger --force' "$work/switch.sh"
+              touch "$work/sysupgrade.conf"
+              for value in /etc/dnscrypt-proxy2/ /etc/init.d/dnscrypt-proxy_bootstrap_ali \
+                      /etc/init.d/dnscrypt-proxy_bootstrap_cisco /etc/init.d/dnscrypt-chain-ready \
+                      /usr/libexec/dnscrypt-chain-ready /etc/hotplug.d/iface/95-dnscrypt-chain \
+                      /usr/libexec/dnscrypt-proxy-quad9_261013011548 /etc/init.d/dnscrypt-proxy_quad9; do
+                  grep -Fxq "$value" "$work/sysupgrade.conf" || printf '%s\n' "$value" >> "$work/sysupgrade.conf"
+              done
+              [[ $(wc -l < "$work/sysupgrade.conf") -eq 8 ]]
+          }
+          R4_FUNCTIONS
+          {
+            cat "$RUNNER_TEMP/openwrt-config-common.sh" \
+                "$RUNNER_TEMP/r4-setup_recovery_files.sh" &&
+            cat <<'R4_TEST'
+          require_container
+          fixture
+          setup_recovery_files
+          setup_recovery_files
+          cat "$work/sysupgrade.conf"
+          show_products
+          echo 'PASS_CONFIG_ONLY setup_recovery_files'
+          R4_TEST
+          } | docker exec -i "$container" bash -s
+
+      - name: (R4) Compose first-boot configuration and reject replay (CONFIG_ONLY)
+        id: setup_all
+        if: ${{ !cancelled() && steps.create_integration_containers.outcome == 'success' && steps.prepare_config_helpers_2.outcome == 'success' }}
+        timeout-minutes: 1
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          {
+            cat "$RUNNER_TEMP/openwrt-config-common.sh" \
+                "$RUNNER_TEMP/r4-setup_all_wifi_input.sh" \
+                "$RUNNER_TEMP/r4-setup_all_preflight.sh" \
+                "$RUNNER_TEMP/r4-setup_prepare_chrony.sh" \
+                "$RUNNER_TEMP/r4-setup_quad9_config.sh" \
+                "$RUNNER_TEMP/r4-setup_wifi_ap.sh" \
+                "$RUNNER_TEMP/r4-setup_recovery_files.sh" \
+                "$RUNNER_TEMP/r4-setup_apply_lan.sh" &&
+            cat <<'R4_TEST'
+          require_container
+          fixture
+          # Portable --all sequence only. R2 covers live Ali/Cisco. No ARM installation,
+          # clock adjustment, Wi-Fi reload, procd activation or live LAN switch here.
+          before=$(uci get network.lan.ipaddr)
+          setup_fixture
+          ci_profile
+          setup_all_wifi_input "$work/profile"
+          check_initial_config "$SETUP_WIFI_RADIO" "$SETUP_WIFI_IFACE"
+          prepare_time_sources
+          render_quad9_config
+          setup_wifi_ap
+          setup_recovery_files
+          setup_apply_lan
+          [[ $(fu get chrony.dns_multi_ntsc.prefer) == 1 && $(fu get wireless.wifinet0.mode) == ap ]]
+          [[ $(fu get dhcp.localdns.noresolv) == 1 && $(fu get network.wan.peerdns) == 0 && $(fu get network.wan6.peerdns) == 0 ]]
+          [[ $(uci get network.lan.ipaddr) == "$before" && ! -e /etc/init.d/dnscrypt-proxy_quad9 ]]
+          # A fresh, unused Wi-Fi name must still be rejected after the LAN migration.
+          if check_initial_config radio0 unused_ap; then exit 1; fi
+          show_products
+          echo 'PASS_CONFIG_ONLY setup_all'
+          R4_TEST
+          } | docker exec -i "$container" bash -s
+
       - name: Print OpenWrt module source
         id: print_module_source
         if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
