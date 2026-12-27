@@ -1545,15 +1545,15 @@ jobs:
           fi
           exit "$trace_rc"
 
-      - name: (R1.5) Autonomous Compose (WARP OFF, HTTP/2)
+      - name: (R1.5) Autonomous Compose (WARP ON, HTTP/2, CloudflareWARP)
         id: warp-cli_and_adguardvpn-cli_compose_test
         if: ${{ !cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
         continue-on-error: true
-        timeout-minutes: 5
+        timeout-minutes: 7
         run: |
           set -euo pipefail
           # WARP MDM still uses the F6 secret. Mount the generated AdGuard file directly.
-          # Round 1: one up, three service commands. The runner only prepares inputs and observes.
+          # Round 2: keep one up and three service commands. Only the services control startup.
           test -n "${SOCKS_PASSWORD:?Missing job-local SOCKS password}"
           test -s "$RUNNER_TEMP/mdm.xml"
           test -s "$ADGUARD_CONFIG"
@@ -1566,7 +1566,7 @@ jobs:
           compose_file="$RUNNER_TEMP/warp-adguardvpn-r15.yml"
           cat > "$compose_file" <<'COMPOSE'
           # ==================== R1.5 代理配置 ====================
-          # WARP 保持断开，AdGuard 共享其网络命名空间，使用 HTTP/2 和默认出口。
+          # WARP 连接并创建接口后，AdGuard 在共享网络命名空间内使用 HTTP/2，绑定 CloudflareWARP。
           # 127.0.0.1:14664 直连 AdGuard SOCKS5，127.0.0.1:1080 经 3proxy 转发。
           # 3proxy 使用网桥网关上的 ECS 解析目标域名，父代理为 10.53.0.2:14664。
           # 账号配置只读挂载，运行参数在各服务的 command 中设置。
@@ -1633,10 +1633,14 @@ jobs:
                   timeout -k 2s 30s sh -ec '
                     until warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done'
                   timeout -k 2s 10s warp-cli --accept-tos disconnect
+                  timeout -k 2s 30s sh -ec '
+                    until warp-cli --accept-tos status | grep -Fxq "Status update: Disconnected"; do sleep 1; done'
+                  timeout -k 2s 10s warp-cli --accept-tos connect
                   timeout -k 2s 60s sh -ec '
-                    until warp-cli --accept-tos status | grep -q "^Status update: Disconnected"; do sleep 1; done'
+                    until warp-cli --accept-tos status | grep -Fxq "Status update: Connected" &&
+                          test -d /sys/class/net/CloudflareWARP; do sleep 1; done'
                   kill -0 "$$svc"
-                  echo "R1.5 WARP state=Disconnected"
+                  echo "R1.5 WARP state=Connected interface=CloudflareWARP"
                   : > "$$ready"
                   wait "$$svc"
 
@@ -1681,7 +1685,8 @@ jobs:
                 - -euc
                 - |
                   ready="/run/warp-start/$$(readlink /proc/self/ns/net)"
-                  timeout 115 sh -ec 'until test -f "$$1"; do sleep 1; done' sh "$$ready"
+                  # Allow for all five WARP startup timeouts (140s) and process shutdown grace.
+                  timeout 165 sh -ec 'until test -f "$$1"; do sleep 1; done' sh "$$ready"
                   test "$$(cat /sys/class/net/eth0/address)" = "$$EXPECTED_MAC"
                   echo "R1.5 shared network MAC=PASS"
                   SOCKS_PASSWORD="$$(cat /run/secrets/socks_password)"
@@ -1711,7 +1716,7 @@ jobs:
                     adguardvpn-cli config set-crash-reporting off
                     adguardvpn-cli config set-telemetry off
                     adguardvpn-cli config set-protocol http2
-                    adguardvpn-cli config set-bound-if-override ""
+                    adguardvpn-cli config set-bound-if-override CloudflareWARP
 
                     # 日志与通知
                     adguardvpn-cli config set-debug-logging on
@@ -1719,7 +1724,7 @@ jobs:
                     adguardvpn-cli config set-show-notifications off
                   } </dev/null >/dev/null
 
-                  echo "R1.5 AdGuard configured HTTP/2, no interface override"
+                  echo "R1.5 AdGuard starting HTTP/2 bound to CloudflareWARP"
                   exec adguardvpn-cli connect --location "$$ADGUARD_LOCATION" --no-fork --verbose
 
             # ========== Group 3 / 3proxy · ECS 解析及 SOCKS5 转发 ==========
@@ -1850,13 +1855,14 @@ jobs:
           # Observe the real SOCKS listener in the shared namespace, without making a dummy connection.
           warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli-r15)"
           [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]]
-          timeout 145s sudo nsenter -t "$warp_pid" -n -- sh -ec '
+          timeout 195s sudo nsenter -t "$warp_pid" -n -- sh -ec '
             until ss -H -ltn "sport = :14664" | grep -q .; do sleep 1; done'
-          assert_warp_off() {
+          assert_warp_on() {
             timeout -k 1s 8s docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos status |
-              grep -Fx 'Status update: Disconnected'
+              grep -Fx 'Status update: Connected'
+            sudo nsenter -t "$warp_pid" -n -- ip link show dev CloudflareWARP >/dev/null
           }
-          assert_warp_off
+          assert_warp_on
           warp_dns="$(docker inspect --format '{{join .HostConfig.Dns " "}}' warp-cli-r15)"
           echo "R1.5 WARP bridge DNS=$warp_dns"
           [[ "$warp_dns" == "$WARP_GATEWAY_V4 $WARP_GATEWAY_V6" ]]
@@ -1865,12 +1871,22 @@ jobs:
           # Preserve the #174 observation window. It is not a prerequisite for starting 3proxy.
           timeout --kill-after=3s 60s docker compose -f "$compose_file" logs --follow --no-color --timestamps |
             awk '/R1[.]5 / { print; fflush() }' || [[ ${PIPESTATUS[0]} == 124 && ${PIPESTATUS[1]} == 0 ]]
-          assert_warp_off
+          assert_warp_on
           running="$(compose ps --status running --services)"
           for service in warp_cli adguardvpn_cli proxy; do
             grep -Fx "$service" <<< "$running"
           done
-          # Emit only the trace flag and request metrics, never the client identity.
+          # Read back the running settings without logging the rest of the account configuration.
+          if ! timeout -k 1s 8s docker compose -f "$compose_file" exec -T adguardvpn_cli adguardvpn-cli config show 2>&1 |
+            awk '
+              /^[[:space:]]*Protocol: http2[[:space:]]*$/ {protocol=1}
+              /^[[:space:]]*Outbound interface override: CloudflareWARP[[:space:]]*$/ {bound=1}
+              END {exit !(protocol && bound)}'; then
+            echo '::error::R1.5 could not verify HTTP/2 and CloudflareWARP binding'
+            exit 1
+          fi
+          echo 'R1.5 AdGuard HTTP/2 binding=CloudflareWARP PASS'
+          # The public trace observes the AdGuard exit. Check WARP separately in its namespace.
           verify_http() {
             awk '/^warp=/ {print}
                  /http=[0-9][0-9][0-9] tls=/ {print; ok=($0 ~ /http=200 tls=0( |$)/)}
@@ -1930,7 +1946,7 @@ jobs:
             https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http || proxy_rc=$?
           after="$(count_proxy_queries)"
           printf 'R1.5 3proxy ECS queries: %s -> %s\n' "$before" "$after"
-          assert_warp_off
+          assert_warp_on
           parent_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' warp-cli-r15)"
           test -n "$parent_ip"
           if compose logs --no-color proxy | awk -v parent="parent:$parent_ip" '
@@ -1946,7 +1962,7 @@ jobs:
             if (( proxy_rc == 0 )); then proxy_rc=1; fi
           fi
           if (( trace_rc == 0 && proxy_rc == 0 )); then
-            echo 'R1.5 autonomous startup WARP=OFF HTTP/2 business=PASS (cleanup pending)'
+            echo 'R1.5 autonomous startup WARP=ON HTTP/2 business=PASS (cleanup pending)'
           fi
           exit "$(( trace_rc != 0 ? trace_rc : proxy_rc ))"
 
