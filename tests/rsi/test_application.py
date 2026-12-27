@@ -119,7 +119,7 @@ docker() {
     def test_only_complete_targets_can_be_accepted(self):
         script = step("Enforce complete Container acceptance")
         ids = ["baseline", "meta-app", "buildx", "registry", "build", "test-export",
-               "free-storage", "compress", "split", "verify-outputs", "report"]
+               "free-storage", "split", "verify-outputs", "report"]
         with tempfile.TemporaryDirectory() as directory:
             marker = Path(directory) / "acceptance.json"
             for failed in [*ids, None]:

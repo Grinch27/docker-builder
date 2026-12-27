@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: publish the exact accepted archives with one Docker Hub index per Target.
-# Unknowns/research: confirm hosted Docker Hub access and compressed artifact storage on daily runs.
-# Optimization: reuse the verified archives and remove each unpacked tar after importing it.
+# Unknowns/research: confirm hosted Docker Hub access and tar artifact storage on daily runs.
+# Optimization: reuse the verified archives and join only split tar files.
 # Risks/verification: require the same main SHA, accepted metadata and exact remote platform digests.
 set -euo pipefail
 
@@ -48,21 +48,25 @@ for platform in "${platforms[@]}"; do
   label=${platform//\//_}
   archive_files=$(jq -er --arg platform "$platform" '
     .archives[] | select(.platform == $platform) |
-    .files | select(length > 0)[] |
-    select(test("^(file-split/)?[A-Za-z0-9_.-]+\\.tar\\.xz(\\.part[0-9]+)?$"))
+    .files | select(length > 0 and all(.[];
+      test("^([A-Za-z0-9_.-]+\\.tar|file-split/[A-Za-z0-9_.-]+\\.tar\\.part[0-9]{3})$")))[]
   ' "$metadata_dir/metadata_sum.json")
   mapfile -t files <<< "$archive_files"
   for index in "${!files[@]}"; do
     files[$index]="$artifact_dir/output/${files[$index]}"
   done
-  cat -- "${files[@]}" | xz --decompress --stdout > "$work_dir/import.tar"
+  archive=${files[0]}
+  if (( ${#files[@]} > 1 )); then
+    archive="$work_dir/import.tar"
+    cat -- "${files[@]}" > "$archive"
+  fi
   expected_tar=$(jq -er --arg platform "$platform" '
     .archives[] | select(.platform == $platform) | .sha256 | select(test("^[a-f0-9]{64}$"))
   ' "$metadata_dir/metadata_sum.json")
-  printf '%s  %s\n' "$expected_tar" "$work_dir/import.tar" | sha256sum --check --status
+  printf '%s  %s\n' "$expected_tar" "$archive" | sha256sum --check --status
   # Docker save records the short tag as org.opencontainers.image.ref.name.
-  "$regctl" image import "$layout:$label" "$work_dir/import.tar" --name "$tag_repo"
-  rm -- "$work_dir/import.tar"
+  "$regctl" image import "$layout:$label" "$archive" --name "$tag_repo"
+  if [[ "$archive" == "$work_dir/import.tar" ]]; then rm -- "$archive"; fi
   refs+=(--ref "$layout:$label")
 done
 
