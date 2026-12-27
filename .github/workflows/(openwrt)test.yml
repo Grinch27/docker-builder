@@ -4601,6 +4601,13 @@ jobs:
                   text = text.replace("dnscrypt_tcp_padding_limit = 320\n", "")
               if instance == "ecs":
                   text = text.replace("192.168.0.53:53", f"{sys.argv[2]}:53")
+              # R4 uses documentation prefixes only. Never send them or a user's subnet
+              # to public resolvers. Match the no-ECS baseline in the DNSCrypt workflow.
+              if "edns_client_subnet" in tomllib.loads(text):
+                  text = text.replace("edns_client_subnet = ['192.0.2.0/24', '2001:db8:1::/56']\n", "")
+                  if "edns_client_subnet" in tomllib.loads(text):
+                      raise SystemExit(f"{instance}: unexpected client subnet in the live test")
+                  print(instance, "live baseline without synthetic EDNS client subnets")
               # Each container owns its resolver cache and a short-lived query log.
               text = text.replace(f"/etc/dnscrypt-proxy2/instances/{instance}/cache/", "/tmp/")
               text = text.replace("log_level = 6", "log_level = 2")
@@ -4690,6 +4697,7 @@ jobs:
           deadline=$((SECONDS + 22))
           until query_dns "${endpoints[0]}" A +notcp; do
             if [[ $(docker inspect -f '{{.State.Running}}' "$name") != true ]] || (( SECONDS >= deadline )); then
+              docker exec "$name" tail -n 8 /tmp/query.log || true
               echo "::error::$instance not ready"
               exit 1
             fi
