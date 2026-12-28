@@ -351,6 +351,40 @@ jobs:
               END { if (!found) print "No matching Quad9 queries logged" }' | tail -n 20 ||
               echo "::warning::Could not read Quad9 query log for $1"
           }
+          show_quad9_startup() {
+            # Read-only, best effort. A running container has no final exit code.
+            timeout 5s docker inspect -f 'Quad9 state={{.State.Status}} exit_code={{if eq .State.Status "exited"}}{{.State.ExitCode}}{{else}}n/a{{end}} oom_killed={{.State.OOMKilled}}' "$1" 2>/dev/null ||
+              echo '::warning::Quad9 container state unavailable'
+            # Emit only known diagnostics, never raw log lines, query records or arbitrary URLs.
+            timeout 5s docker logs --tail 100 "$1" 2>&1 | python3 -c '
+          import re, sys
+          from http import HTTPStatus
+          from collections import deque
+
+          phrases = (
+              "unable to retrieve source|unable to use source|invalid format for source|unsupported key in configuration file|"
+              "none of the servers listed|no servers configured|no usable servers|no live servers|"
+              "quad9-resolvers.md.minisig|quad9-resolvers.md|quad9-resolvers|raw.githubusercontent.com|quad9.net|"
+              "invalid signature|signature verification failed|signature mismatch|incompatible signature type|signature|minisign|public key|"
+              "tls handshake timeout|certificate hash not found|unknown authority|certificate has expired|x509|tls|"
+              "no such host|no ip address found|no ip addresses returned|server misbehaving|network is unreachable|"
+              "connection refused|connection reset by peer|context deadline exceeded|timeout|unexpected eof|eof|"
+              "webserver returned an error|listen udp|listen tcp|address already in use|cannot assign requested address|"
+              "permission denied|operation not permitted|read-only file system|no such file or directory|no space left on device"
+          ).split("|")
+          phrases += [f"{s.value} {s.phrase.lower()}" for s in HTTPStatus if s.value >= 300]
+          allowed = re.compile(r"\b(?:" + "|".join(map(re.escape, phrases)) + r")\b")
+          errors = deque(maxlen=8)
+          for line in sys.stdin:
+              if line.startswith(("time:", "+ ")):
+                  continue
+              level = re.search(r"\[(WARN(?:ING)?|ERROR|CRITICAL|FATAL|PANIC)\]|^(panic|fatal error):", line, re.I | re.ASCII)
+              if level:
+                  details = " / ".join(dict.fromkeys(allowed.findall(line.lower()))) or "[redacted]"
+                  errors.append(f"Quad9 startup {level[0].upper()} {details}")
+          print("\n".join(errors) or "Quad9 startup: no warning or error records found")
+          ' || echo '::warning::Quad9 startup logs unavailable'
+          }
           verify_instance() {
             local instance="$1" port="$2" name="$3" address="${4:-$DNS_LOOPBACK}" ready=0
             local transport type probe attempt passed retryable rc check_time
@@ -368,6 +402,7 @@ jobs:
               printf '%s\n' "$probe"
               if [[ "$instance" == bootstrap_quad9 ]]; then
                 show_quad9_queries "$name"
+                show_quad9_startup "$name"
               fi
               echo "::error::$instance did not become ready"
               echo "::endgroup::"
