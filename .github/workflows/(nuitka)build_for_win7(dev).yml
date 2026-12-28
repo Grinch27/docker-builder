@@ -410,8 +410,29 @@ jobs:
                   [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
                 }
               }
+              # Selenium 4.27.1 eagerly imports Firefox, even for Chrome-only scripts.
+              $config = Join-Path $env:RUNNER_TEMP 'selenium.nuitka-package.config.yml'
+              @'
+          - module-name: 'selenium.webdriver'
+            anti-bloat:
+              - description: 'Omit eager Firefox imports and exports in Selenium 4.27.1'
+                when: 'version("selenium") == (4, 27, 1)'
+                replacements_re:
+                  '(?m)^from \.firefox\.[^\n]*\n': ''
+                  '(?m)^    "Firefox(?:Options|Profile|Service)?",\n': ''
+
+          - module-name: 'selenium.webdriver.remote.webdriver'
+            anti-bloat:
+              - description: 'Remove the Firefox connection from the Selenium 4.27.1 dispatcher'
+                when: 'version("selenium") == (4, 27, 1)'
+                replacements_plain:
+                  'from selenium.webdriver.firefox.remote_connection import FirefoxRemoteConnection': ''
+                  ', FirefoxRemoteConnection]': ']'
+          '@ | Set-Content -LiteralPath $config -Encoding utf8
+
               $options = @(
                 '--mode=onefile'
+                "--user-package-configuration-file=$config"
                 "--output-filename=$env:STEM.exe"
                 '--onefile-no-dll'
                 '--lto=yes'
@@ -419,6 +440,7 @@ jobs:
                 '--python-flag=isolated'
                 '--python-flag=-B'
                 '--python-flag=unbuffered'
+                '--noinclude-data-files=selenium/webdriver/firefox/*'
                 '--noinclude-data-files=selenium/webdriver/common/linux/*'
                 '--noinclude-data-files=selenium/webdriver/common/macos/*'
                 '--noinclude-dlls=selenium/webdriver/common/windows/selenium-manager.exe'

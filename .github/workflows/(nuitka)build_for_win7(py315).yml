@@ -419,6 +419,8 @@ jobs:
                 '--python-flag=isolated'
                 '--python-flag=-B'
                 '--python-flag=unbuffered'
+                '--nofollow-import-to=selenium.webdriver.firefox'
+                '--noinclude-data-files=selenium/webdriver/firefox/*'
                 '--noinclude-data-files=selenium/webdriver/common/linux/*'
                 '--noinclude-data-files=selenium/webdriver/common/macos/*'
                 '--noinclude-dlls=selenium/webdriver/common/windows/selenium-manager.exe'
