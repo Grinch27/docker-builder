@@ -1,4 +1,4 @@
-# 单文件实验。Webtop 只监听回环地址。P4 仅构建临时镜像，不发布、不使用真实帐号。
+# 单文件实验。Webtop 只监听回环地址。P4 镜像仅通过 Actions Artifact 保留 3 天，不推送镜像仓库，不使用真实帐号。
 # Windows 三台临时虚拟机使用 R0 同版本来源，分别解包直启、注册激活、注册直启。仅验证进程身份及可见窗口。
 # 运行器桌面、注册服务和安装路径也可能影响启动。Windows 成功不代表 Wine 成功。
 # 未知项包括包身份、运行时、首次启动向导和 Wine 渲染。任何缺失证据均不得计为通过。
@@ -922,14 +922,20 @@ jobs:
             chmod u+x "$link"
           fi
           SH
-          cat > p4/compose.yaml <<'YML'
+          cat > p4/build.yml <<'YML'
           services:
             webtop:
               build:
                 context: ./context
                 args:
                   BASE: ${WEBTOP_IMAGE}
-              image: local/ddg-lab:${COMPOSE_PROJECT_NAME}
+          YML
+          cat > p4/compose.yml <<'YML'
+          name: ddg-webtop
+          services:
+            webtop:
+              image: local/ddg-lab:P4_TAG
+              pull_policy: never
               platform: linux/amd64
               network_mode: host
               privileged: false
@@ -939,12 +945,12 @@ jobs:
               environment:
                 PUID: '1000'
                 PGID: '1000'
-                TZ: ${TZ}
-                PASSWORD: ${PASSWORD:?test credential required}
+                TZ: Asia/Shanghai
+                PASSWORD: ${DDG_PASSWORD:?set DDG_PASSWORD in .env}
                 CUSTOM_USER: probe
                 SELKIES_ADDR: 127.0.0.1
-                CUSTOM_PORT: ${CUSTOM_PORT}
-                CUSTOM_HTTPS_PORT: ${CUSTOM_HTTPS_PORT}
+                CUSTOM_PORT: '3192'
+                CUSTOM_HTTPS_PORT: '3193'
                 SELKIES_WAYLAND: 'false'
                 PIXELFLUX_WAYLAND: 'false'
                 SELKIES_USE_CPU: true|locked
@@ -954,9 +960,11 @@ jobs:
           volumes:
             config:
           YML
-          export COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT_NAME-p4" COMPOSE_FILE="$PWD/p4/compose.yaml"
+          export COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT_NAME-p4" COMPOSE_FILE="$PWD/p4/compose.yml"
+          export DDG_PASSWORD="$PASSWORD"
+          sed -i "s/:P4_TAG$/:$COMPOSE_PROJECT_NAME/" "$COMPOSE_FILE"
           docker compose config -q
-          docker compose build webtop
+          docker compose -f "$COMPOSE_FILE" -f p4/build.yml build webtop
           trap 'docker compose logs --no-color --tail 100 webtop 2>&1 | sed "s/$PASSWORD/[masked]/g" > evidence/P4-webtop.log || true; docker compose down --timeout 20' EXIT
           docker compose up -d --no-build --pull never
           bash lab/ready
@@ -985,14 +993,84 @@ jobs:
           SH
           echo 'P4 image, prefix copy, volume reuse and shortcut preservation passed. Application not launched in this test.' | tee evidence/P4.txt >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Retain diagnostics and screenshots for one day
+      - name: P4 · Export the tested image and standalone Compose file
+        id: p4_export
+        if: ${{ !cancelled() && steps.preinstall.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          if ! command -v zstd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zstd
+          fi
+          bundle="$RUNNER_TEMP/ddg-export"
+          mkdir "$bundle"
+          cp p4/compose.yml "$bundle/"
+          cd "$bundle"
+          # Use the unexpanded Compose file. Do not export the test password or /config.
+          if grep -Fq -- "$PASSWORD" compose.yml; then exit 1; fi
+          image=$(DDG_PASSWORD="$PASSWORD" docker compose -f compose.yml config --images)
+          [[ "$image" == "local/ddg-lab:${COMPOSE_PROJECT_NAME}-p4" ]]
+          archive=duckduckgo-webtop-linux-amd64.tar.zst
+          docker image save "$image" | zstd -T0 -3 -c | split -b 1900M -d -a 3 - "$archive.part"
+          parts=("$archive".part[0-9][0-9][0-9])
+          cat "${parts[@]}" | zstd -t
+          if (( ${#parts[@]} == 1 )); then mv "${parts[0]}" "$archive"; fi
+          cat > INSTALL.md <<'INSTRUCTIONS'
+          # DuckDuckGo Webtop · P4 实验镜像
+
+          适用于 Linux amd64、Docker Engine 和 Compose V2。已验证 KDE、Wine 前缀复制、容器重建和快捷方式保护。
+          镜像包含官方 MSIX 解包文件，未完成 MSIX 注册。DuckDuckGo 在 Wine 下仍可能无法打开，未验证网页渲染。
+
+          ## 导入和启动
+
+          将本次 ZIP 完整解压到空目录。不要混用不同运行的分卷。在该目录用 Bash 执行以下命令。
+
+          ```bash
+          set -euo pipefail
+          umask 077
+          if [[ ! -e .env && ! -L .env ]]; then
+            password=$(openssl rand -hex 24)
+            printf 'DDG_PASSWORD=%s\n' "$password" > .env
+            unset password
+          fi
+          archive=duckduckgo-webtop-linux-amd64.tar.zst
+          if [[ -f "$archive" ]]; then
+            zstd -dc "$archive" | docker image load
+          else
+            cat "$archive".part[0-9][0-9][0-9] | zstd -dc | docker image load
+          fi
+          docker compose -f compose.yml up -d --no-build --pull never webtop
+          ```
+
+          打开 https://127.0.0.1:3193/ ，使用账号 `probe` 和本地 `.env` 内的密码。默认使用自签名证书。
+          Host 网络下仅监听回环地址，需预留 3192、3193 端口。在 KDE 桌面或应用菜单中手动启动实验程序。
+
+          ## 配置与重建
+
+          首次启动将模板复制到命名卷中的 `/config/.wine-duckduckgo`。已有前缀及自定义快捷方式会保留。
+          更新前先备份配置卷。导入新镜像后替换原目录中的 compose.yml，保留 .env 和项目名，再执行上述启动命令。
+          停止并保留卷可用 `docker compose -f compose.yml down`。不要加 `-v`。
+          INSTRUCTIONS
+          du -h ./*
+
+      - name: Upload P4 experimental Webtop bundle for three days
+        if: ${{ !cancelled() && steps.p4_export.outcome == 'success' }}
+        uses: actions/upload-artifact@main
+        with:
+          name: duckduckgo-webtop-p4-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ddg-export/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+      - name: Retain diagnostics and screenshots for three days
         if: always()
         uses: actions/upload-artifact@main
         with:
           name: ddg-webtop-${{ github.run_id }}-a${{ github.run_attempt }}
           path: evidence/
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 3
 
   windows-image:
     name: Resolve Windows reference runner
