@@ -305,10 +305,108 @@ jobs:
           docker compose up -d --pull always
           bash lab/ready
 
-      - name: R1 · Launch unpacked EXE as abc on a separate virtual display
+      - name: R1 · Diagnose Wine startup on isolated displays and launch only on the baseline
         id: direct
         run: |
           set -euo pipefail
+          cat > lab/observe.py <<'PY'
+          """Observe just this Xvfb and prefix. Only R1-dismiss may cancel verified installer dialogs."""
+          import os, re, subprocess, sys, time
+          from pathlib import Path
+          from PIL import ImageGrab
+
+          label, pid = sys.argv[1], int(sys.argv[2])
+          start = time.monotonic()
+          prefix = os.environ['WINEPREFIX']
+          display = os.environ['DISPLAY']
+          seen, sent = set(), set()
+          out = Path('/evidence')
+          def run(*args):
+              return subprocess.run(args, capture_output=True, text=True, errors='replace', timeout=4)
+
+          def snapshot(elapsed):
+              print('snapshot', elapsed, display, flush=True)
+              print(run('xwininfo','-root','-tree').stdout, flush=True)
+              for p in Path('/proc').glob('[0-9]*'):
+                  try:
+                      name = (p/'comm').read_text().strip()
+                      if not re.search(r'wine|rpcss|rundll|control|services|msiexec|explorer|plugplay|winedevice',name,re.I):
+                          continue
+                      env = (p/'environ').read_bytes().split(b'\0')
+                      if ('WINEPREFIX='+prefix).encode() not in env and ('DISPLAY='+display).encode() not in env:
+                          continue
+                      print('process',p.name,name,(p/'wchan').read_text().strip(),flush=True)
+                  except OSError:
+                      continue
+              try:
+                  ImageGrab.grab(xdisplay=display).save(out/f'{label}-{elapsed}s.png')
+              except Exception as exc:
+                  print('screenshot unavailable',exc,flush=True)
+
+          points = iter([3,15,60,120,170])
+          next_at = next(points)
+          while Path(f'/proc/{pid}').exists():
+              elapsed = int(time.monotonic()-start)
+              try:
+                  windows = run('xdotool','search','--onlyvisible','--name','^Wine (Mono|Gecko) Installer$')
+                  for wid in windows.stdout.split():
+                      title = run('xdotool','getwindowname',wid).stdout.strip()
+                      if title not in ('Wine Mono Installer','Wine Gecko Installer'):
+                          continue
+                      key = (wid,title)
+                      if key not in seen:
+                          print(f'DIALOG t={elapsed} id={wid} title={title}',flush=True)
+                          seen.add(key)
+                          snapshot(elapsed)
+                      if label=='R1-dismiss' and elapsed>=8 and key not in sent:
+                          if run('xdotool','windowfocus',wid).returncode:
+                              continue
+                          if run('xdotool','getwindowfocus').stdout.strip()!=wid:
+                              continue
+                          if run('xdotool','getwindowname',wid).stdout.strip()!=title:
+                              continue
+                          rc=run('xdotool','key','--clearmodifiers','Escape').returncode
+                          print(f'ESCAPE t={elapsed} id={wid} title={title} rc={rc}',flush=True)
+                          sent.add(key)
+                  if elapsed >= next_at:
+                      snapshot(elapsed)
+                      next_at = next(points, 999)
+              except (OSError,subprocess.TimeoutExpired) as exc:
+                  print('observer error',exc,flush=True)
+              time.sleep(1)
+          PY
+          cat > lab/boot <<'SH'
+          set -euo pipefail
+          label=$1
+          base="/evidence/$label"
+          echo "probe=$label DISPLAY=$DISPLAY overrides=$WINEDLLOVERRIDES prefix=$WINEPREFIX"
+          start=$SECONDS
+          rc=0
+          WINEDEBUG='err+all,warn+module,+timestamp,+pid,trace+wineboot,trace+service,trace+mscoree,trace+appwizcpl' \
+            timeout -k 5 180 wine wineboot.exe -i >"$base-boot.log" 2>&1 &
+          boot=$!
+          /usr/bin/python3 /opt/lab/observe.py "$label" "$boot" >"$base-observe.log" 2>&1 &
+          observer=$!
+          wait "$boot" || rc=$?
+          elapsed=$((SECONDS-start))
+          echo "BOOT $label rc=$rc elapsed=$elapsed" | tee "$base-result.txt"
+          wait "$observer" || echo "observer failed for $label"
+          # Query only after boot returns. An extra wine process during startup can change the experiment.
+          if [[ $rc == 0 ]]; then
+            query_rc=0
+            WINEDEBUG=err+all timeout -k 3 12 wine sc.exe query RpcSs >"$base-rpc.log" 2>&1 || query_rc=$?
+            echo "QUERY $label rc=$query_rc" >> "$base-result.txt"
+            if [[ $label != R1 && $query_rc == 0 ]] && grep -Eq 'STATE +: +1 +STOPPED' "$base-rpc.log"; then
+              # Only exercise on-demand service startup in a disposable control prefix.
+              start_rc=0
+              WINEDEBUG=err+all timeout -k 3 15 wine sc.exe start RpcSs >>"$base-rpc.log" 2>&1 || start_rc=$?
+              echo "START $label rc=$start_rc" >> "$base-result.txt"
+              WINEDEBUG=err+all timeout -k 3 12 wine sc.exe query RpcSs >>"$base-rpc.log" 2>&1 ||
+                echo "RPC requery failed for $label" >> "$base-result.txt"
+            fi
+          fi
+          exit "$rc"
+          SH
           cat > lab/session <<'SH'
           set -euo pipefail
           export HOME=/config WINEPREFIX=/config/.wine-duckduckgo WINEARCH=win64
@@ -316,6 +414,15 @@ jobs:
           export WINEDEBUG=err+all,warn+module
           export DOTNET_ROOT='C:\Program Files\dotnet'
           stage=$1
+          case "$stage" in
+            R1-no-mono) WINEDLLOVERRIDES+=';mscoree=' ;;
+            R1-no-gecko) WINEDLLOVERRIDES+=';mshtml=' ;;
+            R1-no-both) WINEDLLOVERRIDES+=';mscoree,mshtml=' ;;
+          esac
+          if [[ $stage == R1-* ]]; then
+            WINEPREFIX="/config/.wine-probe-$stage"
+            [[ ! -e $WINEPREFIX ]] || { echo 'Expected a clean control prefix'; exit 1; }
+          fi
           exe="/opt/duckduckgo/$(cat /opt/lab/entry)"
           cd "$(dirname "$exe")"
           log="/evidence/$stage.log"
@@ -346,8 +453,10 @@ jobs:
             timeout 15 "$server" -w || true
           }
           trap stop_wine EXIT
-          if [[ $stage == R1 ]]; then
-            timeout 180 wine wineboot.exe -i
+          if [[ $stage == R1* ]]; then
+            bash /opt/lab/boot "$stage"
+            if [[ $stage != R1 ]]; then exit 0; fi
+            echo 'Wine boot complete, configuring Windows 11'
             timeout 40 wine winecfg.exe -v win11
           elif [[ $stage == R2 ]]; then
             /usr/bin/python3 /opt/lab/repair.py "$exe"
@@ -400,14 +509,58 @@ jobs:
           set -euo pipefail
           result=0
           timeout -k 10 360 docker compose exec -T -u abc webtop \
-            xvfb-run -a -n 91 -s '-screen 0 1440x900x24 -nolisten tcp' \
+            xvfb-run -a -n "${2:-91}" -s '-screen 0 1440x900x24 -nolisten tcp' \
             bash /opt/lab/session "$1" || result=$?
           if [[ -f "evidence/$1.log" ]]; then
             tail -n 60 "evidence/$1.log" | sed 's/^/wine | /'
           fi
           exit "$result"
           SH
-          if bash lab/virtual R1; then
+          docker compose exec -T -u abc webtop df -h /config
+          # Keep the original prefix and its acceptance gate. Control prefixes never launch DuckDuckGo.
+          declare -A workers
+          for pair in R1:91 R1-no-mono:101 R1-no-gecko:111 R1-no-both:121; do
+            name=${pair%:*}
+            bash lab/virtual "$name" "${pair#*:}" >"evidence/$name-driver.log" 2>&1 &
+            workers[$name]=$!
+          done
+          baseline=1
+          for name in R1 R1-no-mono R1-no-gecko R1-no-both; do
+            rc=0
+            wait "${workers[$name]}" || rc=$?
+            echo "$name session rc=$rc"
+            if [[ $name == R1 ]]; then baseline=$rc; fi
+          done
+          if grep -Eq '^BOOT R1 rc=(124|137) ' evidence/R1-result.txt &&
+             grep -q '^DIALOG ' evidence/R1-observe.log; then
+            # Repeat in another fresh prefix, cancelling only recognized Wine installer dialogs.
+            dismiss_rc=0
+            bash lab/virtual R1-dismiss 131 >evidence/R1-dismiss-driver.log 2>&1 || dismiss_rc=$?
+            echo "R1-dismiss session rc=$dismiss_rc"
+          fi
+          {
+            echo '### Wine first-start diagnostics'
+            echo '~~~text'
+            for file in evidence/R1*-driver.log; do
+              base=${file%-driver.log}
+              echo "=== $base ==="
+              if [[ ! -s $base-result.txt ]]; then
+                echo 'NO BOOT RESULT'
+                tail -10 "$file"
+                continue
+              fi
+              cat "$base-result.txt"
+              grep -E '^(DIALOG|ESCAPE|observer error|screenshot unavailable)' "$base-observe.log" | head -12 || true
+              grep -Ei 'Wine (Mono|Gecko) Installer|^process .*rpcss' "$base-observe.log" | tail -4 || true
+              grep -E '^snapshot |^process |0x[[:xdigit:]]+ "' "$base-observe.log" | tail -16 || true
+              grep -Ei 'Failed to open RpcSs|Failed to marshal the interface|mono runtime|install_mono|install_gecko|wineboot:.*(updated|install)' "$base-boot.log" | head -12 || true
+              if [[ -f $base-rpc.log ]]; then tail -25 "$base-rpc.log"; fi
+              tail -4 "$base-boot.log"
+            done
+            echo '~~~'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          tail -60 evidence/R1-driver.log
+          if [[ $baseline == 0 ]]; then
             echo 'direct=pass' >> "$GITHUB_OUTPUT"
           else
             if ! grep -q '^Starting /opt/duckduckgo/' evidence/R1.log; then
