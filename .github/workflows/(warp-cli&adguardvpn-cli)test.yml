@@ -1580,7 +1580,7 @@ jobs:
           fi
           exit "$trace_rc"
 
-      - name: (R1.5 / P4-A) Autonomous Compose and AdGuard-only restart (WARP ON, QUIC)
+      - name: (R1.5 / P4-B) Autonomous Compose and 3proxy-only restart (WARP ON, QUIC)
         id: warp-cli_and_adguardvpn-cli_compose_test
         if: ${{ !cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
         continue-on-error: true
@@ -1588,7 +1588,7 @@ jobs:
         run: |
           set -euo pipefail
           # WARP MDM still uses the F6 secret. Mount the generated AdGuard file directly.
-          # One Compose startup and a single AdGuard restart. Each service initializes itself.
+          # One Compose startup and a single 3proxy restart. Each service initializes itself.
           test -n "${SOCKS_PASSWORD:?Missing job-local SOCKS password}"
           test -s "$RUNNER_TEMP/mdm.xml"
           test -s "$ADGUARD_CONFIG"
@@ -1887,15 +1887,15 @@ jobs:
           config_before="$(sudo sha256sum -- "$ADGUARD_CONFIG")"
           compose up -d
 
-          # P4-A restarts only AdGuard, after a complete R1.5 pass.
-          # Observe the real SOCKS listener in the shared namespace, without making a dummy connection.
+          # P4-B restarts only 3proxy after a complete R1.5 pass.
+          # Observe each listener in its own network namespace without a dummy connection.
           warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli-r15)"
           [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]]
           wait_for_socks() {
-            timeout 195s sudo nsenter -t "$warp_pid" -n -- sh -ec '
-              until ss -H -ltn "sport = :14664" | grep -q .; do sleep 1; done'
+            timeout 195s sudo nsenter -t "$1" -n -- sh -ec '
+              until ss -H -ltn "sport = :$1" | grep -q .; do sleep 1; done' sh "$2"
           }
-          wait_for_socks
+          wait_for_socks "$warp_pid" 14664
           assert_warp_on() {
             timeout -k 1s 8s docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos status |
               grep -Fx 'Status update: Connected'
@@ -1978,8 +1978,6 @@ jobs:
                     test "$code" = 287082
                     printf "R1.5 public TOTP stdin handoff=PASS\n"
                   '
-              else
-                echo "P4-A first_http_200_ms=$(elapsed_ms)"
               fi
               curl_start="$(probe_time)"
               printf 'proxy-user = "runner:%s"\n' "$SOCKS_PASSWORD" |
@@ -2001,6 +1999,7 @@ jobs:
               --connect-timeout 5 --max-time 20 \
               --write-out "\n$phase 3proxy chain http=%{http_code} tls=%{ssl_verify_result}\n" \
               https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http || proxy_rc=$?
+            if [[ "$phase" == P4-B && "$proxy_rc" == 0 ]]; then echo "P4-B proxy_http_200_ms=$(elapsed_ms)"; fi
             after="$(count_proxy_queries)"
             printf '%s 3proxy ECS queries: %s -> %s\n' "$phase" "$before" "$after"
             assert_warp_on
@@ -2021,15 +2020,11 @@ jobs:
             if (( trace_rc != 0 || proxy_rc != 0 )); then
               return "$(( trace_rc != 0 ? trace_rc : proxy_rc ))"
             fi
-            # Restrict handshakes to this process, even when the restarted CLI reuses upstream IDs.
+            # AdGuard can reuse its H3 handshake. Each request needs a fresh CONNECT and tunnel.
             timeout -k 1s 10s docker logs --since "$started" --timestamps adguardvpn-cli-r15 2>&1 | python3 -c '
           import re, sys
           phase = sys.argv.pop(1)
           logs = [line.partition(" ") for line in sys.stdin]
-          if phase == "P4-A":
-              if not any("R1.5 AdGuard read-only file copied equality=PASS" in msg for _, _, msg in logs):
-                  sys.exit("::error::P4-A missing fresh configuration copy evidence")
-              print("P4-A fresh configuration copy=PASS")
           passed = 0
           for label, start, end in zip(("host", "curl", "3proxy"), sys.argv[1:-1], sys.argv[2:], strict=True):
               window = "".join(msg for ts, _, msg in logs if start <= ts < end)
@@ -2053,41 +2048,54 @@ jobs:
             echo "$phase autonomous startup WARP=ON QUIC business=PASS H3=3/3 (cleanup pending)"
           }
 
-          adguard_before="$(service_state adguardvpn-cli-r15)"
-          read -r old_id old_start <<< "$adguard_before"
-          verify_chain R1.5 "$old_start"
+          proxy_config() {
+            local cfg="/proc/$1/root/etc/3proxy/3proxy.cfg" stamp
+            sudo test -s "$cfg" || return 1
+            stamp="$(sudo stat -Lc %Y "$cfg")" || return 1
+            sudo sha256sum -- "$cfg" | awk -v stamp="$stamp" '{print stamp, $1}'
+          }
+          peers="$(service_state warp-cli-r15 adguardvpn-cli-r15)"
+          adguard_start="$(docker inspect -f '{{.State.StartedAt}}' adguardvpn-cli-r15)"
+          verify_chain R1.5 "$adguard_start"
 
-          # Restart the same container once. Do not reapply configuration or reconnect from the host.
-          peers_before="$(service_state warp-cli-r15 3proxy-r15)"
-          [[ "$(service_state adguardvpn-cli-r15)" == "$adguard_before" ]]
-          echo 'P4-A restarting adguardvpn_cli only'
+          # Restart only 3proxy. Its own command must rebuild the tmpfs configuration.
+          proxy_before="$(service_state 3proxy-r15)"
+          read -r old_id old_start <<< "$proxy_before"
+          original="$(proxy_config "$(docker inspect -f '{{.State.Pid}}' 3proxy-r15)")"
+          read -r old_stamp old_hash <<< "$original"
+          echo 'P4-B restarting proxy only'
           restart_ms="$(date +%s%3N)"
-          timeout -k 2s 40s docker compose -f "$compose_file" restart --no-deps adguardvpn_cli
-          adguard_after="$(service_state adguardvpn-cli-r15)"
-          read -r new_id new_start <<< "$adguard_after"
+          timeout -k 2s 40s docker compose -f "$compose_file" restart --no-deps proxy
+          proxy_after="$(service_state 3proxy-r15)"
+          read -r new_id new_start <<< "$proxy_after"
           if [[ "$new_id" != "$old_id" || -z "$new_start" || "$new_start" == "$old_start" ]]; then
-            echo '::error::P4-A expected the same AdGuard container with a new start time'
+            echo '::error::P4-B expected the same 3proxy container with a new start time'
             exit 1
           fi
-          echo "P4-A AdGuard same_id=PASS started_before=$old_start started_after=$new_start"
-          wait_for_socks
-          echo "P4-A socks_listening_ms=$(elapsed_ms)"
-          adguard_pid="$(docker inspect -f '{{.State.Pid}}' adguardvpn-cli-r15)"
-          warp_ns="$(sudo readlink "/proc/$warp_pid/ns/net")"
-          [[ -n "$warp_ns" && "$(sudo readlink "/proc/$adguard_pid/ns/net")" == "$warp_ns" ]]
-          echo 'P4-A shared network namespace=PASS'
-          verify_chain P4-A "$new_start"
-          if [[ "$(service_state warp-cli-r15 3proxy-r15)" != "$peers_before" ||
-                "$(service_state adguardvpn-cli-r15)" != "$adguard_after" ]]; then
-            echo '::error::P4-A unexpected restart or container replacement'
+          echo "P4-B 3proxy same_id=PASS started_before=$old_start started_after=$new_start"
+          proxy_pid="$(docker inspect -f '{{.State.Pid}}' 3proxy-r15)"
+          [[ "$proxy_pid" =~ ^[1-9][0-9]*$ ]]
+          wait_for_socks "$proxy_pid" 1080
+          echo "P4-B proxy_listening_ms=$(elapsed_ms)"
+          rebuilt="$(proxy_config "$proxy_pid")"
+          read -r new_stamp new_hash <<< "$rebuilt"
+          if [[ -z "$old_hash" || "$old_hash" != "$new_hash" || "$new_stamp" -le "$old_stamp" ]]; then
+            echo '::error::P4-B 3proxy configuration not regenerated identically'
+            exit 1
+          fi
+          echo 'P4-B 3proxy config regenerated=PASS'
+          verify_chain P4-B "$adguard_start"
+          if [[ "$(service_state warp-cli-r15 adguardvpn-cli-r15)" != "$peers" ||
+                "$(service_state 3proxy-r15)" != "$proxy_after" ]]; then
+            echo '::error::P4-B unexpected restart or container replacement'
             exit 1
           fi
           if [[ "$(sudo sha256sum -- "$ADGUARD_CONFIG")" != "$config_before" ]]; then
-            echo '::error::P4-A original account configuration changed'
+            echo '::error::P4-B original account configuration changed'
             exit 1
           fi
-          echo "P4-A WARP_unchanged=PASS 3proxy_unchanged=PASS config_unchanged=PASS verified_ms=$(elapsed_ms)"
-          echo 'P4-A result=PASS (cleanup pending)'
+          echo "P4-B WARP_unchanged=PASS AdGuard_unchanged=PASS config_unchanged=PASS verified_ms=$(elapsed_ms)"
+          echo 'P4-B result=PASS (cleanup pending)'
 
       - name: (R1.6) Probe Compose config generator capabilities
         id: adguardvpn-cli_compose_generator_probe
