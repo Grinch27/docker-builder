@@ -13,6 +13,7 @@ name: "(warp-cli&adguardvpn-cli)test"
       - main
     paths:
       - '.github/workflows/(warp-cli&adguardvpn-cli)test.yml'
+      - 'deploy/warp-adguardvpn/compose.yml'
       - 'application/cloudflare-warp/latest.Dockerfile'
       - 'application/adguardvpn-cli/release.Dockerfile'
 
@@ -930,7 +931,7 @@ jobs:
             --tag local/adguardvpn-cli:release \
             application/adguardvpn-cli
 
-      - name: (R0) Build the AdGuard PTY generator
+      - name: (R0) Build the deployment Compose PTY generator
         id: adguard_generator
         if: ${{ !cancelled() && steps.adguardvpn-cli_build.outcome == 'success' }}
         timeout-minutes: 10
@@ -940,287 +941,9 @@ jobs:
           umask 077
           root="$(mktemp -d "$RUNNER_TEMP/adguard-accounts.XXXXXXXX")"
           echo "ADGUARD_ACCOUNT_ROOT=$root" >> "$GITHUB_ENV"
-          compose_file="$root/compose.adguard-config.yml"
-          printf '*\n' > "$root/.dockerignore"
-          cat > "$compose_file" <<'COMPOSE'
-          name: adguard-gen-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}
-          services:
-            generate:
-              build:
-                context: .
-                dockerfile_inline: |
-                  FROM local/adguardvpn-cli:release
-                  RUN apk add --no-cache python3
-              platform: linux/amd64
-              restart: "no"
-              devices: ["/dev/net/tun:/dev/net/tun"]
-              networks:
-                vpn:
-                  mac_address: "${MAC_CONTAINER}"
-              dns: ["${WARP_GATEWAY_V4}", "${WARP_GATEWAY_V6}"]
-              cap_drop: [ALL]
-              cap_add: [DAC_OVERRIDE]
-              security_opt: [no-new-privileges:true]
-              tmpfs:
-                - /root:mode=0700
-                - /tmp:mode=1777
-              volumes:
-                - type: bind
-                  source: "${CONFIG_DIR:?Missing account directory}"
-                  target: /out
-                  bind:
-                    create_host_path: false
-              secrets: [account]
-              entrypoint: [timeout, -s, KILL, "150", python3, -I, -u, -c]
-              command:
-                - |
-                  import base64, errno, hmac, json, os, pty, re, select
-                  import signal, subprocess, termios, time
-                  from pathlib import Path
-
-                  os.umask(0o077)
-                  target = Path("/out/adguardvpn-cli.conf")
-                  if target.exists():
-                      raise SystemExit("Account output already exists")
-
-                  account = json.loads(Path("/run/secrets/account").read_bytes())
-                  user = account["username"].encode()
-                  password = account["password"].encode()
-                  key = base64.b32decode(account["totp"]) if "totp" in account else None
-
-                  cli = "adguardvpn-cli"
-                  source = Path("/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf")
-                  for setting, value in [("set-mode", "socks"), ("set-telemetry", "off"),
-                                         ("set-crash-reporting", "off"), ("set-show-hints", "off")]:
-                      operation = subprocess.run([cli, "config", setting, value], stdin=subprocess.DEVNULL,
-                                                 capture_output=True, timeout=10)
-                      if operation.returncode or b"cannot encrypt config file" in (operation.stdout + operation.stderr).lower():
-                          raise SystemExit("Config initialization failed. Check the CLI and network MAC.")
-
-                  # Initialization can create an unauthenticated config. Compare privately before
-                  # running license, which can itself touch the file. Never log either payload.
-                  def config_bytes():
-                      return source.read_bytes() if source.is_file() else b""
-
-                  def check_license(timeout):
-                      try:
-                          result = subprocess.run([cli, "license"], stdin=subprocess.DEVNULL,
-                                                  capture_output=True, timeout=timeout)
-                      except subprocess.TimeoutExpired:
-                          return "timeout", False
-                      except OSError:
-                          return "unavailable", False
-                      data = re.sub(rb"\x1b\[[0-9;]*m", b"", (result.stdout + b"\n" + result.stderr).lower())
-                      identities = re.findall(rb"[^\s<>()\[\],:]+@[a-z0-9.-]+", data)
-                      return result.returncode, result.returncode == 0 and user.lower() in identities
-
-                  # Output labels only. An exit code alone cannot distinguish MFA from email.
-                  email_prompt = re.compile(rb"unusual login|sent to (?:your )?(?:e-?mail|inbox)|e-?mail verification|check your e-?mail")
-                  browser_prompt = re.compile(rb"open link in browser|speed up check")
-                  bad_code = re.compile(rb"(?:incorrect|invalid|expired|wrong)\s+(?:(?:mfa|2fa|totp|verification)\s+)?(?:code|otp)")
-                  responses = (
-                      ("email", email_prompt),
-                      ("browser", browser_prompt),
-                      ("code_rejected", bad_code),
-                      ("code_rejected", re.compile(rb"(?:2fa|mfa|totp|verification) code (?:is )?(?:invalid|incorrect|expired|wrong)|invalid totp")),
-                      ("rate_limit", re.compile(rb"too many (?:requests|attempts)|rate limit|try again later")),
-                      ("account", re.compile(rb"account (?:is )?(?:locked|blocked|disabled|suspended)|user (?:is )?not registered|invalid credentials|(?:invalid|incorrect|wrong) (?:username|password)")),
-                      ("network", re.compile(rb"timed out|timeout|cannot resolve|could not resolve|connection (?:refused|reset|failed)|network (?:error|is unreachable)|tls handshake|certificate verify")),
-                      ("config", re.compile(rb"cannot (?:encrypt|decrypt) config file")),
-                      ("login_success", re.compile(rb"successfully logged in|logged in successfully")),
-                      ("request_failed", re.compile(rb"request failed|unknown error")),
-                  )
-
-                  def classify(data):
-                      return next((label for label, pattern in responses if pattern.search(data)),
-                                  "unknown" if data.strip() else "empty")
-
-                  before_login = config_bytes()
-                  # Keep the tested terminal geometry and never log PTY content.
-                  pid, fd = pty.fork()
-                  if pid == 0:
-                      try:
-                          termios.tcsetwinsize(0, (40, 160))
-                          os.environ["TERM"] = "xterm"
-                          os.execlp(cli, cli, "login", "--username", user, "--password", password)
-                      except (OSError, termios.error):
-                          os._exit(127)
-
-                  started = time.monotonic()
-                  deadline = started + 90
-                  tail = b""
-                  sent = matched = received = ansi = cursor = echo_off = False
-                  category = "none"
-                  candidate = b""
-                  stable_since = started
-                  status = None
-                  eof = drained_data = False
-                  clean = b""
-                  exit_code = drain_until = stop_at = None
-                  blocked = None
-                  # Only submit on a recognized, stable input prompt. Redraws of the
-                  # same prompt must not restart the timer or prevent a deadline check.
-                  challenge = re.compile(
-                      rb"^(?:(?:please\s+)?(?:enter|input|provide|type)\s+(?:(?:your|the|a)\s+)?)?"
-                      rb"(?:(?:mfa|2fa|totp|authenticator(?: app)?|authentication|two[- ]factor|one[- ]time)"
-                      rb"(?:\s+verification)?\s+|verification\s+)?(?:code|otp)(?:\s+required)?\s*[:?]\s*\Z"
-                      rb"|^(?:2fa|mfa|totp)\s*:\s*\Z"
-                      rb"|(?:^|\s)(?:2fa|mfa|totp|authenticator(?: app)?)\s+(?:verification\s+)?code(?:\s+required)?\s*[:?]?\s*\Z"
-                      rb"|^(?:please\s+)?(?:enter|input|provide|type)\s+(?:(?:your|the)\s+)?(?:verification|authentication)\s+code\Z"
-                  )
-                  print(f"R0.2 pty_created=yes totp_configured={key is not None}")
-                  try:
-                      while time.monotonic() < deadline:
-                          if eof:
-                              time.sleep(0.05)
-                          elif select.select([fd], [], [], 0.1)[0]:
-                              try:
-                                  chunk = os.read(fd, 4096)
-                              except OSError as exc:
-                                  if exc.errno != errno.EIO:
-                                      raise
-                                  chunk = b""
-                              eof = not chunk
-                              if chunk:
-                                  received = True
-                                  tail = (tail + chunk)[-16384:]
-                                  ansi |= b"\x1b" in tail
-                                  cursor |= b"\x1b[6n" in tail
-                                  clean = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", tail).lower()
-                                  drained_data |= pid is None
-                                  if sent:
-                                      # A terminal echo alone is not a CLI response.
-                                      clean = clean.removeprefix(payload[:-1]).lstrip(b"\r\n")
-                                      # No further input. Give an explicit failure a short window
-                                      # to finish printing and return its own exit status.
-                                      label = classify(clean)
-                                      if label in ("email", "browser", "code_rejected") and blocked is None:
-                                          blocked = label
-                                          stop_at = time.monotonic() + 1
-                                  else:
-                                      if email_prompt.search(clean):
-                                          category = "email"
-                                          raise SystemExit("Email verification required. No config exported.")
-                                      if browser_prompt.search(clean):
-                                          category = "browser"
-                                          raise SystemExit("Browser authorization required. No config exported.")
-                                      line = re.split(rb"[\r\n]", clean.strip())[-1].strip()
-                                      # CLI 1.9.4 can display this prompt before any code is submitted.
-                                      # A split read may deliver the trailing colon in the next chunk.
-                                      rejection = bad_code.search(clean)
-                                      legacy = re.fullmatch(rb"incorrect 2fa code\s*:", line)
-                                      partial = line == b"incorrect 2fa code"
-                                      if rejection and not ((legacy or partial) and rejection.start() == len(clean.rstrip()) - len(line)):
-                                          category = "pre_submit_error"
-                                          raise SystemExit("Verification error. No further input sent.")
-                                      current = line if legacy or (not partial and challenge.search(line)) else b""
-                                      if current != candidate:
-                                          candidate = current
-                                          stable_since = time.monotonic()
-                                      if candidate:
-                                          if not matched:
-                                              print("R0.2 prompt_matched=yes")
-                                          matched = True
-                                          category = "mfa" if re.search(rb"mfa|2fa|totp|authenticator|two[- ]factor", line) else "code"
-                                      else:
-                                          category = "unknown"
-
-                          if pid is not None:
-                              done, status = os.waitpid(pid, os.WNOHANG)
-                              if done:
-                                  pid = None
-                                  exit_code = os.waitstatus_to_exitcode(status)
-                                  print(f"R0.2 login_exit={exit_code}")
-                                  # The PTY can contain more than one read after the child exits.
-                                  drain_until = time.monotonic() + 1
-                          if pid is None:
-                              if eof or time.monotonic() >= drain_until:
-                                  break
-                              continue
-                          if stop_at is not None and time.monotonic() >= stop_at:
-                              raise SystemExit("Verification failed. No further input sent.")
-                          if eof or sent:
-                              continue
-                          try:
-                              echo_off |= not bool(termios.tcgetattr(fd)[3] & termios.ECHO)
-                          except termios.error:
-                              pass  # A closing PTY may stop reporting terminal attributes.
-                          now = time.monotonic()
-                          if not candidate or now - started < 3 or now - stable_since < 0.25:
-                              continue
-                          if key is None:
-                              raise SystemExit("Additional verification required for password account. No config exported.")
-                          # Keep reading the terminal while waiting for a fresh 30-second window.
-                          timestamp = time.time()
-                          if timestamp % 30 > 26:
-                              continue
-                          digest = hmac.digest(key, (int(timestamp) // 30).to_bytes(8, "big"), "sha1")
-                          offset = digest[-1] & 15
-                          number = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
-                          payload = f"{number % 1000000:06d}\r".encode()
-                          if os.write(fd, payload) != len(payload):
-                              raise SystemExit("Incomplete terminal write. No retry.")
-                          sent = True
-                          tail = clean = b""  # Classify only new output after submission.
-                          print("R0.2 totp_submitted=yes enter_submitted=yes")
-                      else:
-                          stage = "after_submission" if sent else "before_submission" if matched else "before_prompt"
-                          raise SystemExit(f"Login timed out. R0.2 timeout_stage={stage}")
-                      if exit_code != 0 or blocked or not eof:
-                          raise SystemExit("Login failed or PTY output incomplete. No config exported.")
-                  finally:
-                      try:
-                          rows, cols = termios.tcgetwinsize(fd)
-                      except (OSError, termios.error):
-                          rows, cols = 0, 0
-                      print(f"R0.2 tty_size={cols}x{rows} terminal_output={received} prompt_category={category} prompt_matched={matched} "
-                            f"totp_submitted={sent} ansi={ansi} cursor_query={cursor} echo_off={echo_off}")
-                      os.close(fd)
-                      if pid is not None:
-                          try:
-                              os.kill(pid, signal.SIGKILL)
-                          except ProcessLookupError:
-                              pass
-                          os.waitpid(pid, 0)
-
-                      label = blocked or classify(clean)
-                      print(f"R0.2 response_stage={'after_submission' if sent else 'before_submission'} "
-                            f"response_category={label} pty_eof={eof} drained_data={drained_data}")
-                      after_login = config_bytes()
-                      print(f"R0.2 config_before={bool(before_login)} config_after={bool(after_login)} "
-                            f"config_changed={before_login != after_login}")
-                      # Diagnostic only on failure. A matching license never overrides a failed login.
-                      license_exit, verified = check_license(30 if exit_code == 0 and not blocked and eof else 10)
-                      print(f"R0.2 license_exit={license_exit} account_match={verified}")
-
-                  if not verified:
-                      raise SystemExit("Could not confirm account via license. No config exported.")
-                  print(f"R0.2 login=PASS totp_configured={key is not None} totp_submitted={sent}")
-                  # Export a separate file before logging out of the disposable CLI profile.
-                  try:
-                      if not after_login or not config_bytes():
-                          raise SystemExit("No config generated")
-                      with target.open("xb") as output:
-                          output.write(source.read_bytes())
-                      print("R0.2 account verified, config exported")
-                  finally:
-                      try:
-                          result = subprocess.run([cli, "logout"], stdin=subprocess.DEVNULL,
-                                                  capture_output=True, timeout=10)
-                      except subprocess.TimeoutExpired:
-                          raise SystemExit("R0.2 logout timed out") from None
-                      print(f"R0.2 logout_exit={result.returncode}")
-                      if result.returncode:
-                          raise SystemExit("R0.2 logout failed")
-
-          networks:
-            vpn:
-              external: true
-              name: "${WARP_NETWORK}"
-          secrets:
-            account:
-              environment: ADGUARD_ONE_ACCOUNT
-          COMPOSE
+          mkdir -p "$root/.build" "$root/config/warp"
+          cp deploy/warp-adguardvpn/compose.yml "$root/compose.yml"
+          docker compose -f "$root/compose.yml" --profile setup build --pull generate
 
           # Run in each consumer against a private copy. Keep the account file immutable.
           cat > "$root/load.sh" <<'LOAD'
@@ -1251,8 +974,6 @@ jobs:
           } </dev/null >/dev/null
           LOAD
 
-          # Build once, before the account step receives credentials.
-          CONFIG_DIR="$root" docker compose -f "$compose_file" build generate
 
       - name: (R0.2) Generate AdGuard VPN account configs via Compose
         id: adguard_accounts
@@ -1270,80 +991,44 @@ jobs:
           set +x
           umask 077
           python3 -I -u - "$ADGUARD_ACCOUNT_ROOT" <<'PY'
-          import base64, json, os, re, stat, subprocess, sys
+          import json, os, re, subprocess, sys
           from pathlib import Path
 
           root = Path(sys.argv[1])
-          compose = ["docker", "compose", "-f", str(root / "compose.adguard-config.yml")]
-          def unique(pairs):
-              obj = dict(pairs)
-              if len(obj) != len(pairs):
-                  raise SystemExit("Duplicate account alias or field")
-              return obj
-
-          baseline = {name: os.environ.pop("ACCOUNT_secret_" + name.upper(), "")
-                      for name in ("username", "password", "totp")}
+          baseline = {field: os.environ.pop("ACCOUNT_secret_" + field.upper(), "")
+                      for field in ("username", "password", "totp")}
           raw = os.environ.pop("ADGUARD_ACCOUNTS_JSON", None)
           if raw is None:
-              accounts = {"secret": baseline}
-          else:
-              try:
-                  accounts = json.loads(raw, object_pairs_hook=unique)
-              except (ValueError, RecursionError):
-                  raise SystemExit("Invalid account JSON") from None
-
+              raw = json.dumps({"secret": baseline})
+          try:
+              accounts = json.loads(raw)
+          except (ValueError, RecursionError):
+              raise SystemExit("Invalid account JSON") from None
           if not isinstance(accounts, dict) or not accounts:
               raise SystemExit("Expected a non-empty account object")
           active = os.environ.get("ADGUARD_ACTIVE_ACCOUNT") or next(iter(accounts))
-          if active not in accounts:
-              raise SystemExit("Unknown active account")
-          for alias, account in accounts.items():
-              if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,47}", alias):
-                  raise SystemExit("Invalid account alias")
-              if not isinstance(account, dict) or set(account) not in (
-                      {"username", "password"}, {"username", "password", "totp"}):
-                  raise SystemExit(f"Invalid fields for {alias}")
-              if any(not isinstance(v, str) or not v.strip() or "\0" in v for v in account.values()):
-                  raise SystemExit(f"Empty or invalid field for {alias}")
-              if "totp" in account:
-                  seed = "".join(account["totp"].split()).upper()
-                  try:
-                      if not re.fullmatch(r"[A-Z2-7]+=*", seed):
-                          raise ValueError
-                      if "=" not in seed:
-                          seed += "=" * (-len(seed) % 8)
-                      if base64.b32encode(base64.b32decode(seed)).decode() != seed:
-                          raise ValueError
-                  except ValueError:
-                      raise SystemExit(f"Invalid TOTP seed for {alias}") from None
-                  account["totp"] = seed
+          if active not in accounts or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,47}", active):
+              raise SystemExit("Invalid active account")
 
-          os.environ.pop("ADGUARD_ONE_ACCOUNT", None)
-          os.environ["CONFIG_DIR"] = str(root)
-          try:
-              for alias, account in accounts.items():
-                  folder = root / alias
-                  folder.mkdir(mode=0o700)
-                  print(f"R0.2 generate account={alias}")
-                  env = dict(os.environ, CONFIG_DIR=str(folder), ADGUARD_ONE_ACCOUNT=json.dumps(account))
-                  subprocess.run(compose + ["run", "--rm", "-T", "--no-deps", "generate"],
-                                 check=True, env=env)
-                  info = (folder / "adguardvpn-cli.conf").lstat()
-                  if (not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_uid != 0
-                          or stat.S_IMODE(info.st_mode) != 0o600 or stat.S_IMODE(folder.stat().st_mode) != 0o700):
-                      raise SystemExit(f"Invalid account output for {alias}")
-          finally:
-              subprocess.run(compose + ["down", "--volumes", "--remove-orphans"], check=True, timeout=25)
-
-          # Publish only after the whole batch and generator cleanup succeed.
+          # Pass only stdin to the deployment generator. It validates the entire batch before publishing.
+          compose = ["docker", "compose", "-f", str(root / "compose.yml")]
+          subprocess.run(compose + ["run", "--rm", "-T", "--no-deps", "generate"],
+                         input=raw.encode(), check=True)
+          # Let the runner traverse and clean private directories without changing root-owned files.
+          subprocess.run(["sudo", "find", str(root / "config"), "-type", "d", "-exec",
+                          "chown", f"{os.getuid()}:{os.getgid()}", "{}", "+"], check=True)
+          config = root / "config" / "adguard" / active / "adguardvpn-cli.conf"
+          if not config.is_file() or not config.stat().st_size:
+              raise SystemExit("Missing generated account config")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
-              print(f"ADGUARD_CONFIG={root / active / 'adguardvpn-cli.conf'}", file=out)
+              print(f"ADGUARD_CONFIG={config}", file=out)
               print(f"ADGUARD_INIT={root / 'load.sh'}", file=out)
+              print(f"ADGUARD_ACTIVE_ACCOUNT={active}", file=out)
           print(f"R0.2 generated={len(accounts)} active={active}")
           PY
 
-          # Generate a disposable, job-local proxy password; never reuse VPN credentials.
-          SOCKS_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+          SOCKS_PASSWORD="$(sudo cat "$ADGUARD_ACCOUNT_ROOT/config/proxy/socks.password")"
+          [[ "$SOCKS_PASSWORD" =~ ^[0-9a-f]{32}$ ]]
           echo "::add-mask::$SOCKS_PASSWORD"
           printf 'SOCKS_PASSWORD=%s\n' "$SOCKS_PASSWORD" >> "$GITHUB_ENV"
 
@@ -1608,288 +1293,22 @@ jobs:
           fi
           exit "$trace_rc"
 
-      - name: (R1.5 / P5-A) Autonomous Compose with portable config files (QUIC, 3proxy 8119)
+      - name: (R1.5 / P5-B) Run the deployment Compose with published images (QUIC, 3proxy 8119)
         id: warp-cli_and_adguardvpn-cli_compose_test
         if: ${{ !cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 12
+        env:
+          ADGUARD_DEBUG: "on"
         run: |
           set -euo pipefail
-          # Stage only the account selected by R0.2. All Compose inputs use paths relative to compose.yml.
           test -n "${SOCKS_PASSWORD:?Missing job-local SOCKS password}"
           test -s "$RUNNER_TEMP/mdm.xml"
           test -s "$ADGUARD_CONFIG"
           docker compose version
           umask 077
-          account_dir="$(dirname -- "$ADGUARD_CONFIG")"
-          ADGUARD_ACTIVE_ACCOUNT="$(basename -- "$account_dir")"
-          [[ "$ADGUARD_ACTIVE_ACCOUNT" =~ ^[A-Za-z][A-Za-z0-9_]{0,47}$ ]]
-          export ADGUARD_ACTIVE_ACCOUNT
-          deploy_dir="$(mktemp -d "$ADGUARD_ACCOUNT_ROOT/deploy.XXXXXXXX")"
+          deploy_dir="$ADGUARD_ACCOUNT_ROOT"
           compose_file="$deploy_dir/compose.yml"
-          cat > "$compose_file" <<'COMPOSE'
-          # ==================== R1.5 代理配置 ====================
-          # WARP 连接并创建接口后，AdGuard 在共享网络命名空间内使用 QUIC，绑定 CloudflareWARP。
-          # 127.0.0.1:14664 直连 AdGuard SOCKS5，127.0.0.1:8119 经 3proxy 转发。
-          # 3proxy 使用网桥网关上的 ECS 解析目标域名，父代理为 10.53.0.2:14664。
-          # 账号配置只读挂载，运行参数在各服务的 command 中设置。
-          name: warp-adguardvpn-r15
-          services:
-            # ========== Group 1 / Cloudflare WARP · 共享网络 ==========
-            warp_cli:
-              container_name: warp-cli-r15
-              image: local/cloudflare-warp:latest
-              platform: linux/amd64
-              pull_policy: never
-              restart: "no"
-              dns: &bridge_dns ["${WARP_GATEWAY_V4}", "${WARP_GATEWAY_V6}"]
-              networks:
-                warp_net:
-                  mac_address: "${MAC_CONTAINER}"
-                  ipv4_address: &warp_ip 10.53.0.2
-              ports:
-                - "127.0.0.1:14664:14664/tcp"
-              privileged: false
-              cap_drop:
-                - ALL
-              cap_add:
-                - NET_ADMIN
-                - NET_RAW
-              security_opt:
-                - no-new-privileges:true
-              devices:
-                - /dev/net/tun:/dev/net/tun
-              sysctls:
-                net.ipv6.conf.all.disable_ipv6: "0"
-                net.ipv6.conf.default.disable_ipv6: "0"
-              volumes:
-                - warp_start:/run/warp-start
-              secrets: [warp_mdm]
-              stdin_open: false
-              tty: false
-              entrypoint: []
-              command:
-                - /bin/sh
-                - -euc
-                - |
-                  umask 077
-                  mkdir --parents /var/lib/cloudflare-warp
-                  chmod 700 /var/lib/cloudflare-warp
-                  rm -f /var/lib/cloudflare-warp/mdm.xml
-                  cp /run/secrets/warp_mdm /var/lib/cloudflare-warp/mdm.xml
-                  test -s /var/lib/cloudflare-warp/mdm.xml
-                  chmod 600 /var/lib/cloudflare-warp/mdm.xml
-                  # Share one startup signal with AdGuard in this network namespace.
-                  ready="/run/warp-start/$$(readlink /proc/self/ns/net)"
-                  rm -f "$$ready"
-                  /bin/warp-svc &
-                  svc=$$!
-                  stop() {
-                    rm -f "$$ready"
-                    kill -TERM "$$svc" 2>/dev/null || :
-                    wait "$$svc" 2>/dev/null || :
-                  }
-                  trap stop EXIT
-                  trap 'exit 0' INT TERM
-                  timeout -k 2s 30s sh -ec '
-                    until warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done'
-                  timeout -k 2s 10s warp-cli --accept-tos disconnect
-                  timeout -k 2s 30s sh -ec '
-                    until warp-cli --accept-tos status | grep -Fxq "Status update: Disconnected"; do sleep 1; done'
-                  timeout -k 2s 10s warp-cli --accept-tos connect
-                  timeout -k 2s 60s sh -ec '
-                    until warp-cli --accept-tos status | grep -Fxq "Status update: Connected" &&
-                          test -d /sys/class/net/CloudflareWARP; do sleep 1; done'
-                  kill -0 "$$svc"
-                  echo "R1.5 WARP state=Connected interface=CloudflareWARP"
-                  : > "$$ready"
-                  wait "$$svc"
-
-            # ========== Group 2 / AdGuard VPN CLI · SOCKS5 ==========
-            adguardvpn_cli:
-              container_name: adguardvpn-cli-r15
-              image: local/adguardvpn-cli:release
-              platform: linux/amd64
-              pull_policy: never
-              depends_on:
-                - warp_cli
-              restart: "no"
-              # Use the DNS settings of the shared WARP network namespace.
-              network_mode: service:warp_cli
-              privileged: false
-              cap_drop:
-                - ALL
-              security_opt:
-                - no-new-privileges:true
-              devices:
-                - /dev/net/tun:/dev/net/tun
-              volumes:
-                - type: bind
-                  source: "./config/adguard/${ADGUARD_ACTIVE_ACCOUNT:?Missing active account}/adguardvpn-cli.conf"
-                  target: /tmp/adguardvpn-cli.conf
-                  read_only: true
-                  bind:
-                    create_host_path: false
-                - type: volume
-                  source: warp_start
-                  target: /run/warp-start
-                  read_only: true
-              secrets: [socks_password]
-              environment:
-                ADGUARD_LOCATION: Dallas
-                EXPECTED_MAC: "${MAC_CONTAINER}"
-              stdin_open: false
-              tty: false
-              entrypoint: []
-              command:
-                - /bin/sh
-                - -euc
-                - |
-                  ready="/run/warp-start/$$(readlink /proc/self/ns/net)"
-                  # Allow for all five WARP startup timeouts (140s) and process shutdown grace.
-                  timeout 165 sh -ec 'until test -f "$$1"; do sleep 1; done' sh "$$ready"
-                  test "$$(cat /sys/class/net/eth0/address)" = "$$EXPECTED_MAC"
-                  echo "R1.5 shared network MAC=PASS"
-                  SOCKS_PASSWORD="$$(cat /run/secrets/socks_password)"
-
-                  # 只修改容器内副本，设置运行参数前检查复制结果。
-                  umask 077
-                  : "$${SOCKS_PASSWORD:?Missing deployment SOCKS password}"
-                  dir=/root/.local/share/adguardvpn-cli
-                  mkdir -p "$$dir"
-                  test -s /tmp/adguardvpn-cli.conf
-                  cp /tmp/adguardvpn-cli.conf "$$dir/adguardvpn-cli.conf"
-                  chmod 600 "$$dir/adguardvpn-cli.conf"
-                  cmp -s /tmp/adguardvpn-cli.conf "$$dir/adguardvpn-cli.conf"
-                  echo "R1.5 AdGuard read-only file copied equality=PASS"
-
-                  # SOCKS5 认证与 VPN 账号分开，禁止输出凭据。
-                  {
-                    adguardvpn-cli config set-mode socks
-                    adguardvpn-cli config set-socks-port 14664
-                    adguardvpn-cli config set-socks-username runner
-                    adguardvpn-cli config set-socks-password "$$SOCKS_PASSWORD"
-                    adguardvpn-cli config set-socks-host 0.0.0.0
-
-                    # 网络及 DNS
-                    adguardvpn-cli config set-tun-routing-mode none
-                    adguardvpn-cli config set-change-system-dns off
-                    adguardvpn-cli config set-crash-reporting off
-                    adguardvpn-cli config set-telemetry off
-                    adguardvpn-cli config set-protocol quic
-                    adguardvpn-cli config set-bound-if-override CloudflareWARP
-
-                    # 日志与通知
-                    adguardvpn-cli config set-debug-logging on
-                    adguardvpn-cli config set-show-hints off
-                    adguardvpn-cli config set-show-notifications off
-                  } </dev/null >/dev/null
-
-                  echo "R1.5 AdGuard starting QUIC bound to CloudflareWARP"
-                  exec adguardvpn-cli connect --location "$$ADGUARD_LOCATION" --no-fork --verbose
-
-            # ========== Group 3 / 3proxy · ECS 解析及 SOCKS5 转发 ==========
-            proxy:
-              container_name: 3proxy-r15
-              depends_on: [adguardvpn_cli]
-              pull_policy: always
-              networks: [warp_net]
-              dns: *bridge_dns
-              image: 3proxy/3proxy:busybox
-              platform: linux/amd64
-              restart: "no"
-              privileged: false
-              read_only: true
-              cap_drop: [ALL]
-              security_opt:
-                - no-new-privileges:true
-              stdin_open: false
-              tty: false
-              ports:
-                - "127.0.0.1:8119:8119/tcp"
-              tmpfs:
-                - /etc/3proxy:mode=0700
-              secrets: [socks_password]
-              environment:
-                ECS_DNS_IP: "${WARP_GATEWAY_V4}"
-                ADGUARD_PROXY_IP: *warp_ip
-              entrypoint: []
-              command:
-                - /bin/sh
-                - -euc
-                - |
-                  # Parent authentication uses the existing token_hex(16); never xtrace credentials.
-                  SOCKS_PASSWORD="$$(cat /run/secrets/socks_password)"
-                  case "$${SOCKS_PASSWORD}" in
-                    ''|*[!0123456789abcdef]*) echo 'Invalid SOCKS password format' >&2; exit 1 ;;
-                  esac
-                  test "$${#SOCKS_PASSWORD}" -eq 32
-                  umask 077
-                  cat > /etc/3proxy/3proxy.cfg <<EOF_3PROXY
-                  log
-                  logformat "G%t result:%E client:%C requested:%Q port:%q parent:%R hops:%h"
-                  nserver $${ECS_DNS_IP}:53
-                  auth iponly
-                  allow * 127.0.0.1,$${ECS_DNS_IP} * * CONNECT
-                  parent 1000 socks5 $${ADGUARD_PROXY_IP} 14664 runner "$${SOCKS_PASSWORD}"
-                  deny *
-                  socks -4 -p8119 -i0.0.0.0
-                  EOF_3PROXY
-                  exec /bin/3proxy /etc/3proxy/3proxy.cfg
-
-            # ========== Group 4 / 仅供验收的一次性工具 ==========
-            curl:
-              image: curlimages/curl:latest
-              networks: [warp_net]
-              dns: *bridge_dns
-              platform: linux/amd64
-              profiles: [tools]
-              restart: "no"
-              read_only: true
-              cap_drop: [ALL]
-              security_opt:
-                - no-new-privileges:true
-              entrypoint: [curl]
-
-            python:
-              image: python:alpine
-              platform: linux/amd64
-              profiles: [tools]
-              restart: "no"
-              network_mode: none
-              read_only: true
-              cap_drop: [ALL]
-              security_opt:
-                - no-new-privileges:true
-              entrypoint:
-                - python
-                - -c
-                - |
-                  import base64
-                  import hmac
-                  import sys
-                  import time
-                  seed = ''.join(sys.stdin.read().split())
-                  key = base64.b32decode(seed + '=' * (-len(seed) % 8), casefold=True)
-                  timestamp = int(sys.argv[1]) if len(sys.argv) > 1 else int(time.time())
-                  digest = hmac.digest(key, (timestamp // 30).to_bytes(8, 'big'), 'sha1')
-                  offset = digest[-1] & 0x0f
-                  value = int.from_bytes(digest[offset:offset + 4], 'big') & 0x7fffffff
-                  print(f'{value % 1_000_000:06d}')
-              command: []
-          networks:
-            warp_net:
-              name: "${WARP_NETWORK}"
-              external: true
-          volumes:
-            warp_start: {}
-          secrets:
-            socks_password:
-              file: ./config/proxy/socks.password
-            warp_mdm:
-              file: ./config/warp/mdm.xml
-          # ========== EOD ==========
-          COMPOSE
           cleanup() {
             local rc=$? down_rc=0
             trap - EXIT
@@ -1897,28 +1316,27 @@ jobs:
             if (( rc != 0 )); then
               docker compose -f "$compose_file" ps -a || true
               timeout -k 1s 10s docker compose -f "$compose_file" logs --tail 80 --no-color 2>&1 |
-                grep -Ei 'R1[.]5 |[Tt]imed out|[Pp]ermission denied|[Nn]ot found|[Vv][Cc][Rr]_[A-Z_]+' || true
+                grep -Ei 'WARP state=Connected|shared network MAC=PASS|file copied equality=PASS|[Pp]ermission denied|[Nn]ot found' || true
             fi
             timeout -k 1s 25s docker compose -f "$compose_file" down --volumes || down_rc=$?
-            rm -rf -- "$deploy_dir" || down_rc=$?
             if (( down_rc == 0 )); then echo 'R1.5 cleanup=PASS'; fi
             if (( rc == 0 )); then rc=$down_rc; fi
             exit "$rc"
           }
           trap cleanup EXIT
           compose() { docker compose -f "$compose_file" "$@"; }
-          deploy_config="$deploy_dir/config"
-          account_file="$deploy_config/adguard/$ADGUARD_ACTIVE_ACCOUNT/adguardvpn-cli.conf"
-          mkdir -p "$deploy_config/warp" "$deploy_config/proxy" "$(dirname -- "$account_file")"
+          test "$ADGUARD_CONFIG" = "$deploy_dir/config/adguard/$ADGUARD_ACTIVE_ACCOUNT/adguardvpn-cli.conf"
+          sudo install -m 0400 "$RUNNER_TEMP/mdm.xml" "$deploy_dir/config/warp/mdm.xml"
           config_before="$(sudo sha256sum -- "$ADGUARD_CONFIG")"
-          sudo install -m 0600 "$ADGUARD_CONFIG" "$account_file"
-          sudo install -m 0400 "$RUNNER_TEMP/mdm.xml" "$deploy_config/warp/mdm.xml"
-          printf '%s' "$SOCKS_PASSWORD" | sudo install -m 0400 /dev/stdin "$deploy_config/proxy/socks.password"
-          sudo cmp -s "$ADGUARD_CONFIG" "$account_file"
           compose up -d
+          warp_id="$(compose ps -q warp_cli)"
+          adguard_id="$(compose ps -q adguardvpn_cli)"
+          proxy_id="$(compose ps -q proxy)"
+          [[ -n "$warp_id" && -n "$adguard_id" && -n "$proxy_id" ]]
+          docker inspect -f 'P5-B running image={{.Config.Image}}' "$warp_id" "$adguard_id" "$proxy_id"
 
           # Observe the shared SOCKS listener before probing.
-          warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli-r15)"
+          warp_pid="$(docker inspect --format '{{.State.Pid}}' "$warp_id")"
           [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]]
           wait_for_socks() {
             timeout 195s sudo nsenter -t "$1" -n -- sh -ec '
@@ -1931,14 +1349,14 @@ jobs:
             sudo nsenter -t "$warp_pid" -n -- ip link show dev CloudflareWARP >/dev/null
           }
           assert_warp_on
-          warp_dns="$(docker inspect --format '{{join .HostConfig.Dns " "}}' warp-cli-r15)"
+          warp_dns="$(docker inspect --format '{{join .HostConfig.Dns " "}}' "$warp_id")"
           echo "R1.5 WARP bridge DNS=$warp_dns"
           [[ "$warp_dns" == "$WARP_GATEWAY_V4 $WARP_GATEWAY_V6" ]]
           compose exec -T warp_cli cat /var/lib/cloudflare-warp/mdm.xml | sudo cmp -s "$RUNNER_TEMP/mdm.xml" -
-          echo 'P5-A WARP runtime mdm.xml equality=PASS'
+          echo 'P5-B WARP runtime mdm.xml equality=PASS'
           # Preserve the #174 observation window. It is not a prerequisite for starting 3proxy.
           timeout --kill-after=3s 60s docker compose -f "$compose_file" logs --follow --no-color --timestamps |
-            awk '/R1[.]5 / { print; fflush() }' || [[ ${PIPESTATUS[0]} == 124 && ${PIPESTATUS[1]} == 0 ]]
+            awk '/WARP state=Connected|shared network MAC=PASS|AdGuard read-only file copied equality=PASS|AdGuard starting QUIC bound to CloudflareWARP/ { print; fflush() }' || [[ ${PIPESTATUS[0]} == 124 && ${PIPESTATUS[1]} == 0 ]]
           verify_http() {
             awk '/^warp=/ {print}
                  /http=[0-9][0-9][0-9] tls=/ {print; ok=($0 ~ /http=200 tls=0( |$)/)}
@@ -1981,7 +1399,7 @@ jobs:
             if (( trace_rc != 0 )); then
               echo "SOCKS5h trace exit=$trace_rc; observe shared-netns routing and AdGuard DNS"
               timeout -k 1s 3s docker compose -f "$compose_file" exec -T adguardvpn_cli /bin/sh -c 'grep "^nameserver[[:space:]]" /etc/resolv.conf' || true
-              warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli-r15)" || warp_pid=""
+              warp_pid="$(docker inspect --format '{{.State.Pid}}' "$warp_id")" || warp_pid=""
               if [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]]; then
                 timeout -k 1s 5s sudo nsenter -t "$warp_pid" -n -- /bin/sh -c '
                   ip -4 rule show
@@ -1993,7 +1411,20 @@ jobs:
             fi
             if (( trace_rc == 0 )); then
               printf '%s\n' GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ |
-                docker compose -f "$compose_file" run --rm -T --no-deps python 59 |
+                docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+                  --entrypoint python python:alpine -c '
+          import base64
+          import hmac
+          import sys
+          import time
+          seed = "".join(sys.stdin.read().split())
+          key = base64.b32decode(seed + "=" * (-len(seed) % 8), casefold=True)
+          timestamp = int(sys.argv[1]) if len(sys.argv) > 1 else int(time.time())
+          digest = hmac.digest(key, (timestamp // 30).to_bytes(8, "big"), "sha1")
+          offset = digest[-1] & 0x0f
+          value = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
+          print(f"{value % 1_000_000:06d}")
+          ' 59 |
                 docker compose -f "$compose_file" exec -T adguardvpn_cli /bin/sh -ec '
                   IFS= read -r code
                   test "$code" = 287082
@@ -2001,14 +1432,15 @@ jobs:
                 '
               curl_start="$(probe_time)"
               printf 'proxy-user = "runner:%s"\n' "$SOCKS_PASSWORD" |
-                docker compose -f "$compose_file" run --rm -T --no-deps curl \
+                docker run --rm -i --network "$WARP_NETWORK" --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
+                  --read-only --cap-drop ALL --security-opt no-new-privileges:true --entrypoint curl curlimages/curl:latest \
                   --disable --config - --fail --silent --show-error \
                   --proxy socks5h://warp_cli:14664 --noproxy '' \
                   --connect-timeout 5 --max-time 20 \
                   --write-out "\n$phase curl container http=%{http_code} tls=%{ssl_verify_result}\n" \
                   https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http || curl_rc=$?
             fi
-            proxy_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' 3proxy-r15)"
+            proxy_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$proxy_id")"
             test -n "$proxy_ip"
             before="$(count_proxy_queries)"
             proxy_rc=0
@@ -2021,9 +1453,9 @@ jobs:
             after="$(count_proxy_queries)"
             printf '%s 3proxy ECS queries: %s -> %s\n' "$phase" "$before" "$after"
             assert_warp_on
-            parent_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' warp-cli-r15)"
+            parent_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$warp_id")"
             test -n "$parent_ip"
-            if docker logs --since "$proxy_start" 3proxy-r15 2>&1 | awk -v parent="parent:$parent_ip" '
+            if docker logs --since "$proxy_start" "$proxy_id" 2>&1 | awk -v parent="parent:$parent_ip" '
               /result:00000 / && /port:443 / && index($0, parent " hops:1") {hit=1}
               END {exit !hit}'; then
               echo "$phase 3proxy parent=$parent_ip hops=1 PASS"
@@ -2039,7 +1471,7 @@ jobs:
               echo "$phase trace_rc=$trace_rc curl_rc=$curl_rc proxy_rc=$proxy_rc"; return 1
             fi
             # AdGuard can reuse its H3 handshake. Each request needs a fresh CONNECT and tunnel.
-            timeout -k 1s 10s docker logs --since "$started" --timestamps adguardvpn-cli-r15 2>&1 | python3 -c '
+            timeout -k 1s 10s docker logs --since "$started" --timestamps "$adguard_id" 2>&1 | python3 -c '
           import re, sys
           phase = sys.argv.pop(1)
           logs = [line.partition(" ") for line in sys.stdin]
@@ -2066,16 +1498,15 @@ jobs:
             echo "$phase autonomous startup WARP=ON QUIC business=PASS H3=3/3 (cleanup pending)"
           }
 
-          adguard_pid="$(docker inspect -f '{{.State.Pid}}' adguardvpn-cli-r15)"
+          adguard_pid="$(docker inspect -f '{{.State.Pid}}' "$adguard_id")"
           warp_ns="$(sudo readlink "/proc/$warp_pid/ns/net")"
           [[ -n "$warp_ns" && "$(sudo readlink "/proc/$adguard_pid/ns/net")" == "$warp_ns" ]]
-          echo 'P5-A shared network namespace=PASS'
-          adguard_start="$(docker inspect -f '{{.State.StartedAt}}' adguardvpn-cli-r15)"
+          echo 'P5-B shared network namespace=PASS'
+          adguard_start="$(docker inspect -f '{{.State.StartedAt}}' "$adguard_id")"
           verify_chain R1.5 "$adguard_start"
           [[ "$(sudo sha256sum -- "$ADGUARD_CONFIG")" == "$config_before" ]]
-          sudo cmp -s "$ADGUARD_CONFIG" "$account_file"
-          echo 'P5-A original and staged AdGuard config unchanged=PASS'
-          echo 'P5-A result=PASS (cleanup pending)'
+          echo 'P5-B generated AdGuard config unchanged=PASS'
+          echo 'P5-B result=PASS (cleanup pending)'
 
       - name: (R1.6) Probe Compose config generator capabilities
         id: adguardvpn-cli_compose_generator_probe
@@ -3743,7 +3174,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${ADGUARD_ACCOUNT_ROOT:-}" == "$RUNNER_TEMP"/adguard-accounts.???????? ]]; then
-            rm -rf -- "$ADGUARD_ACCOUNT_ROOT"
+            sudo rm -rf -- "$ADGUARD_ACCOUNT_ROOT"
           fi
 
       - name: (R0) Release the WARP bridge
