@@ -1,4 +1,6 @@
-# 单文件实验。只在临时 Runner 内访问回环地址，不构建、不发布、不使用真实帐号。
+# 单文件实验。Webtop 只监听回环地址，不构建、不发布、不使用真实帐号。
+# Windows 两台临时虚拟机使用 R0 同版本来源，分别解包和标准注册。仅验证进程身份及可见窗口。
+# 运行器桌面、注册服务和安装路径也可能影响启动。Windows 成功不代表 Wine 成功。
 # 未知项包括包身份、运行时、首次启动向导和 Wine 渲染。任何缺失证据均不得计为通过。
 # 优化为共用一份解包目录和独立 /config。R5 复查上游并演练更新选择，不改线上安装。
 # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
@@ -41,6 +43,9 @@ jobs:
 
   experiment:
     name: Webtop · host · linux/amd64
+    outputs:
+      bundle_version: ${{ steps.package.outputs.bundle_version }}
+      bundle_url: ${{ steps.package.outputs.bundle_url }}
     needs: runner-image
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
@@ -96,7 +101,8 @@ jobs:
                   if url == fallback:
                       raise
                   print('Retry via official Help Pages')
-                  download(fallback, path)
+                  url = fallback
+                  download(url, path)
               with ZipFile(path) as z:
                   manifest = ET.fromstring(z.read('AppxMetadata/AppxBundleManifest.xml'))
               identity = manifest.find('{*}Identity').attrib
@@ -105,10 +111,10 @@ jobs:
               if advertised and version(ver) != version(advertised):
                   raise ValueError(f'AppInstaller {advertised} differs from bundle {ver}')
               print('Bundle', identity['Name'], ver)
-              return manifest, identity
+              return manifest, identity, url
 
           def inspect_package():
-              root, identity = fetch_bundle('ddg.bundle')
+              root, identity, source = fetch_bundle('ddg.bundle')
               packages = [p.attrib for p in root.findall('.//{*}Package')]
               print('Packages', packages)
               candidates = [p['FileName'] for p in packages
@@ -155,6 +161,9 @@ jobs:
                             imports=imports, runtime=runtime, executable=str(exe.relative_to(app)))
               (out/'package.json').write_text(json.dumps(report,indent=2))
               (Path('lab')/'entry').write_text(str(exe.relative_to(app))+'\n')
+              if not re.fullmatch(r'https://staticcdn\.duckduckgo\.com/[A-Za-z0-9_./-]+\.msixbundle',source,re.I):
+                  source = fallback  # Windows also checks the R0 version before launching.
+              Path('lab/windows-inputs').write_text(f"bundle_version={identity['Version']}\nbundle_url={source}\n")
               Path('app.msix').unlink()
               Path('ddg.bundle').unlink()
 
@@ -165,7 +174,7 @@ jobs:
                   latest = dict(current,Version=advertised)
                   print('AppInstaller unchanged, no second package download')
               else:
-                  _, latest = fetch_bundle('candidate.bundle')
+                  _, latest, _ = fetch_bundle('candidate.bundle')
               def decide(old, new):
                   if any(old[k] != new[k] for k in ('Name','Publisher')):
                       raise ValueError('package identity changed')
@@ -185,6 +194,7 @@ jobs:
               (inspect_package if sys.argv[1] == 'inspect' else update_check)()
           PY
           python3 -u lab/package.py inspect 2>&1 | tee evidence/R0.log
+          cat lab/windows-inputs >> "$GITHUB_OUTPUT"
 
       - name: Start isolated Ubuntu KDE service with Docker Compose
         id: desktop
@@ -750,3 +760,211 @@ jobs:
           path: evidence/
           if-no-files-found: error
           retention-days: 1
+
+  windows-image:
+    name: Resolve Windows reference runner
+    needs: runner-image
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    outputs:
+      WINDOWS_IMAGE: ${{ steps.resolve.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Resolve the hosted Windows image
+        id: resolve
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+        with:
+          os: windows
+
+  windows-reference:
+    name: Native Windows · ${{ matrix.mode }}
+    needs: [windows-image, experiment]
+    if: >-
+      ${{ !cancelled() && needs.windows-image.result == 'success' &&
+          needs.experiment.outputs.bundle_version != '' && needs.experiment.outputs.bundle_url != '' }}
+    runs-on: ${{ needs.windows-image.outputs.WINDOWS_IMAGE }}
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [loose, registered]
+    steps:
+      - name: Measure x64 process identity and window lifetime on a clean runner
+        env:
+          MODE: ${{ matrix.mode }}
+          BUNDLE_VERSION: ${{ needs.experiment.outputs.bundle_version }}
+          BUNDLE_URL: ${{ needs.experiment.outputs.bundle_url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -X utf8 - <<'PY'
+          # Separate hosted VMs. Never supply the manifest name as a substitute for process identity.
+          import ctypes as C
+          from ctypes import wintypes as W
+          import json, os, re, shutil, subprocess, time, uuid
+          from pathlib import Path, PureWindowsPath
+          from urllib.parse import unquote, urlsplit
+          from xml.etree import ElementTree as ET
+          from zipfile import ZipFile
+
+          mode = os.environ['MODE']
+          version = os.environ['BUNDLE_VERSION']
+          source = os.environ['BUNDLE_URL']
+          name = 'DuckDuckGo.DesktopBrowser'
+          bundle = Path('DuckDuckGo.msixbundle').absolute()
+          def summary(message):
+              print(message,flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as dst:
+                  print(message+'\n',file=dst)
+
+          def powershell(script):
+              cmd = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; " + script
+              return subprocess.check_output(['powershell.exe','-NoProfile','-NonInteractive','-Command',cmd],
+                                             text=True,timeout=150).strip()
+
+          def prepare():
+              u = urlsplit(source)
+              if u.scheme!='https' or u.netloc!='staticcdn.duckduckgo.com' or not u.path.lower().endswith('.msixbundle'):
+                  raise ValueError('Unexpected bundle location')
+              subprocess.run(['curl.exe','-fsSL','--proto','=https','--proto-redir','=https','--retry','3',
+                              '--max-time','180','--connect-timeout','15','-o',str(bundle),source],check=True)
+              with ZipFile(bundle) as z:
+                  manifest = ET.fromstring(z.read('AppxMetadata/AppxBundleManifest.xml'))
+                  ident = manifest.find('{*}Identity').attrib
+                  if ident['Name']!=name or ident['Version']!=version:
+                      raise RuntimeError('Bundle does not match Wine R0, discard comparison')
+                  member, = [p.get('FileName') for p in manifest.findall('.//{*}Package')
+                             if p.get('Architecture')=='x64' and p.get('Type','application')=='application']
+                  with z.open(member) as src, open('app.msix','wb') as dst:
+                      shutil.copyfileobj(src,dst)
+              with ZipFile('app.msix') as z:
+                  manifest = ET.fromstring(z.read('AppxManifest.xml'))
+                  ident = manifest.find('{*}Identity').attrib
+                  if ident['Name']!=name or ident['ProcessorArchitecture']!='x64' or ident['Version']!=version:
+                      raise RuntimeError('Wrong x64 application')
+                  entry, = [e for e in manifest.findall('.//{*}Application')
+                            if PureWindowsPath(e.get('Executable','')).name.lower()=='duckduckgo.exe']
+                  exe = Path(entry.get('Executable'))
+                  if exe.anchor or '..' in exe.parts:
+                      raise ValueError(exe)
+                  if mode=='loose':
+                      folder = Path('unpacked').resolve()
+                      for item in z.infolist():
+                          if item.is_dir():
+                              continue
+                          target = (folder/unquote(item.filename)).resolve()
+                          if not target.is_relative_to(folder):
+                              raise ValueError('Unsafe archive path')
+                          target.parent.mkdir(parents=True,exist_ok=True)
+                          with z.open(item) as src, target.open('wb') as dst:
+                              shutil.copyfileobj(src,dst)
+              return exe,entry.get('Id')
+
+          def activate(aumid):
+              # IApplicationActivationManager::ActivateApplication returns the real activation PID.
+              ole = C.OleDLL('ole32')
+              ole.CoInitializeEx(None,2)
+              obj = C.c_void_p()
+              clsid = uuid.UUID('45ba127d-10a8-46ea-8ab7-56ea9078943c').bytes_le
+              iid = uuid.UUID('2e941141-7f97-4756-ba1d-9decde894a3d').bytes_le
+              ole.CoCreateInstance(clsid,None,4,iid,C.byref(obj))
+              table = C.cast(obj,C.POINTER(C.POINTER(C.c_void_p))).contents
+              call = C.WINFUNCTYPE(C.c_long,C.c_void_p,W.LPCWSTR,W.LPCWSTR,W.DWORD,C.POINTER(W.DWORD))(table[3])
+              pid = W.DWORD()
+              try:
+                  rc = call(obj,aumid,None,0,C.byref(pid))
+                  if rc<0:
+                      raise RuntimeError(f'ActivateApplication HRESULT=0x{rc & 0xffffffff:08x}')
+                  return pid.value
+              finally:
+                  C.WINFUNCTYPE(W.ULONG,C.c_void_p)(table[2])(obj)
+                  ole.CoUninitialize()
+
+          def observe(initial,exe,expected):
+              kernel = C.WinDLL('kernel32',use_last_error=True)
+              user = C.WinDLL('user32',use_last_error=True)
+              kernel.OpenProcess.restype = W.HANDLE
+              callback = C.WINFUNCTYPE(W.BOOL,W.HWND,W.LPARAM)
+              identities, first = {}, {}
+              def identity(pid):
+                  if pid in identities:
+                      return identities[pid]
+                  handle = W.HANDLE(kernel.OpenProcess(0x1000,False,pid))
+                  if not handle:
+                      return None
+                  try:
+                      size = W.DWORD(32768)
+                      path = C.create_unicode_buffer(size.value)
+                      if not kernel.QueryFullProcessImageNameW(handle,0,path,C.byref(size)) or Path(path.value)!=exe:
+                          return None
+                      size.value = 0
+                      rc = kernel.GetPackageFullName(handle,C.byref(size),None)
+                      if rc==15700:
+                          result = 'NO_PACKAGE'
+                      elif rc==122 and size.value:
+                          buf = C.create_unicode_buffer(size.value)
+                          rc = kernel.GetPackageFullName(handle,C.byref(size),buf)
+                          result = buf.value if rc==0 else f'ERROR_{rc}'
+                      else:
+                          result = f'ERROR_{rc}'
+                      identities[pid]=result
+                      print(f'Process pid={pid} GetPackageFullName rc={rc} identity={result}',flush=True)
+                      return result
+                  finally:
+                      kernel.CloseHandle(handle)
+              identity(initial)
+              seen = {}
+              @callback
+              def window(hwnd,_):
+                  w=W.HWND(hwnd)
+                  if user.IsWindowVisible(w) and not user.IsIconic(w):
+                      pid,rect,cls=W.DWORD(),W.RECT(),C.create_unicode_buffer(256)
+                      user.GetWindowThreadProcessId(w,C.byref(pid))
+                      if user.GetWindowRect(w,C.byref(rect)) and rect.right-rect.left>=560 and rect.bottom-rect.top>=350:
+                          user.GetClassNameW(w,cls,256)
+                          if cls.value!='#32770':
+                              seen[(pid.value,hwnd)]=cls.value
+                  return True
+              limit=time.monotonic()+45
+              while time.monotonic()<limit:
+                  seen.clear()
+                  if not user.EnumWindows(window,0):
+                      raise C.WinError(C.get_last_error())
+                  now=time.monotonic()
+                  for key in list(first):
+                      if key not in seen:
+                          del first[key]
+                  for key,cls in seen.items():
+                      if identity(key[0])!=expected:
+                          continue
+                      if now-first.setdefault(key,now)>=5:
+                          summary(f'Observed {expected} on PID {key[0]} with a visible {cls} window for 5 s. Rendering untested.')
+                          return
+                  time.sleep(.25)
+              summary(f'No qualified window in 45 s. Process identity observations: {identities}')
+              raise SystemExit(1)
+
+          summary(f'### Native Windows · {mode} · expected {version} x64')
+          relative,app_id = prepare()
+          if powershell("Get-AppxPackage -Name DuckDuckGo.DesktopBrowser | Select-Object -ExpandProperty PackageFullName"):
+              raise RuntimeError('Expected a clean temporary runner')
+          if mode=='loose':
+              exe = Path('unpacked').resolve()/relative
+              child = subprocess.Popen([str(exe)],cwd=exe.parent,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              try:
+                  observe(child.pid,exe,'NO_PACKAGE')
+              finally:
+                  print('Direct launcher exit code:',child.poll(),flush=True)
+                  if child.poll() is None:
+                      child.terminate()
+          elif mode=='registered':
+              data = powershell("Add-AppxPackage -Path .\\DuckDuckGo.msixbundle; "
+                                "Get-AppxPackage -Name DuckDuckGo.DesktopBrowser | "
+                                "Select-Object PackageFullName,PackageFamilyName,InstallLocation,@{Name='InstalledVersion';Expression={[string]$_.Version}} | ConvertTo-Json -Compress")
+              package = json.loads(data)
+              if package['InstalledVersion']!=version:
+                  raise RuntimeError(f'Unexpected registered package: {package}')
+              print('Registered',package['PackageFullName'],flush=True)
+              app_pid=activate(package['PackageFamilyName']+'!'+app_id)
+              observe(app_pid,Path(package['InstallLocation'])/relative,package['PackageFullName'])
+          else:
+              raise ValueError(mode)
+          PY
