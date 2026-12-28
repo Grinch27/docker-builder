@@ -1,0 +1,659 @@
+# 单文件实验。只在临时 Runner 内访问回环地址，不构建、不发布、不使用真实帐号。
+# 未知项包括包身份、运行时、首次启动向导和 Wine 渲染。任何缺失证据均不得计为通过。
+# 优化为共用一份解包目录和独立 /config。R5 复查上游并演练更新选择，不改线上安装。
+# https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
+# https://docs.linuxserver.io/selkies/user-guide/configuration/
+name: DuckDuckGo on Wine · Webtop KDE
+
+'on':
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/duckduckgo-webtop.yml']
+
+run-name: DuckDuckGo · R0–R5 · Ubuntu KDE · ${{ github.event_name }} · ${{ github.ref_name }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  COMPOSE_PROJECT_NAME: ddg-${{ github.run_id }}-${{ github.run_attempt }}
+  WEBTOP_IMAGE: linuxserver/webtop:ubuntu-kde
+  CUSTOM_PORT: '3192'
+  CUSTOM_HTTPS_PORT: '3193'
+  PAGE_PORT: '18573'
+  TZ: Asia/Shanghai
+
+jobs:
+  runner-image:
+    name: ubuntu-latest - runner-image
+    runs-on: ubuntu-latest
+    outputs:
+      RUNNER_IMAGE: ${{ steps.resolve.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Resolve runner-image
+        id: resolve
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+
+  experiment:
+    name: Webtop · host · linux/amd64
+    needs: runner-image
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
+    steps:
+      - name: R0 · Resolve official stable bundle and inspect x64 package
+        id: package
+        run: |
+          set -euo pipefail
+          mkdir -p evidence lab
+          cat > lab/package.py <<'PY'
+          import json, re, shutil, subprocess, sys
+          from pathlib import Path, PureWindowsPath
+          from urllib.parse import urlsplit, unquote
+          from xml.etree import ElementTree as ET
+          from zipfile import ZipFile
+
+          cdn = 'https://staticcdn.duckduckgo.com/windows-desktop-browser/'
+          descriptor = cdn + 'installer/funnel_home_searchresults__hero/DuckDuckGo.appinstaller'
+          fallback = cdn + 'help-pages/DuckDuckGo.msixbundle'
+          out = Path('evidence')
+          def download(url, dest):
+              return subprocess.check_output([
+                  'curl','-fsSL','--proto','=https','--proto-redir','=https','--retry','3',
+                  '--connect-timeout','15','--max-time','180','-o',str(dest),'-w','%{url_effective}',url
+              ], text=True)
+
+          def version(value):
+              if not re.fullmatch(r'\d+(?:\.\d+){3}', value):
+                  raise ValueError(value)
+              return tuple(map(int, value.split('.')))
+
+          def official():
+              try:
+                  download(descriptor, 'appinstaller.xml')
+                  node = ET.parse('appinstaller.xml').find('.//{*}MainBundle')
+                  if node is None:
+                      raise ValueError('no MainBundle')
+                  url, ver = node.attrib['Uri'], node.attrib['Version']
+                  version(ver)
+                  if urlsplit(url).netloc != 'staticcdn.duckduckgo.com' or not urlsplit(url).path.lower().endswith('.msixbundle'):
+                      raise ValueError('unexpected bundle URI')
+                  return url, ver
+              except (subprocess.CalledProcessError, ET.ParseError, ValueError, KeyError) as exc:
+                  print('AppInstaller unavailable, using official Help Pages URL:', type(exc).__name__)
+                  return fallback, None
+
+          def fetch_bundle(path):
+              url, advertised = official()
+              print('Official source', url.split('?')[0], flush=True)
+              try:
+                  download(url, path)
+              except subprocess.CalledProcessError:
+                  if url == fallback:
+                      raise
+                  print('Retry via official Help Pages')
+                  download(fallback, path)
+              with ZipFile(path) as z:
+                  manifest = ET.fromstring(z.read('AppxMetadata/AppxBundleManifest.xml'))
+              identity = manifest.find('{*}Identity').attrib
+              ver = identity['Version']
+              version(ver)
+              if advertised and version(ver) != version(advertised):
+                  raise ValueError(f'AppInstaller {advertised} differs from bundle {ver}')
+              print('Bundle', identity['Name'], ver)
+              return manifest, identity
+
+          def inspect_package():
+              root, identity = fetch_bundle('ddg.bundle')
+              packages = [p.attrib for p in root.findall('.//{*}Package')]
+              print('Packages', packages)
+              candidates = [p['FileName'] for p in packages
+                            if p.get('Architecture') == 'x64' and p.get('Type','application') == 'application']
+              if len(candidates) != 1:
+                  raise ValueError(f'Expected one x64 application, got {candidates}')
+              with ZipFile('ddg.bundle') as z, z.open(candidates[0]) as src, open('app.msix','wb') as dst:
+                  shutil.copyfileobj(src, dst)
+              app = Path('app')
+              with ZipFile('app.msix') as z:
+                  for item in z.infolist():
+                      name = unquote(item.filename).replace('\\','/')
+                      dest = (app / name).resolve()
+                      if not dest.is_relative_to(app.resolve()):
+                          raise ValueError('unsafe archive path')
+                      if not item.is_dir():
+                          dest.parent.mkdir(parents=True, exist_ok=True)
+                          with z.open(item) as src, dest.open('wb') as dst:
+                              shutil.copyfileobj(src, dst)
+              manifest = ET.parse(app/'AppxManifest.xml')
+              package = manifest.find('{*}Identity').attrib
+              if package['Name'] != identity['Name'] or package['ProcessorArchitecture'] != 'x64':
+                  raise ValueError(package)
+              deps = [x.attrib for x in manifest.findall('.//{*}Dependencies/*')]
+              entries = [x.attrib for x in manifest.findall('.//{*}Application')]
+              print('Dependencies', deps, 'Applications', entries)
+              files = {p.relative_to(app).as_posix().lower(): p for p in app.rglob('*') if p.is_file()}
+              (out/'files.txt').write_text('\n'.join(sorted(files)))
+              exes = {PureWindowsPath(x['Executable']).as_posix().lower() for x in entries if x.get('Executable')}
+              targets = [files[e] for e in exes if e in files and e.split('/')[-1]=='duckduckgo.exe']
+              if not targets and len(exes) == 1:
+                  targets = [files[e] for e in exes if e in files and e.endswith('.exe')]
+              if len(targets) != 1:
+                  raise ValueError(f'Cannot identify browser executable {exes}')
+              exe = targets[0]
+              print('PE entry', exe)
+              pe = subprocess.check_output(['objdump','-p',str(exe)], text=True, errors='replace')
+              imports = re.findall(r'DLL Name:\s*(\S+)', pe)
+              print(pe.splitlines()[:4], 'DLL imports', imports)
+              runtime = [k for k in files if k.endswith(('libcef.dll','webview2loader.dll','coreclr.dll',
+                                                         'hostfxr.dll','.runtimeconfig.json','msedgewebview2.exe'))]
+              print('Runtime evidence', runtime)
+              report = dict(identity=identity, dependencies=deps, entries=entries,
+                            imports=imports, runtime=runtime, executable=str(exe.relative_to(app)))
+              (out/'package.json').write_text(json.dumps(report,indent=2))
+              (Path('lab')/'entry').write_text(str(exe.relative_to(app))+'\n')
+              Path('app.msix').unlink()
+              Path('ddg.bundle').unlink()
+
+          def update_check():
+              current = json.loads((out/'package.json').read_text())['identity']
+              _, advertised = official()
+              if advertised == current['Version']:
+                  latest = dict(current,Version=advertised)
+                  print('AppInstaller unchanged, no second package download')
+              else:
+                  _, latest = fetch_bundle('candidate.bundle')
+              def decide(old, new):
+                  if any(old[k] != new[k] for k in ('Name','Publisher')):
+                      raise ValueError('package identity changed')
+                  a, b = version(old['Version']), version(new['Version'])
+                  return 'reject downgrade' if b < a else 'stage for new R0-R4' if b > a else 'keep'
+              cases = [('1.0.9.0','1.0.10.0','stage for new R0-R4'), ('1.1.0.0','1.0.9.0','reject downgrade'),
+                       ('1.2.3.4','1.2.3.4','keep')]
+              for a,b,want in cases:
+                  if decide(dict(current,Version=a),dict(current,Version=b)) != want:
+                      raise RuntimeError('update decision test failed')
+              choice = decide(current, latest)
+              print('Upstream refresh', current['Version'], latest['Version'], choice, '(dry run only)')
+              Path('candidate.bundle').unlink(missing_ok=True)
+              if choice != 'keep':
+                  raise RuntimeError('Upstream changed, do not promote this test')
+          if __name__ == '__main__':
+              (inspect_package if sys.argv[1] == 'inspect' else update_check)()
+          PY
+          python3 -u lab/package.py inspect 2>&1 | tee evidence/R0.log
+
+      - name: Start isolated Ubuntu KDE service with Docker Compose
+        id: desktop
+        run: |
+          set -euo pipefail
+          password=$(openssl rand -hex 24)
+          echo "::add-mask::$password"
+          echo "PASSWORD=$password" >> "$GITHUB_ENV"
+          export PASSWORD="$password"
+          cat > compose.yaml <<'YML'
+          x-webtop-command: &webtop-command
+            - /bin/bash
+            - -euc
+            - |
+              ulimit -c 0
+              if [[ ! -e /opt/ddg-ready ]]; then
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get -o Acquire::Retries=3 update
+                apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+                  wine wine64 fonts-wine fonts-noto-cjk xvfb xauth xdotool x11-utils \
+                  python3-pil curl ca-certificates unzip
+                command -v wine
+                touch /opt/ddg-ready
+              fi
+              exec /init
+          x-webtop-environment: &webtop-environment
+            PUID: "1000"
+            PGID: "1000"
+            TZ: ${TZ}
+            CUSTOM_USER: probe
+            PASSWORD: ${PASSWORD:?missing temporary password}
+            CUSTOM_PORT: ${CUSTOM_PORT}
+            CUSTOM_HTTPS_PORT: ${CUSTOM_HTTPS_PORT}
+            SELKIES_ADDR: 127.0.0.1
+            DISABLE_IPV6: "true"
+            START_DOCKER: "false"
+            TITLE: DuckDuckGo Wine Lab
+            PIXELFLUX_WAYLAND: "false"
+            SELKIES_WAYLAND: "false"
+            DISABLE_DRI3: "true"
+            SELKIES_USE_CPU: true|locked
+            SELKIES_MANUAL_WIDTH: "1440"
+            SELKIES_MANUAL_HEIGHT: "900"
+            SELKIES_AUDIO_ENABLED: false|locked
+            SELKIES_MICROPHONE_ENABLED: false|locked
+            SELKIES_GAMEPAD_ENABLED: false|locked
+            SELKIES_ENABLE_SHARING: false|locked
+            SELKIES_ENABLE_COLLAB: false|locked
+            SELKIES_COMMAND_ENABLED: false|locked
+            SELKIES_CLIPBOARD_ENABLED: false|locked
+            NO_GAMEPAD: "true"
+            PAGE_PORT: ${PAGE_PORT}
+          services:
+            webtop:
+              image: ${WEBTOP_IMAGE}
+              platform: linux/amd64
+              network_mode: host
+              restart: "no"
+              privileged: false
+              shm_size: 2gb
+              environment: *webtop-environment
+              volumes:
+                - config:/config
+                - ./app:/opt/duckduckgo:ro
+                - ./lab:/opt/lab:ro
+                - ./evidence:/evidence
+              entrypoint: []
+              command: *webtop-command
+              logging:
+                driver: local
+                options:
+                  max-size: 2m
+                  max-file: "2"
+          volumes:
+            config:
+          YML
+          cat > lab/ready <<'SH'
+          set -euo pipefail
+          for i in {1..150}; do
+            id=$(docker compose ps -q webtop)
+            [[ -n "$id" ]] || { docker compose ps -a; exit 1; }
+            if docker compose exec -T webtop test -e /opt/ddg-ready &&
+               curl -ksSf --max-time 3 -u "probe:$PASSWORD" "https://127.0.0.1:$CUSTOM_HTTPS_PORT/" -o /dev/null 2>/dev/null; then
+              ss -Hlnt "( sport = :$CUSTOM_PORT or sport = :$CUSTOM_HTTPS_PORT )" |
+                awk '{print; if ($4 !~ /^127\.0\.0\.1:/) bad=1} END {exit (bad || NR < 1)}'
+              [[ $(curl -ksS --max-time 5 -o /dev/null -w '%{http_code}' "https://127.0.0.1:$CUSTOM_HTTPS_PORT/") == 401 ]]
+              docker compose exec -T webtop bash -ec '
+                test "$(id -u abc)" = 1000
+                chmod 1777 /evidence
+                wine --version'
+              exit 0
+            fi
+            sleep 3
+          done
+          echo 'Webtop startup timeout' >&2
+          exit 1
+          SH
+          docker compose version
+          docker compose config -q
+          docker compose up -d --pull always
+          bash lab/ready
+
+      - name: R1 · Launch unpacked EXE as abc on a separate virtual display
+        id: direct
+        run: |
+          set -euo pipefail
+          cat > lab/session <<'SH'
+          set -euo pipefail
+          export HOME=/config WINEPREFIX=/config/.wine-duckduckgo WINEARCH=win64
+          export WINEDLLOVERRIDES='winemenubuilder.exe=d'
+          export WINEDEBUG=err+all,warn+module
+          export DOTNET_ROOT='C:\Program Files\dotnet'
+          stage=$1
+          exe="/opt/duckduckgo/$(cat /opt/lab/entry)"
+          cd "$(dirname "$exe")"
+          log="/evidence/$stage.log"
+          exec >>"$log" 2>&1
+          server=$(command -v wineserver || find /usr/lib/wine -name 'wineserver*' -executable -print -quit)
+          [[ -x "$server" ]] || { echo 'wineserver unavailable'; exit 1; }
+          stop_wine() {
+            "$server" -k || true
+            timeout 15 "$server" -w || true
+          }
+          trap stop_wine EXIT
+          if [[ $stage == R1 ]]; then
+            timeout 90 wineboot -i
+            timeout 40 winecfg -v win11
+          elif [[ $stage == R2 ]]; then
+            /usr/bin/python3 /opt/lab/repair.py "$exe"
+          fi
+          echo "Starting $exe on $DISPLAY"
+          wine "$exe" &
+          launcher=$!
+          for i in {1..45}; do
+            win=$(xdotool search --onlyvisible --class '[Dd]uck[Dd]uck[Gg]o' 2>/dev/null | tail -1 || true)
+            if [[ -z "$win" ]]; then
+              win=$(xdotool search --onlyvisible --name '[Dd]uck[Dd]uck[Gg]o' 2>/dev/null | tail -1 || true)
+            fi
+            if [[ -n "$win" ]]; then
+              sleep 3
+              xprop -id "$win" WM_CLASS WM_NAME _NET_WM_PID
+              read -r width height < <(xdotool getwindowgeometry --shell "$win" |
+                          awk -F= '/^WIDTH=/{w=$2} /^HEIGHT=/{h=$2} END{print w+0,h+0}')
+              if (( width >= 560 && height >= 350 )) && kill -0 "$launcher" 2>/dev/null; then
+                xdotool windowfocus --sync "$win"
+                if [[ $stage == R3 ]]; then
+                  xdotool key --clearmodifiers ctrl+l
+                  xdotool type --delay 20 "http://127.0.0.1:$PAGE_PORT/R3"
+                  xdotool key Return
+                  /usr/bin/python3 /opt/lab/probe.py capture R3
+                elif [[ $stage == R4 || $stage == R5 ]]; then
+                  touch "/tmp/$stage-focused"
+                  timeout 130 bash -c 'until [[ -e /tmp/"$1"-done ]]; do sleep 1; done' _ "$stage"
+                  xdotool key --clearmodifiers alt+F4
+                  timeout 25 "$server" -w
+                else
+                  /usr/bin/python3 -c "from PIL import ImageGrab; ImageGrab.grab(xdisplay='$DISPLAY').save('/evidence/$stage.png')"
+                fi
+                echo "$stage window confirmed"
+                exit 0
+              fi
+            fi
+            if ! kill -0 "$launcher" 2>/dev/null; then
+              rc=0
+              wait "$launcher" || rc=$?
+              echo "Launcher exited before usable window, rc=$rc"
+              break
+            fi
+            sleep 1
+          done
+          xwininfo -root -tree
+          /usr/bin/python3 -c "from PIL import ImageGrab; ImageGrab.grab(xdisplay='$DISPLAY').save('/evidence/$stage-failure.png')"
+          exit 1
+          SH
+          cat > lab/virtual <<'SH'
+          set -euo pipefail
+          result=0
+          timeout -k 10 360 docker compose exec -T -u abc webtop \
+            xvfb-run -a -n 91 -s '-screen 0 1440x900x24 -nolisten tcp' \
+            bash /opt/lab/session "$1" || result=$?
+          if [[ -f "evidence/$1.log" ]]; then
+            tail -n 60 "evidence/$1.log" | sed 's/^/wine | /'
+          fi
+          exit "$result"
+          SH
+          if bash lab/virtual R1; then
+            echo 'direct=pass' >> "$GITHUB_OUTPUT"
+          else
+            echo 'direct=failed' >> "$GITHUB_OUTPUT"
+            echo '::warning::R1 did not reach a usable window. R2 will inspect actual errors.'
+          fi
+
+      - name: R2 · Resolve only observed missing runtime dependencies and retest
+        id: repair
+        env:
+          DIRECT: ${{ steps.direct.outputs.direct }}
+        run: |
+          set -euo pipefail
+          if [[ $DIRECT == pass ]]; then
+            echo 'R1 window passed. No runtime modification needed.' | tee evidence/R2.log
+            exit 0
+          fi
+          cat > lab/repair.py <<'PY'
+          import json, os, re, subprocess, sys, tempfile
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          text = Path('/evidence/R1.log').read_text(errors='replace')
+          exe = Path(sys.argv[1])
+          def get(url, dst):
+              subprocess.run(['curl','-fsSL','--proto','=https','--proto-redir','=https',
+                              '--retry','2','--max-time','100','-o',str(dst),url],check=True)
+          changed = False
+          with tempfile.TemporaryDirectory() as d:
+              tmp = Path(d)
+              if re.search(r'(?i)(?:msvcp140|vcruntime140|concrt140)[\w]*\.dll.*(?:not found|failed)',text):
+                  print('Missing Visual C++ runtime observed',flush=True)
+                  redist = tmp/'vc_redist.x64.exe'
+                  get('https://aka.ms/vs/17/release/vc_redist.x64.exe',redist)
+                  subprocess.run(['wine',str(redist),'/install','/quiet','/norestart'],check=True,timeout=100)
+                  changed = True
+              config = exe.with_suffix('.runtimeconfig.json')
+              if config.exists() and re.search(r'(?i)install or update .net|install .net|hostfxr\.dll.*(?:not found|missing)|no frameworks were found',text):
+                  opts = json.loads(config.read_text(encoding='utf-8-sig'))['runtimeOptions']
+                  refs = opts.get('frameworks',[]) + ([opts['framework']] if 'framework' in opts else [])
+                  for ref in sorted(refs,key=lambda x:x['name'],reverse=True):
+                      key = {'Microsoft.WindowsDesktop.App':'windowsdesktop',
+                             'Microsoft.NETCore.App':'runtime'}.get(ref['name'])
+                      if not key:
+                          continue
+                      channel = '.'.join(ref['version'].split('.')[:2])
+                      if not re.fullmatch(r'\d+\.\d+',channel):
+                          raise ValueError(channel)
+                      print('Missing .NET runtime, manifest requests', ref,flush=True)
+                      meta = tmp/'releases.json'
+                      get(f'https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/{channel}/releases.json',meta)
+                      data = json.loads(meta.read_text(encoding='utf-8-sig'))
+                      url = next(f['url'] for r in data['releases']
+                                 if r['release-version']==data['latest-release']
+                                 for f in r[key]['files'] if f['rid']=='win-x64' and f['url'].endswith('.zip'))
+                      if urlsplit(url).hostname not in ('builds.dotnet.microsoft.com','download.visualstudio.microsoft.com','dotnetcli.blob.core.windows.net'):
+                          raise ValueError('unknown .NET distribution host')
+                      get(url,tmp/'runtime.zip')
+                      dest = Path(os.environ['WINEPREFIX'])/'drive_c/Program Files/dotnet'
+                      subprocess.run(['unzip','-oq',str(tmp/'runtime.zip'),'-d',str(dest)],check=True)
+                      changed = True
+                      break
+          if not changed:
+              raise SystemExit('No supported missing runtime identified. Inspect R1 before making changes.')
+          PY
+          bash lab/virtual R2
+
+      - name: R3 · Verify JavaScript, page paint and screenshot in Xvfb
+        id: render
+        run: |
+          set -euo pipefail
+          cat > lab/probe.py <<'PY'
+          import io, os, shutil, sys, time
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          from pathlib import Path
+          from PIL import Image, ImageGrab
+
+          mode, stage = sys.argv[1:]
+          port = int(os.environ['PAGE_PORT'])
+          out = Path('/evidence') if mode=='capture' else Path('evidence')
+          colors = [(221,28,84),(31,188,105),(39,86,224)]
+          class Page(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  if self.path == '/painted/'+stage:
+                      (out/(stage+'.ack')).write_text('JS OK\n')
+                      self.send_response(204)
+                      self.end_headers()
+                      return
+                  if self.path != '/'+stage:
+                      self.send_error(404)
+                      return
+                  html = """<!doctype html><title>Wine render test</title>
+                  <body style="margin:0;color:white;font:36px sans-serif">
+                  <script>
+                  const stage = location.pathname.slice(1);
+                  if (stage==='R4') localStorage.setItem('ddg-probe','TOKEN');
+                  if (stage==='R5' && localStorage.getItem('ddg-probe')!=='TOKEN')
+                      throw Error('browser storage lost');
+                  document.body.style.background='linear-gradient(90deg,#dd1c54 33%,#1fbc69 33% 66%,#2756e0 66%)';
+                  document.body.innerText='DuckDuckGo / '+stage;
+                  requestAnimationFrame(()=>requestAnimationFrame(()=>fetch('/painted/'+stage)));
+                  </script>""".replace('TOKEN',os.environ['COMPOSE_PROJECT_NAME']).encode()
+                  self.send_response(200)
+                  self.send_header('Content-Type','text/html')
+                  self.send_header('Cache-Control','no-store')
+                  self.send_header('Content-Length',str(len(html)))
+                  self.end_headers()
+                  self.wfile.write(html)
+          def painted(image):
+              samples = list(image.convert('RGB').resize((100,60)).getdata())
+              return all(sum(max(abs(a-b) for a,b in zip(pixel,color)) < 36
+                             for pixel in samples) >= 220 for color in colors)
+          def capture(read):
+              for _ in range(35):
+                  img = read()
+                  img.save(out/(stage+'.png'))
+                  if (out/(stage+'.ack')).exists() and painted(img):
+                      print(stage,'JS acknowledgement and visible pattern confirmed',flush=True)
+                      return
+                  time.sleep(1)
+              raise RuntimeError('missing page callback or visible rendered pattern')
+          def remote():
+              from playwright.sync_api import sync_playwright
+              with sync_playwright() as pw:
+                  chrome = shutil.which('google-chrome') or shutil.which('chromium')
+                  if not chrome:
+                      raise RuntimeError('Runner Chrome unavailable')
+                  browser = pw.chromium.launch(executable_path=chrome, chromium_sandbox=True)
+                  page = browser.new_page(viewport={'width':1440,'height':900}, ignore_https_errors=True,
+                      http_credentials={'username':'probe','password':os.environ['PASSWORD']})
+                  frames = []
+                  def connected(ws):
+                      ws.on('framereceived',lambda data:frames.append(len(data)))
+                  page.on('websocket',connected)
+                  response = page.goto('https://127.0.0.1:'+os.environ['CUSTOM_HTTPS_PORT']+'/',wait_until='domcontentloaded')
+                  if not response or not response.ok:
+                      raise RuntimeError('Webtop HTTPS unavailable')
+                  for _ in range(60):
+                      if sum(frames)>10000:
+                          break
+                      page.wait_for_timeout(500)
+                  page.screenshot(path=str(out/(stage+'-desktop.png')))
+                  if sum(frames)<=10000:
+                      raise RuntimeError('No active desktop stream')
+                  page.mouse.move(720,450)
+                  page.keyboard.press('Control+l')
+                  page.keyboard.type(f'http://127.0.0.1:{port}/{stage}',delay=65)
+                  page.keyboard.press('Enter')
+                  capture(lambda:Image.open(io.BytesIO(page.screenshot())))
+                  browser.close()
+          if __name__=='__main__':
+              if stage not in ('R3','R4','R5'):
+                  raise ValueError(stage)
+              if mode=='serve':
+                  HTTPServer(('127.0.0.1',port),Page).serve_forever()
+              elif mode=='capture':
+                  capture(lambda:ImageGrab.grab(xdisplay=os.environ['DISPLAY']))
+              else:
+                  remote()
+          PY
+          cat > lab/with-page <<'SH'
+          set -euo pipefail
+          stage=$1
+          shift
+          python3 -u lab/probe.py serve "$stage" > "evidence/$stage-http.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for i in {1..20}; do
+            kill -0 "$server"
+            if curl --silent --fail "http://127.0.0.1:$PAGE_PORT/$stage" -o /dev/null; then
+              "$@"
+              exit 0
+            fi
+            sleep 0.5
+          done
+          exit 1
+          SH
+          python3 -m venv .venv
+          source .venv/bin/activate
+          python3 -m pip install -q 'pillow<14' playwright
+          bash lab/with-page R3 bash lab/virtual R3
+
+      - name: R4 · Exercise browser input through the local Selkies client
+        id: integration
+        run: |
+          set -euo pipefail
+          cat > lab/kde <<'SH'
+          set -euo pipefail
+          for i in {1..60}; do
+            pid=$(pgrep -u abc -x plasmashell | head -1 || true)
+            if [[ -n "$pid" ]]; then
+              while IFS= read -r -d '' var; do
+                case "$var" in
+                  DISPLAY=*|XAUTHORITY=*|XDG_RUNTIME_DIR=*|DBUS_SESSION_BUS_ADDRESS=*) export "$var" ;;
+                esac
+              done < "/proc/$pid/environ"
+              if xdpyinfo >/dev/null 2>&1; then
+                exec bash /opt/lab/session "$1"
+              fi
+            fi
+            sleep 1
+          done
+          echo 'KDE X11 session unavailable' >&2
+          exit 1
+          SH
+          cat > lab/desktop <<'SH'
+          set -euo pipefail
+          stage=$1
+          docker compose exec -T -u abc webtop bash /opt/lab/kde "$stage" &
+          session=$!
+          for i in {1..125}; do
+            kill -0 "$session"
+            if docker compose exec -T -u abc webtop test -e "/tmp/$stage-focused"; then
+              python3 lab/probe.py remote "$stage" | tee "evidence/$stage-client.log"
+              docker compose exec -T -u abc webtop touch "/tmp/$stage-done"
+              wait "$session"
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+          SH
+          source .venv/bin/activate
+          bash lab/with-page R4 timeout 280 bash lab/desktop R4
+
+      - name: R5 · Recreate with the same volume and verify browser localStorage
+        id: persistence
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          old=$(docker compose ps -q webtop)
+          docker compose up -d --force-recreate --pull never
+          [[ $(docker compose ps -q webtop) != "$old" ]]
+          bash lab/ready
+          bash lab/with-page R5 timeout 280 bash lab/desktop R5
+
+      - name: R5 · Recheck upstream and test update policy without installing
+        id: refresh
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 -u lab/package.py update 2>&1 | tee evidence/R5-update.log
+
+      - name: Summarize, collect diagnostics and remove only this experiment
+        if: always()
+        env:
+          PACKAGE: ${{ steps.package.outcome }}
+          DESKTOP: ${{ steps.desktop.outcome }}
+          DIRECT: ${{ steps.direct.outputs.direct || 'skipped' }}
+          REPAIR: ${{ steps.repair.outcome }}
+          RENDER: ${{ steps.render.outcome }}
+          INTEGRATION: ${{ steps.integration.outcome }}
+          PERSISTENCE: ${{ steps.persistence.outcome }}
+          REFRESH: ${{ steps.refresh.outcome }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          if [[ "$DIRECT" == pass ]]; then REPAIR='not needed'; fi
+          {
+            echo '### DuckDuckGo · Ubuntu KDE / Wine'
+            echo '| Test | Result |'
+            echo '|---|---|'
+            echo "| R0 · official x64 package | $PACKAGE |"
+            echo "| Compose · host / loopback | $DESKTOP |"
+            echo "| R1 · direct launch | $DIRECT |"
+            echo "| R2 · runtime repair | $REPAIR |"
+            echo "| R3 · JS + pixels | $RENDER |"
+            echo "| R4 · Selkies keyboard + pixels | $INTEGRATION |"
+            echo "| R5 · recreate + browser storage | $PERSISTENCE |"
+            echo "| R5 · update dry run | $REFRESH |"
+          } | tee evidence/summary.md >> "$GITHUB_STEP_SUMMARY"
+          cat evidence/summary.md
+          if [[ -f compose.yaml && -n ${PASSWORD:-} ]]; then
+            docker compose logs --no-color --tail 150 webtop 2>&1 |
+              sed "s/$PASSWORD/[masked]/g" > evidence/webtop.log || echo 'No Webtop log'
+            if [[ $DESKTOP != success ]]; then tail -60 evidence/webtop.log; fi
+            docker compose down --timeout 20
+          fi
+
+      - name: Retain diagnostics and screenshots for one day
+        if: always()
+        uses: actions/upload-artifact@main
+        with:
+          name: ddg-webtop-${{ github.run_id }}-a${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 1
