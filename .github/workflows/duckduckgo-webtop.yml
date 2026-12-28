@@ -302,16 +302,35 @@ jobs:
           cd "$(dirname "$exe")"
           log="/evidence/$stage.log"
           exec >>"$log" 2>&1
-          server=$(command -v wineserver || find /usr/lib/wine -name 'wineserver*' -executable -print -quit)
-          [[ -x "$server" ]] || { echo 'wineserver unavailable'; exit 1; }
+          # Resolve the server from the installed amd64 Wine packages, including multiarch layouts.
+          resolve_wineserver() {
+            local path
+            if path=$(command -v wineserver) && [[ -x "$path" ]]; then
+              printf '%s\n' "$path"
+              return
+            fi
+            while IFS= read -r path; do
+              case "$path" in
+                */wineserver|*/wineserver64|*/wineserver-stable)
+                  if [[ -f "$path" && -x "$path" ]]; then
+                    printf '%s\n' "$path"
+                    return
+                  fi ;;
+              esac
+            done < <(dpkg-query -L wine64:amd64 wine-common wine libwine:amd64 2>/dev/null)
+            echo 'No executable Wine server in PATH or the installed package lists' >&2
+            return 1
+          }
+          server=$(resolve_wineserver)
+          echo "Wine server: $server"
           stop_wine() {
             "$server" -k || true
             timeout 15 "$server" -w || true
           }
           trap stop_wine EXIT
           if [[ $stage == R1 ]]; then
-            timeout 90 wineboot -i
-            timeout 40 winecfg -v win11
+            timeout 90 wine wineboot.exe -i
+            timeout 40 wine winecfg.exe -v win11
           elif [[ $stage == R2 ]]; then
             /usr/bin/python3 /opt/lab/repair.py "$exe"
           fi
@@ -373,6 +392,11 @@ jobs:
           if bash lab/virtual R1; then
             echo 'direct=pass' >> "$GITHUB_OUTPUT"
           else
+            if ! grep -q '^Starting /opt/duckduckgo/' evidence/R1.log; then
+              echo 'direct=blocked' >> "$GITHUB_OUTPUT"
+              echo '::error::Wine setup failed before EXE launch. R2 cannot diagnose application dependencies.'
+              exit 1
+            fi
             echo 'direct=failed' >> "$GITHUB_OUTPUT"
             echo '::warning::R1 did not reach a usable window. R2 will inspect actual errors.'
           fi
