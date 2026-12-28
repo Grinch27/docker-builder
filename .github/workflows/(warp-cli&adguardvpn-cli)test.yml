@@ -1580,15 +1580,15 @@ jobs:
           fi
           exit "$trace_rc"
 
-      - name: (R1.5) Autonomous Compose (WARP ON, QUIC, CloudflareWARP)
+      - name: (R1.5 / P4-A) Autonomous Compose and AdGuard-only restart (WARP ON, QUIC)
         id: warp-cli_and_adguardvpn-cli_compose_test
         if: ${{ !cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
         continue-on-error: true
-        timeout-minutes: 7
+        timeout-minutes: 12
         run: |
           set -euo pipefail
           # WARP MDM still uses the F6 secret. Mount the generated AdGuard file directly.
-          # Round 3: keep one up and three service commands. Only the services control startup.
+          # One Compose startup and a single AdGuard restart. Each service initializes itself.
           test -n "${SOCKS_PASSWORD:?Missing job-local SOCKS password}"
           test -s "$RUNNER_TEMP/mdm.xml"
           test -s "$ADGUARD_CONFIG"
@@ -1884,14 +1884,18 @@ jobs:
           compose() { docker compose -f "$compose_file" "$@"; }
           # Read-only 3proxy requires a file-backed secret. Both consumers drop all capabilities.
           printf '%s' "$SOCKS_PASSWORD" | sudo install -m 0400 /dev/stdin "$SOCKS_PASSWORD_FILE"
+          config_before="$(sudo sha256sum -- "$ADGUARD_CONFIG")"
           compose up -d
 
-          # The remaining host commands only verify, diagnose and clean up this deployment.
+          # P4-A restarts only AdGuard, after a complete R1.5 pass.
           # Observe the real SOCKS listener in the shared namespace, without making a dummy connection.
           warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli-r15)"
           [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]]
-          timeout 195s sudo nsenter -t "$warp_pid" -n -- sh -ec '
-            until ss -H -ltn "sport = :14664" | grep -q .; do sleep 1; done'
+          wait_for_socks() {
+            timeout 195s sudo nsenter -t "$warp_pid" -n -- sh -ec '
+              until ss -H -ltn "sport = :14664" | grep -q .; do sleep 1; done'
+          }
+          wait_for_socks
           assert_warp_on() {
             timeout -k 1s 8s docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos status |
               grep -Fx 'Status update: Connected'
@@ -1906,107 +1910,126 @@ jobs:
           # Preserve the #174 observation window. It is not a prerequisite for starting 3proxy.
           timeout --kill-after=3s 60s docker compose -f "$compose_file" logs --follow --no-color --timestamps |
             awk '/R1[.]5 / { print; fflush() }' || [[ ${PIPESTATUS[0]} == 124 && ${PIPESTATUS[1]} == 0 ]]
-          assert_warp_on
-          running="$(compose ps --status running --services)"
-          for service in warp_cli adguardvpn_cli proxy; do
-            grep -Fx "$service" <<< "$running"
-          done
-          # Read back the running settings without logging the rest of the account configuration.
-          if ! timeout -k 1s 8s docker compose -f "$compose_file" exec -T adguardvpn_cli adguardvpn-cli config show 2>&1 |
-            awk '
-              /^[[:space:]]*Protocol: quic[[:space:]]*$/ {protocol=1}
-              /^[[:space:]]*Outbound interface override: CloudflareWARP[[:space:]]*$/ {bound=1}
-              END {exit !(protocol && bound)}'; then
-            echo '::error::R1.5 could not verify QUIC and CloudflareWARP binding'
-            exit 1
-          fi
-          echo 'R1.5 AdGuard QUIC binding=CloudflareWARP PASS'
           # The public trace observes the AdGuard exit. Check WARP separately in its namespace.
           verify_http() {
             awk '/^warp=/ {print}
                  /http=[0-9][0-9][0-9] tls=/ {print; ok=($0 ~ /http=200 tls=0( |$)/)}
                  END {exit !ok}'
           }
-          # Match Docker's UTC timestamps. Reuse the three existing probes without extra requests.
+          # Match Docker's UTC timestamps. Each round has its own request windows.
           probe_time() { date -u +%FT%T.%NZ; }
-          trace_rc=0
-          host_start="$(probe_time)"
-          curl --disable --fail --silent --show-error \
-            --proxy socks5h://127.0.0.1:14664 --noproxy '' \
-            --proxy-user "runner:$SOCKS_PASSWORD" \
-            --connect-timeout 5 --max-time 20 \
-            --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
-            https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http || trace_rc=$?
-          if (( trace_rc != 0 )); then
-            echo "SOCKS5h trace exit=$trace_rc; observe shared-netns routing and AdGuard DNS"
-            timeout -k 1s 3s docker compose -f "$compose_file" exec -T adguardvpn_cli /bin/sh -c 'grep "^nameserver[[:space:]]" /etc/resolv.conf' || true
-            warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli-r15)" || warp_pid=""
-            if [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]]; then
-              timeout -k 1s 5s sudo nsenter -t "$warp_pid" -n -- /bin/sh -c '
-                ip -4 rule show
-                ip -4 route show table all
-                ip -6 rule show
-                ip -6 route show table all
-              ' || echo "Route observation exit=$?"
-            fi
-          fi
-          if (( trace_rc == 0 )); then
-            printf '%s\n' GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ |
-              docker compose -f "$compose_file" run --rm -T --no-deps python 59 |
-              docker compose -f "$compose_file" exec -T adguardvpn_cli /bin/sh -ec '
-                IFS= read -r code
-                test "$code" = 287082
-                printf "R1.5 public TOTP stdin handoff=PASS\n"
-              '
-            curl_start="$(probe_time)"
-            printf 'proxy-user = "runner:%s"\n' "$SOCKS_PASSWORD" |
-              docker compose -f "$compose_file" run --rm -T --no-deps curl \
-                --disable --config - --fail --silent --show-error \
-                --proxy socks5h://warp_cli:14664 --noproxy '' \
-                --connect-timeout 5 --max-time 20 \
-                --write-out '\nR1.5 curl container http=%{http_code} tls=%{ssl_verify_result}\n' \
-                https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http
-          fi
-          # Preserve the existing direct SOCKS5h result; this independent chain resolves locally.
-          proxy_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' 3proxy-r15)"
-          test -n "$proxy_ip"
           count_proxy_queries() {
             docker logs vpn-dnscrypt-ecs 2>&1 | awk -F '\t' -v ip="$proxy_ip" '
               $2 == "host:" ip && ($3 == "message:connectivity.cloudflareclient.com" ||
               $3 == "message:connectivity.cloudflareclient.com.") && $5 == "return:PASS" && $6 == "cached:0" {n++}
               END {print n+0}'
           }
-          before="$(count_proxy_queries)"
-          proxy_rc=0
-          proxy_start="$(probe_time)"
-          curl --disable --fail --silent --show-error \
-            --proxy socks5h://127.0.0.1:1080 --noproxy '' \
-            --connect-timeout 5 --max-time 20 \
-            --write-out '\nR1.5 3proxy chain http=%{http_code} tls=%{ssl_verify_result}\n' \
-            https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http || proxy_rc=$?
-          after="$(count_proxy_queries)"
-          printf 'R1.5 3proxy ECS queries: %s -> %s\n' "$before" "$after"
-          assert_warp_on
-          parent_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' warp-cli-r15)"
-          test -n "$parent_ip"
-          if compose logs --no-color proxy | awk -v parent="parent:$parent_ip" '
-            /result:00000 / && /port:443 / && index($0, parent " hops:1") {hit=1}
-            END {exit !hit}'; then
-            echo "R1.5 3proxy parent=$parent_ip hops=1 PASS"
-          else
-            echo "::error::3proxy parent hop not observed"
-            if (( proxy_rc == 0 )); then proxy_rc=1; fi
-          fi
-          if (( after <= before )); then
-            echo '::error::3proxy ECS query not observed'
-            if (( proxy_rc == 0 )); then proxy_rc=1; fi
-          fi
-          if (( trace_rc == 0 && proxy_rc == 0 )); then
-            # As in R4-B1, correlate the successful SOCKS tunnel with its upstream close.
-            # A configured QUIC preference or a background handshake alone is insufficient.
-            timeout -k 1s 10s docker logs --timestamps adguardvpn-cli-r15 2>&1 | python3 -c '
+          service_state() {
+            docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$@"
+          }
+          elapsed_ms() { echo "$(( $(date +%s%3N) - restart_ms ))"; }
+
+          verify_chain() {
+            local phase="$1" started="$2" trace_rc proxy_rc host_start curl_start proxy_start before after
+            local running service proxy_ip parent_ip
+            echo "=== $phase WARP ON / QUIC ==="
+            assert_warp_on
+            running="$(compose ps --status running --services)"
+            for service in warp_cli adguardvpn_cli proxy; do
+              grep -Fx "$service" <<< "$running"
+            done
+            # Read back the running settings without logging the rest of the account configuration.
+            if ! timeout -k 1s 8s docker compose -f "$compose_file" exec -T adguardvpn_cli adguardvpn-cli config show 2>&1 |
+              awk '
+                /^[[:space:]]*Protocol: quic[[:space:]]*$/ {protocol=1}
+                /^[[:space:]]*Outbound interface override: CloudflareWARP[[:space:]]*$/ {bound=1}
+                END {exit !(protocol && bound)}'; then
+              echo "::error::$phase could not verify QUIC and CloudflareWARP binding"
+              exit 1
+            fi
+            echo "$phase AdGuard QUIC binding=CloudflareWARP PASS"
+            trace_rc=0
+            host_start="$(probe_time)"
+            curl --disable --fail --silent --show-error \
+              --proxy socks5h://127.0.0.1:14664 --noproxy '' \
+              --proxy-user "runner:$SOCKS_PASSWORD" \
+              --connect-timeout 5 --max-time 20 \
+              --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
+              https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http || trace_rc=$?
+            if (( trace_rc != 0 )); then
+              echo "SOCKS5h trace exit=$trace_rc; observe shared-netns routing and AdGuard DNS"
+              timeout -k 1s 3s docker compose -f "$compose_file" exec -T adguardvpn_cli /bin/sh -c 'grep "^nameserver[[:space:]]" /etc/resolv.conf' || true
+              warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli-r15)" || warp_pid=""
+              if [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]]; then
+                timeout -k 1s 5s sudo nsenter -t "$warp_pid" -n -- /bin/sh -c '
+                  ip -4 rule show
+                  ip -4 route show table all
+                  ip -6 rule show
+                  ip -6 route show table all
+                ' || echo "Route observation exit=$?"
+              fi
+            fi
+            if (( trace_rc == 0 )); then
+              if [[ "$phase" == R1.5 ]]; then
+                printf '%s\n' GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ |
+                  docker compose -f "$compose_file" run --rm -T --no-deps python 59 |
+                  docker compose -f "$compose_file" exec -T adguardvpn_cli /bin/sh -ec '
+                    IFS= read -r code
+                    test "$code" = 287082
+                    printf "R1.5 public TOTP stdin handoff=PASS\n"
+                  '
+              else
+                echo "P4-A first_http_200_ms=$(elapsed_ms)"
+              fi
+              curl_start="$(probe_time)"
+              printf 'proxy-user = "runner:%s"\n' "$SOCKS_PASSWORD" |
+                docker compose -f "$compose_file" run --rm -T --no-deps curl \
+                  --disable --config - --fail --silent --show-error \
+                  --proxy socks5h://warp_cli:14664 --noproxy '' \
+                  --connect-timeout 5 --max-time 20 \
+                  --write-out "\n$phase curl container http=%{http_code} tls=%{ssl_verify_result}\n" \
+                  https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http
+            fi
+            # Preserve the existing direct SOCKS5h result; this independent chain resolves locally.
+            proxy_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' 3proxy-r15)"
+            test -n "$proxy_ip"
+            before="$(count_proxy_queries)"
+            proxy_rc=0
+            proxy_start="$(probe_time)"
+            curl --disable --fail --silent --show-error \
+              --proxy socks5h://127.0.0.1:1080 --noproxy '' \
+              --connect-timeout 5 --max-time 20 \
+              --write-out "\n$phase 3proxy chain http=%{http_code} tls=%{ssl_verify_result}\n" \
+              https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http || proxy_rc=$?
+            after="$(count_proxy_queries)"
+            printf '%s 3proxy ECS queries: %s -> %s\n' "$phase" "$before" "$after"
+            assert_warp_on
+            parent_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' warp-cli-r15)"
+            test -n "$parent_ip"
+            if docker logs --since "$proxy_start" 3proxy-r15 2>&1 | awk -v parent="parent:$parent_ip" '
+              /result:00000 / && /port:443 / && index($0, parent " hops:1") {hit=1}
+              END {exit !hit}'; then
+              echo "$phase 3proxy parent=$parent_ip hops=1 PASS"
+            else
+              echo "::error::3proxy parent hop not observed"
+              if (( proxy_rc == 0 )); then proxy_rc=1; fi
+            fi
+            if (( after <= before )); then
+              echo '::error::3proxy ECS query not observed'
+              if (( proxy_rc == 0 )); then proxy_rc=1; fi
+            fi
+            if (( trace_rc != 0 || proxy_rc != 0 )); then
+              return "$(( trace_rc != 0 ? trace_rc : proxy_rc ))"
+            fi
+            # Restrict handshakes to this process, even when the restarted CLI reuses upstream IDs.
+            timeout -k 1s 10s docker logs --since "$started" --timestamps adguardvpn-cli-r15 2>&1 | python3 -c '
           import re, sys
+          phase = sys.argv.pop(1)
           logs = [line.partition(" ") for line in sys.stdin]
+          if phase == "P4-A":
+              if not any("R1.5 AdGuard read-only file copied equality=PASS" in msg for _, _, msg in logs):
+                  sys.exit("::error::P4-A missing fresh configuration copy evidence")
+              print("P4-A fresh configuration copy=PASS")
           passed = 0
           for label, start, end in zip(("host", "curl", "3proxy"), sys.argv[1:-1], sys.argv[2:], strict=True):
               window = "".join(msg for ts, _, msg in logs if start <= ts < end)
@@ -2023,13 +2046,48 @@ jobs:
                       if connect in window and any(handshake in msg for ts, _, msg in logs if ts < end):
                           result = "H3"
                           passed += 1
-              print(f"R1.5 {label} upstream={result}")
+              print(f"{phase} {label} upstream={result}")
           if passed != 3:
-              sys.exit(f"::error::R1.5 QUIC evidence H3={passed}/3")
-          ' "$host_start" "$curl_start" "$proxy_start" "$(probe_time)"
-            echo 'R1.5 autonomous startup WARP=ON QUIC business=PASS H3=3/3 (cleanup pending)'
+              sys.exit(f"::error::{phase} QUIC evidence H3={passed}/3")
+          ' "$phase" "$host_start" "$curl_start" "$proxy_start" "$(probe_time)"
+            echo "$phase autonomous startup WARP=ON QUIC business=PASS H3=3/3 (cleanup pending)"
+          }
+
+          adguard_before="$(service_state adguardvpn-cli-r15)"
+          read -r old_id old_start <<< "$adguard_before"
+          verify_chain R1.5 "$old_start"
+
+          # Restart the same container once. Do not reapply configuration or reconnect from the host.
+          peers_before="$(service_state warp-cli-r15 3proxy-r15)"
+          [[ "$(service_state adguardvpn-cli-r15)" == "$adguard_before" ]]
+          echo 'P4-A restarting adguardvpn_cli only'
+          restart_ms="$(date +%s%3N)"
+          timeout -k 2s 40s docker compose -f "$compose_file" restart --no-deps adguardvpn_cli
+          adguard_after="$(service_state adguardvpn-cli-r15)"
+          read -r new_id new_start <<< "$adguard_after"
+          if [[ "$new_id" != "$old_id" || -z "$new_start" || "$new_start" == "$old_start" ]]; then
+            echo '::error::P4-A expected the same AdGuard container with a new start time'
+            exit 1
           fi
-          exit "$(( trace_rc != 0 ? trace_rc : proxy_rc ))"
+          echo "P4-A AdGuard same_id=PASS started_before=$old_start started_after=$new_start"
+          wait_for_socks
+          echo "P4-A socks_listening_ms=$(elapsed_ms)"
+          adguard_pid="$(docker inspect -f '{{.State.Pid}}' adguardvpn-cli-r15)"
+          warp_ns="$(sudo readlink "/proc/$warp_pid/ns/net")"
+          [[ -n "$warp_ns" && "$(sudo readlink "/proc/$adguard_pid/ns/net")" == "$warp_ns" ]]
+          echo 'P4-A shared network namespace=PASS'
+          verify_chain P4-A "$new_start"
+          if [[ "$(service_state warp-cli-r15 3proxy-r15)" != "$peers_before" ||
+                "$(service_state adguardvpn-cli-r15)" != "$adguard_after" ]]; then
+            echo '::error::P4-A unexpected restart or container replacement'
+            exit 1
+          fi
+          if [[ "$(sudo sha256sum -- "$ADGUARD_CONFIG")" != "$config_before" ]]; then
+            echo '::error::P4-A original account configuration changed'
+            exit 1
+          fi
+          echo "P4-A WARP_unchanged=PASS 3proxy_unchanged=PASS config_unchanged=PASS verified_ms=$(elapsed_ms)"
+          echo 'P4-A result=PASS (cleanup pending)'
 
       - name: (R1.6) Probe Compose config generator capabilities
         id: adguardvpn-cli_compose_generator_probe
