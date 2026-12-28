@@ -347,7 +347,7 @@ jobs:
           }
           trap stop_wine EXIT
           if [[ $stage == R1 ]]; then
-            timeout 90 wine wineboot.exe -i
+            timeout 180 wine wineboot.exe -i
             timeout 40 wine winecfg.exe -v win11
           elif [[ $stage == R2 ]]; then
             /usr/bin/python3 /opt/lab/repair.py "$exe"
