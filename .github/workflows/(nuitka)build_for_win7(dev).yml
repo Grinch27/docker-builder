@@ -410,24 +410,25 @@ jobs:
                   [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
                 }
               }
-              # Selenium 4.27.1 eagerly imports Firefox, even for Chrome-only scripts.
+              # Selenium 4.27.1 eagerly imports all browsers, even for Chrome-only scripts.
               $config = Join-Path $env:RUNNER_TEMP 'selenium.nuitka-package.config.yml'
               @'
           - module-name: 'selenium.webdriver'
             anti-bloat:
-              - description: 'Omit eager Firefox imports and exports in Selenium 4.27.1'
+              - description: 'Keep Chrome and shared WebDriver exports'
                 when: 'version("selenium") == (4, 27, 1)'
                 replacements_re:
-                  '(?m)^from \.firefox\.[^\n]*\n': ''
-                  '(?m)^    "Firefox(?:Options|Profile|Service)?",\n': ''
+                  '(?m)^from \.(?:edge|firefox|ie|safari|webkitgtk|wpewebkit)\.[^\n]*\n': ''
+                  '(?m)^    "(?:ChromiumEdge|(?:Edge|Firefox|Ie|Safari|WebKitGTK|WPEWebKit)(?:Options|Profile|Service)?)",\r?\n': ''
 
           - module-name: 'selenium.webdriver.remote.webdriver'
             anti-bloat:
-              - description: 'Remove the Firefox connection from the Selenium 4.27.1 dispatcher'
+              - description: 'Keep Chrome and the generic remote connection'
                 when: 'version("selenium") == (4, 27, 1)'
+                replacements_re:
+                  '(?m)^    from selenium\.webdriver\.(?:edge|firefox|safari)\.remote_connection import [^\n]*\n': ''
                 replacements_plain:
-                  'from selenium.webdriver.firefox.remote_connection import FirefoxRemoteConnection': ''
-                  ', FirefoxRemoteConnection]': ']'
+                  '[ChromeRemoteConnection, EdgeRemoteConnection, SafariRemoteConnection, FirefoxRemoteConnection]': '[ChromeRemoteConnection]'
           '@ | Set-Content -LiteralPath $config -Encoding utf8
 
               $options = @(
@@ -443,6 +444,7 @@ jobs:
                 '--noinclude-data-files=selenium/webdriver/firefox/*'
                 '--noinclude-data-files=selenium/webdriver/common/linux/*'
                 '--noinclude-data-files=selenium/webdriver/common/macos/*'
+                '--nofollow-import-to=selenium.webdriver.common.bidi.cdp'
                 '--noinclude-dlls=selenium/webdriver/common/windows/selenium-manager.exe'
                 '--assume-yes-for-downloads'
               )

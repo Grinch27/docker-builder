@@ -419,10 +419,13 @@ jobs:
                 '--python-flag=isolated'
                 '--python-flag=-B'
                 '--python-flag=unbuffered'
+                '--nofollow-import-to=selenium.webdriver.edge'
                 '--nofollow-import-to=selenium.webdriver.firefox'
+                '--nofollow-import-to=selenium.webdriver.safari'
                 '--noinclude-data-files=selenium/webdriver/firefox/*'
                 '--noinclude-data-files=selenium/webdriver/common/linux/*'
                 '--noinclude-data-files=selenium/webdriver/common/macos/*'
+                '--nofollow-import-to=selenium.webdriver.common.bidi.cdp'
                 '--noinclude-dlls=selenium/webdriver/common/windows/selenium-manager.exe'
                 '--assume-yes-for-downloads'
               )
