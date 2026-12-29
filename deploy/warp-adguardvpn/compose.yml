@@ -1,7 +1,7 @@
-# 8119 AdGuard VPN + 8120 WARP · Linux amd64 · rootful Docker + Compose v5 + BuildKit + /dev/net/tun
+# 8119 AdGuard VPN + 8120 WARP + 18120 域名分流 · Linux amd64 · rootful Docker + Compose v5 + BuildKit + /dev/net/tun
 # 单文件部署。已有双栈外部桥 adguardvpn_net (10.53.0.1/24, fd53::1/64) 和 warp_net (10.54.0.1/24, fd54::1/64)。
 # 两桥各自的 .2 和下方 MAC 需空闲。六实例 DNSCrypt 独立运行，主 ECS 监听两个网关及 127.0.0.153:53，
-# Dallas 监听 127.0.0.154:53。网关须能直达。HTTP 8119/8120 放行回环和 RFC1918，仅在可信网络使用。
+# Dallas 监听 127.0.0.154:53。网关须能直达。HTTP 8119/8120/18120 放行回环和 RFC1918，仅在可信网络使用。
 # 首次部署（Bash）。生成器使用内联 Dockerfile，只执行 FROM 和 RUN，不复制构建目录文件。
 #   docker compose -f compose.yml --profile setup build --pull generate
 #   ( set +x; read -rsp 'Accounts JSON: ' accounts && printf '%s' "$accounts" | docker compose -f compose.yml run --rm -T --no-deps generate )
@@ -739,6 +739,53 @@ services:
         backlog 128
         proxy -46 -p8120 -i0.0.0.0
         EOF
+        exec /bin/3proxy /etc/3proxy/3proxy.cfg
+
+  # fakeresolve 仅由选定的父代理解析域名。直接传入 IP 默认走 8120。
+  # 18120 按客户端提供的目标域名分流。两条 allow 均指定唯一 HTTP 父代理。
+  proxy_18120:
+    container_name: 3proxy_router_18120
+    image: 3proxy/3proxy:busybox
+    depends_on:
+      - proxy
+      - proxy_8120
+    restart: unless-stopped
+    network_mode: host
+    privileged: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: local
+      options:
+        max-size: "256k"
+        max-file: "2"
+    stdin_open: false
+    tty: false
+    read_only: true
+    tmpfs:
+      - /etc/3proxy:mode=0700
+    entrypoint: []
+    command:
+      - /bin/sh
+      - -euc
+      - |
+        umask 077
+        cat > /etc/3proxy/3proxy.cfg <<'EOF_3PROXY'
+        log
+        logformat "G%t result:%E port:%q parent_port:%r hops:%h"
+        fakeresolve
+        auth iponly
+        allow * 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16 chatgpt.com,*.chatgpt.com,openai.com,*.openai.com,oaistatic.com,*.oaistatic.com,oaiusercontent.com,*.oaiusercontent.com,oaistatsig.com,*.oaistatsig.com,cdn.openaimerge.com,challenges.cloudflare.com,workos.com,*.workos.com,workoscdn.com,*.workoscdn.com,workos.imgix.net,ct.sendgrid.net,*.ct.sendgrid.net,intercom.io,*.intercom.io,intercomcdn.com,*.intercomcdn.com,js.stripe.com,humb.apple.com,ingest.sentry.io,*.ingest.sentry.io,browser-intake-datadoghq.com,*.browser-intake-datadoghq.com
+        parent 1000 http 127.0.0.1 8119
+        allow * 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+        parent 1000 http 127.0.0.1 8120
+        deny *
+        maxconn 256
+        backlog 128
+        proxy -46 -p18120 -i0.0.0.0
+        EOF_3PROXY
         exec /bin/3proxy /etc/3proxy/3proxy.cfg
 
 networks:

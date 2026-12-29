@@ -13,6 +13,8 @@ name: "(warp-cli&adguardvpn-cli)test"
       - main
     paths:
       - '.github/workflows/(warp-cli&adguardvpn-cli)test.yml'
+      - '.github/scripts/dns-acceptance.sh'
+      - '.github/scripts/router-18120*.py'
       - 'deploy/warp-adguardvpn/compose.yml'
       - 'application/cloudflare-warp/latest.Dockerfile'
       - 'application/adguardvpn-cli/release.Dockerfile'
@@ -368,29 +370,7 @@ jobs:
               (Path(sys.argv[1]) / f'{instance}.toml').write_text(config, encoding='utf-8')
           PY
           cat > "$config_dir/test-functions.sh" <<'BASH'
-          query_dns() {
-            local type="$1" transport="$2" reply rc=0 protocol=TCP
-            shift 2
-            # Keep truncated UDP replies on UDP so a TCP retry cannot mask failure.
-            if [[ "$transport" == +notcp ]]; then
-              protocol=UDP
-              set -- "$@" +ignore
-            fi
-            local -a dns_cmd=(dig)
-            if [[ -n "${probe_pid:-}" ]]; then
-              dns_cmd=(sudo nsenter -t "$probe_pid" -n -- dig)
-            fi
-            reply="$("${dns_cmd[@]}" "$@" "$DNS_TEST_DOMAIN" "$type" "$transport" \
-              "+time=${DNS_DIG_TIME:-3}" +tries=1 +noall +comments +answer +stats 2>&1)" || rc=$?
-            printf 'dig %s %s %s rc=%d\n%s\n' "$DNS_TEST_DOMAIN" "$type" "$transport" "$rc" "$reply"
-            (( rc == 0 )) || return "$rc"
-            grep -q 'status: NOERROR' <<< "$reply" || return 1
-            awk -v type="$type" -v protocol="($protocol)" '
-              /^;; flags:.*[[:space:]]tc[;[:space:]]/ {truncated=1}
-              /^;; SERVER:/ {server=1; if ($NF != protocol) mismatch=1}
-              $3 == "IN" && $4 == type {found=1}
-              END {exit !(server && !mismatch && !truncated && found)}' <<< "$reply"
-          }
+          source "$GITHUB_WORKSPACE/.github/scripts/dns-acceptance.sh"
           show_quad9_queries() {
             echo "Quad9 query log ($1, $DNS_TEST_DOMAIN)"
             docker logs "$1" 2>&1 | awk -F '\t' -v domain="$DNS_TEST_DOMAIN" '
@@ -737,14 +717,7 @@ jobs:
           require_bootstrap vpn-dnscrypt-bootstrap_cisco '^(raw[.]githubusercontent[.]com|quad9[.]net)$' Quad9
           require_bootstrap vpn-dnscrypt-bootstrap_cisco '^dns[.]google$' Google
           echo 'R0 bootstrap chain observed. No failover claim.'
-          for address in "$DNS_LOOPBACK" "$bridge_gateway" "$custom_gateway" "$DNS_ECS_IP" "$DNS_DALLAS_IP" \
-            "$WARP_GATEWAY_V4" "$WARP_GATEWAY_V6" "$WARP_8120_GATEWAY_V4" "$WARP_8120_GATEWAY_V6"; do
-            for transport in +notcp +tcp; do
-              for type in A AAAA; do
-                query_dns "$type" "$transport" @"$address" -p "$DNS_PORT_SYSTEM"
-              done
-            done
-          done
+          verify_dns_listeners "$DNS_LOOPBACK" "$bridge_gateway" "$custom_gateway"
           # Probe each external bridge from its own client network namespace.
           probe_bridge() (
             local network_id="$1" v4="$2" v6="$3" probe_id probe_pid address family transport type
@@ -924,6 +897,13 @@ jobs:
           require_local_query "$name"
           # Keep all DNS instances running for the remainder of the disposable Runner job.
 
+      - name: (18120) Isolated HTTP and CONNECT routing, ACL and parent failure
+        if: ${{ !cancelled() && steps.ecs_ready.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/router-18120-isolated.py
+
       - name: (R0) Build AdGuard VPN CLI image
         id: adguardvpn-cli_build
         if: ${{ !cancelled() && steps.ecs_ready.outcome == 'success' }}
@@ -1038,9 +1018,10 @@ jobs:
           subprocess.run(compose + ["run", "--rm", "-T", "--no-deps", "generate"],
                          input=raw.encode(), check=True)
           # Only standalone CI experiments still need a private runner copy.
-          # Read the selected account from the same volume used by the six services.
+          # Read the selected account from the same volume used by the seven services.
           model = json.loads(subprocess.check_output(compose + ["--profile", "setup", "config", "--format", "json"]))
-          assert len(model["services"]) == 7
+          assert set(model["services"]) == {"generate", "warp_cli", "adguardvpn_cli", "proxy",
+                                             "warp_8120", "inner", "proxy_8120", "proxy_18120"}
           assert all(m["type"] != "bind" for service in model["services"].values() for m in service.get("volumes", []))
           assert model["secrets"]["warp_mdm"]["environment"] == "WARP_MDM_XML"
           volume = model["volumes"]["accounts"]["name"]
@@ -1532,8 +1513,8 @@ jobs:
           mdm="$(sudo cat "$RUNNER_TEMP/mdm.xml")"
           WARP_MDM_XML="$mdm"$'\n' docker compose -f "$compose_file" up -d
           unset mdm
-          [[ "$(compose ps --status running --services | wc -l)" == 6 ]]
-          echo 'Single Compose: 8119 + 8120 running together=PASS'
+          [[ "$(compose ps --status running --services | wc -l)" == 7 ]]
+          echo 'Single Compose: 8119 + 8120 + 18120 running together=PASS'
           warp_id="$(compose ps -q warp_cli)"
           adguard_id="$(compose ps -q adguardvpn_cli)"
           proxy_id="$(compose ps -q proxy)"
@@ -1723,6 +1704,13 @@ jobs:
           echo 'P5-B result=PASS (cleanup pending)'
           trap - EXIT  # Keep both chains running until the 8120 step.
 
+      - name: (R1.5 / 18120) Verify both HTTP parents and DNS ownership
+        if: ${{ !cancelled() && steps.warp-cli_and_adguardvpn-cli_compose_test.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/router-18120-live.py "$ADGUARD_ACCOUNT_ROOT/compose.yml"
+
       - name: (R1.6) Probe Compose config generator capabilities
         id: adguardvpn-cli_compose_generator_probe
         if: ${{ !cancelled() && steps.adguardvpn-cli_build.outcome == 'success' }}
@@ -1898,8 +1886,9 @@ jobs:
 
           # One controlled loss of the tunnel in the disposable 8120 namespace.
           # Hold the destination constant even if DNS is unavailable after disconnect.
-          target="$(dig @"$DNS_ECS_IP" +short +time=3 +tries=1 www.cloudflare.com A |
-            awk '/^[0-9.]+$/ && !ip {ip=$0} END {print ip}')"
+          source "$GITHUB_WORKSPACE/.github/scripts/dns-acceptance.sh"
+          target="$(checked_dig +notcp NOERROR A @"$DNS_ECS_IP" -p "$DNS_PORT_SYSTEM" www.cloudflare.com A |
+            awk '$3 == "IN" && $4 == "A" && !ip {ip=$5} END {print ip}')"
           [[ "$target" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
           request=(curl --disable --silent --fail --noproxy '' --proxy http://127.0.0.1:8120
             --connect-to "www.cloudflare.com:443:$target:443" --connect-timeout 4 --max-time 6
