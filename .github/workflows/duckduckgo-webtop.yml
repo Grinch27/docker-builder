@@ -2,7 +2,8 @@
 # Windows 三台临时虚拟机使用 R0 同版本来源，分别解包直启、注册激活、注册直启。仅验证进程身份及可见窗口。
 # 运行器桌面、注册服务和安装路径也可能影响启动。Windows 成功不代表 Wine 成功。
 # 未知项包括包身份、运行时、首次启动向导和 Wine 渲染。任何缺失证据均不得计为通过。
-# 优化为共用一份解包目录和独立 /config。R5 复查上游并演练更新选择，不改线上安装。
+# 继承 IDM 的预装、前缀复制和快捷方式保护。应用入口与 DLL 设置保持独立。
+# 只有 build 构建镜像。delivery 从本次 Artifact 冷启动，必须成功。实验保留真实失败和日志，不阻断交付。
 # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
 # https://docs.linuxserver.io/selkies/user-guide/configuration/
 name: DuckDuckGo on Wine · Webtop KDE
@@ -41,11 +42,13 @@ jobs:
         id: resolve
         uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
 
-  experiment:
-    name: Webtop · host · linux/amd64
+  build:
+    name: Build · P4 image and Compose
     outputs:
       bundle_version: ${{ steps.package.outputs.bundle_version }}
       bundle_url: ${{ steps.package.outputs.bundle_url }}
+      image: ${{ steps.p4_export.outputs.image }}
+      artifact: ${{ steps.p4_export.outputs.artifact }}
     needs: runner-image
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
@@ -196,8 +199,14 @@ jobs:
           python3 -u lab/package.py inspect 2>&1 | tee evidence/R0.log
           cat lab/windows-inputs >> "$GITHUB_OUTPUT"
 
-      - name: Start isolated Ubuntu KDE service with Docker Compose
-        id: desktop
+      - name: R5 · Recheck upstream and test update policy without installing
+        id: refresh
+        run: |
+          set -euo pipefail
+          python3 -u lab/package.py update 2>&1 | tee evidence/R5-update.log
+
+      - name: P4 · Install WineHQ and initialize the template once during build
+        id: preinstall
         run: |
           set -euo pipefail
           password=$(openssl rand -hex 24)
@@ -241,67 +250,246 @@ jobs:
           if (( boot_rc != 0 )); then exit "$boot_rc"; fi
           timeout 40 wine winecfg.exe -v win11
           SH
-          cat > compose.yaml <<'YML'
-          x-webtop-command: &webtop-command
-            - /bin/bash
-            - -euc
-            - |
-              ulimit -c 0
-              if [[ ! -e /opt/ddg-ready ]]; then
-                bash /opt/lab/install-wine
-              fi
-              exec /init
-          x-webtop-environment: &webtop-environment
-            PUID: "1000"
-            PGID: "1000"
-            TZ: ${TZ}
-            CUSTOM_USER: probe
-            PASSWORD: ${PASSWORD:?missing temporary password}
-            CUSTOM_PORT: ${CUSTOM_PORT}
-            CUSTOM_HTTPS_PORT: ${CUSTOM_HTTPS_PORT}
-            SELKIES_ADDR: 127.0.0.1
-            DISABLE_IPV6: "true"
-            START_DOCKER: "false"
-            TITLE: DuckDuckGo Wine Lab
-            PIXELFLUX_WAYLAND: "false"
-            SELKIES_WAYLAND: "false"
-            DISABLE_DRI3: "true"
-            SELKIES_USE_CPU: true|locked
-            SELKIES_MANUAL_WIDTH: "1440"
-            SELKIES_MANUAL_HEIGHT: "900"
-            SELKIES_AUDIO_ENABLED: false|locked
-            SELKIES_MICROPHONE_ENABLED: false|locked
-            SELKIES_GAMEPAD_ENABLED: false|locked
-            SELKIES_ENABLE_SHARING: false|locked
-            SELKIES_ENABLE_COLLAB: false|locked
-            SELKIES_COMMAND_ENABLED: false|locked
-            SELKIES_CLIPBOARD_ENABLED: false|locked
-            NO_GAMEPAD: "true"
-            PAGE_PORT: ${PAGE_PORT}
+          mkdir -p p4/context
+          cp -al app p4/context/app
+          cp lab/{entry,install-wine,init-prefix} p4/context/
+          mkdir p4/context/r0
+          cp evidence/{package.json,files.txt,R0.log,R5-update.log} p4/context/r0/
+          cat > p4/context/Dockerfile <<'DOCKER'
+          # syntax=docker/dockerfile:1
+          ARG BASE
+          FROM ${BASE} AS runtime
+          COPY install-wine /opt/install-wine
+          RUN bash /opt/install-wine && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xdg-user-dirs util-linux \
+              && rm -rf /var/lib/apt/lists/* && install -d -o abc -g abc /config
+          FROM runtime AS prepared
+          COPY init-prefix /opt/init-prefix
+          USER abc
+          ENV HOME=/config USER=abc WINEARCH=win64 WINEPREFIX=/config/.wine-duckduckgo WINEDLLOVERRIDES=winemenubuilder.exe=d
+          WORKDIR /config
+          RUN --network=none xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp" \
+              bash -ec 'bash /opt/init-prefix && timeout 60 wineserver -w && test -s "$WINEPREFIX/system.reg" && test -s "$WINEPREFIX/user.reg"'
+          USER root
+          RUN mkdir -p /opt/template && cp -a /config/.wine-duckduckgo/. /opt/template/ && chmod -R a+rX /opt/template
+
+          FROM runtime
+          COPY --from=prepared --chown=0:0 /opt/template/ /opt/ddg/prefix/
+          COPY app/ /opt/duckduckgo/
+          COPY entry app-env /opt/ddg/
+          COPY r0/ /opt/ddg/r0/
+          COPY --chmod=0755 launch /usr/local/bin/ddg-webtop
+          COPY --chmod=0755 seed /usr/local/bin/ddg-seed
+          COPY --chmod=0755 hook /custom-cont-init.d/40-ddg.sh
+          COPY --chmod=0644 ddg.desktop /usr/share/applications/ddg-webtop.desktop
+          RUN test -s "/opt/duckduckgo/$(cat /opt/ddg/entry)" && test -s /opt/ddg/prefix/system.reg
+          DOCKER
+          cat > p4/context/app-env <<'SH'
+          # Only the DDG launcher and its probes use these runtime settings.
+          export HOME=/config WINEPREFIX=/config/.wine-duckduckgo WINEARCH=win64
+          export WINEDLLOVERRIDES='winemenubuilder.exe=d' DOTNET_ROOT='C:\Program Files\dotnet'
+          exe="/opt/duckduckgo/$(cat /opt/ddg/entry)"
+          [[ ! -L "$WINEPREFIX" && -d "$WINEPREFIX/drive_c" && -s "$exe" && -s "$WINEPREFIX/system.reg" && -s "$WINEPREFIX/user.reg" ]]
+          cd "$(dirname "$exe")"
+          SH
+          cat > p4/context/launch <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          source /opt/ddg/app-env
+          exec wine "$exe" "$@"
+          SH
+          cat > p4/context/ddg.desktop <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=DuckDuckGo (Wine Lab)
+          Exec=/usr/local/bin/ddg-webtop
+          Icon=web-browser
+          Categories=Network;WebBrowser;
+          Terminal=false
+          StartupNotify=false
+          DESKTOP
+          cat > p4/context/hook <<'SH'
+          #!/usr/bin/with-contenv bash
+          set -euo pipefail
+          if [[ -d /config/.cache && ! -L /config/.cache ]]; then
+            find /config/.cache -maxdepth 0 -type d -user root -empty -exec chown -h "$(id -u abc):$(id -g abc)" {} +
+          fi
+          exec s6-setuidgid abc env HOME=/config USER=abc XDG_CONFIG_HOME=/config/.config \
+            flock -w 30 /config /usr/local/bin/ddg-seed
+          SH
+          cat > p4/context/seed <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          umask 077
+          mkdir -p "$HOME/.config"
+          prefix=/config/.wine-duckduckgo
+          template=/opt/ddg/prefix
+          desktop_entry=/usr/share/applications/ddg-webtop.desktop
+          valid_prefix() {
+            [[ ! -L "$1" && -d "$1/drive_c" && -s "$1/system.reg" && -s "$1/user.reg" ]]
+          }
+          if [[ ! -e "$prefix" && ! -L "$prefix" ]]; then
+            stage=$(mktemp -d /config/.ddg-seed.XXXXXXXX)
+            trap 'rm -rf -- "$stage"' EXIT
+            cp -a --no-preserve=ownership "$template/." "$stage/"
+            valid_prefix "$stage"
+            mv -Tn -- "$stage" "$prefix"
+            [[ ! -e "$stage" ]]
+            trap - EXIT
+            echo 'P4 seeded'
+          else
+            valid_prefix "$prefix" || { echo 'P4 preserving invalid prefix' >&2; exit 1; }
+            echo 'P4 reused'
+          fi
+          [[ -f "$HOME/.config/user-dirs.dirs" ]] || xdg-user-dirs-update
+          desktop=$(realpath -m "$(xdg-user-dir DESKTOP)")
+          [[ "$desktop" == /config/* ]] || { echo 'P4 menu only'; exit 0; }
+          mkdir -p -- "$desktop"
+          link="$desktop/DuckDuckGo.desktop"
+          if [[ ! -e "$link" && ! -L "$link" ]]; then
+            install -m 0755 "$desktop_entry" "$link"
+          elif [[ -f "$link" && ! -L "$link" ]] && cmp -s "$desktop_entry" "$link"; then
+            chmod u+x "$link"
+          fi
+          SH
+          cat > p4/build.yml <<'YML'
           services:
             webtop:
-              image: ${WEBTOP_IMAGE}
+              build:
+                context: ./context
+                args:
+                  BASE: ${WEBTOP_IMAGE}
+          YML
+          cat > p4/compose.yml <<'YML'
+          name: ddg-webtop
+          services:
+            webtop:
+              image: local/ddg-lab:P4_TAG
+              pull_policy: never
               platform: linux/amd64
               network_mode: host
-              restart: "no"
               privileged: false
               shm_size: 2gb
-              environment: *webtop-environment
               volumes:
                 - config:/config
-                - ./app:/opt/duckduckgo:ro
-                - ./lab:/opt/lab:ro
-                - ./evidence:/evidence
-              entrypoint: []
-              command: *webtop-command
-              logging:
-                driver: local
-                options:
-                  max-size: 2m
-                  max-file: "2"
+              environment:
+                PUID: '1000'
+                PGID: '1000'
+                TZ: Asia/Shanghai
+                PASSWORD: ${DDG_PASSWORD:?set DDG_PASSWORD in .env}
+                CUSTOM_USER: probe
+                SELKIES_ADDR: 127.0.0.1
+                CUSTOM_PORT: '3192'
+                CUSTOM_HTTPS_PORT: '3193'
+                SELKIES_WAYLAND: 'false'
+                PIXELFLUX_WAYLAND: 'false'
+                SELKIES_USE_CPU: true|locked
+                DISABLE_DRI3: 'true'
+                DISABLE_IPV6: 'true'
+                START_DOCKER: 'false'
           volumes:
             config:
           YML
+          export COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT_NAME-p4" COMPOSE_FILE="$PWD/p4/compose.yml"
+          export DDG_PASSWORD="$PASSWORD"
+          sed -i "s/:P4_TAG$/:$COMPOSE_PROJECT_NAME/" "$COMPOSE_FILE"
+          docker compose config -q
+          docker compose -f "$COMPOSE_FILE" -f p4/build.yml build webtop
+
+      - name: P4 · Export the image and standalone Compose file for clean-runner testing
+        id: p4_export
+        run: |
+          set -euo pipefail
+          if ! command -v zstd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zstd
+          fi
+          bundle="$RUNNER_TEMP/ddg-export"
+          mkdir "$bundle"
+          cp p4/compose.yml "$bundle/"
+          cd "$bundle"
+          # Use the unexpanded Compose file. Do not export the test password or /config.
+          if grep -Fq -- "$PASSWORD" compose.yml; then exit 1; fi
+          image=$(DDG_PASSWORD="$PASSWORD" docker compose -f compose.yml config --images)
+          [[ "$image" == "local/ddg-lab:${COMPOSE_PROJECT_NAME}-p4" ]]
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "artifact=duckduckgo-webtop-p4-linux-amd64-${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          archive=duckduckgo-webtop-linux-amd64.tar.zst
+          docker image save "$image" | zstd -T0 -3 -c | split -b 1900M -d -a 3 - "$archive.part"
+          parts=("$archive".part[0-9][0-9][0-9])
+          cat "${parts[@]}" | zstd -t
+          if (( ${#parts[@]} == 1 )); then mv "${parts[0]}" "$archive"; fi
+          cat > INSTALL.md <<'INSTRUCTIONS'
+          # DuckDuckGo Webtop · P4 实验镜像
+
+          适用于 Linux amd64、Docker Engine 和 Compose V2。使用前确认本次 Actions 中的 Delivery 验收任务已通过。
+          镜像包含官方 MSIX 解包文件，未完成 MSIX 注册。DuckDuckGo 在 Wine 下仍可能无法打开，未验证网页渲染。
+
+          ## 导入和启动
+
+          将本次 ZIP 完整解压到空目录。不要混用不同运行的分卷。在该目录用 Bash 执行以下命令。
+
+          ```bash
+          set -euo pipefail
+          umask 077
+          if [[ ! -e .env && ! -L .env ]]; then
+            password=$(openssl rand -hex 24)
+            printf 'DDG_PASSWORD=%s\n' "$password" > .env
+            unset password
+          fi
+          archive=duckduckgo-webtop-linux-amd64.tar.zst
+          if [[ -f "$archive" ]]; then
+            zstd -dc "$archive" | docker image load
+          else
+            cat "$archive".part[0-9][0-9][0-9] | zstd -dc | docker image load
+          fi
+          docker compose -f compose.yml up -d --no-build --pull never webtop
+          ```
+
+          打开 https://127.0.0.1:3193/ ，使用账号 `probe` 和本地 `.env` 内的密码。默认使用自签名证书。
+          Host 网络下仅监听回环地址，需预留 3192、3193 端口。在 KDE 桌面或应用菜单中手动启动实验程序。
+
+          ## 配置与重建
+
+          首次启动将模板复制到命名卷中的 `/config/.wine-duckduckgo`。已有前缀及自定义快捷方式会保留。
+          更新前先备份配置卷。导入新镜像后替换原目录中的 compose.yml，保留 .env 和项目名，再执行上述启动命令。
+          停止并保留卷可用 `docker compose -f compose.yml down`。不要加 `-v`。
+          INSTRUCTIONS
+          du -h ./*
+
+      - name: Upload P4 experimental Webtop bundle for three days
+        uses: actions/upload-artifact@main
+        with:
+          name: ${{ steps.p4_export.outputs.artifact }}
+          path: ${{ runner.temp }}/ddg-export/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  delivery:
+    name: Delivery · Reload P4 artifact and recreate Webtop
+    needs: [runner-image, build]
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    steps:
+      - &download_p4
+        name: Download this build's P4 bundle
+        uses: actions/download-artifact@main
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: bundle
+      - &load_p4
+        name: Load the archive on a clean runner and check its Compose image
+        env:
+          EXPECTED_IMAGE: ${{ needs.build.outputs.image }}
+        run: |
+          set -euo pipefail
+          test -n "$EXPECTED_IMAGE"
+          test -s bundle/INSTALL.md
+          test -s bundle/compose.yml
+          if ! command -v zstd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zstd
+          fi
+          mkdir -p evidence lab
           cat > lab/ready <<'SH'
           set -euo pipefail
           for i in {1..150}; do
@@ -324,10 +512,134 @@ jobs:
           echo 'Webtop startup timeout' >&2
           exit 1
           SH
-          docker compose version
+          password=$(openssl rand -hex 24)
+          echo "::add-mask::$password"
+          export DDG_PASSWORD="$password" COMPOSE_FILE="$PWD/bundle/compose.yml"
+          {
+            echo "PASSWORD=$password"
+            echo "DDG_PASSWORD=$password"
+            echo "COMPOSE_FILE=$COMPOSE_FILE"
+            echo "EXPECTED_IMAGE=$EXPECTED_IMAGE"
+          } >> "$GITHUB_ENV"
           docker compose config -q
-          docker compose up -d --pull always
+          [[ $(docker compose config --images) == "$EXPECTED_IMAGE" ]]
+          if docker image inspect "$EXPECTED_IMAGE" >/dev/null 2>&1; then
+            echo '::error::Expected a clean Docker image store for this tag'
+            exit 1
+          fi
+          cd bundle
+          archive=duckduckgo-webtop-linux-amd64.tar.zst
+          shopt -s nullglob
+          parts=("$archive".part*)
+          if [[ -f "$archive" ]]; then
+            (( ${#parts[@]} == 0 ))
+            zstd -dc "$archive" | docker image load
+          else
+            (( ${#parts[@]} > 0 ))
+            for i in "${!parts[@]}"; do
+              printf -v suffix '%03d' "$i"
+              [[ ${parts[i]} == "$archive.part$suffix" && -s ${parts[i]} ]]
+            done
+            cat "${parts[@]}" | zstd -dc | docker image load
+          fi
+          [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$EXPECTED_IMAGE") == linux/amd64 ]]
+          docker image inspect --format 'Loaded {{.Id}}' "$EXPECTED_IMAGE"
+          # Free the downloaded copy only on this disposable runner.
+          rm -f -- "$archive" "${parts[@]}"
+
+      - name: Start only the shipped Compose file and verify the restored image
+        run: |
+          set -euo pipefail
+          docker compose up -d --no-build --pull never
           bash lab/ready
+          first=$(docker compose ps -q webtop)
+          image_id=$(docker image inspect --format '{{.Id}}' "$EXPECTED_IMAGE")
+          [[ $(docker inspect --format '{{.Image}}' "$first") == "$image_id" ]]
+          [[ $(docker inspect --format '{{.HostConfig.NetworkMode}}' "$first") == host ]]
+          docker compose logs webtop | grep -F 'P4 seeded'
+          docker compose exec -T -u abc webtop env HOME=/config bash -eu <<'SH'
+          source /opt/ddg/app-env
+          p=$WINEPREFIX
+          [[ $WINEDLLOVERRIDES == 'winemenubuilder.exe=d' ]]
+          test -s "$p/system.reg"
+          test -s "$p/user.reg"
+          test -w "$p"
+          test ! -w /opt/ddg/prefix/system.reg
+          test -s "$exe"
+          test -x /usr/local/bin/ddg-webtop
+          link="$(xdg-user-dir DESKTOP)/DuckDuckGo.desktop"
+          cmp "$link" /usr/share/applications/ddg-webtop.desktop
+          printf '%s\n' user-state > "$p/.p4-preserve"
+          printf '%s\n' '# user customization' >> "$link"
+          SH
+          docker compose up -d --no-build --pull never --force-recreate
+          bash lab/ready
+          second=$(docker compose ps -q webtop)
+          [[ -n "$first" && -n "$second" && "$first" != "$second" ]]
+          [[ $(docker inspect --format '{{.Image}}' "$second") == "$image_id" ]]
+          docker compose logs webtop | grep -F 'P4 reused'
+          docker compose exec -T -u abc webtop env HOME=/config bash -eu <<'SH'
+          grep -Fx user-state "$HOME/.wine-duckduckgo/.p4-preserve"
+          grep -Fx '# user customization' "$(xdg-user-dir DESKTOP)/DuckDuckGo.desktop"
+          SH
+          echo "Delivery PASS · $EXPECTED_IMAGE imported, started and recreated. User state and shortcut preserved. Browser compatibility tested separately." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report delivery failures and remove only this Compose project
+        if: always()
+        env:
+          RESULT: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          if [[ $RESULT != success ]]; then
+            echo 'Delivery did not pass. Do not deploy this artifact.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ -n ${COMPOSE_FILE:-} && -n ${PASSWORD:-} ]]; then
+            docker compose logs --no-color --tail 100 webtop 2>&1 | sed "s/$PASSWORD/[masked]/g" || echo 'No Webtop logs'
+            docker compose down --timeout 20
+          fi
+
+  experiment:
+    name: Compatibility · Wine on the P4 image
+    needs: [runner-image, build]
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    continue-on-error: true
+    steps:
+      - *download_p4
+      - *load_p4
+      - name: Start the imported image with diagnostic mounts on a separate volume
+        id: desktop
+        run: |
+          set -euo pipefail
+          cat > bundle/lab.yml <<'YML'
+          services:
+            webtop:
+              volumes:
+                - ../lab:/opt/lab:ro
+                - ../evidence:/evidence
+              environment:
+                SELKIES_MANUAL_WIDTH: "1440"
+                SELKIES_MANUAL_HEIGHT: "900"
+                SELKIES_AUDIO_ENABLED: false|locked
+                SELKIES_MICROPHONE_ENABLED: false|locked
+                SELKIES_GAMEPAD_ENABLED: false|locked
+                SELKIES_ENABLE_SHARING: false|locked
+                SELKIES_ENABLE_COLLAB: false|locked
+                SELKIES_COMMAND_ENABLED: false|locked
+                SELKIES_CLIPBOARD_ENABLED: false|locked
+                NO_GAMEPAD: "true"
+                PAGE_PORT: ${PAGE_PORT}
+          YML
+          export COMPOSE_FILE="$COMPOSE_FILE:$PWD/bundle/lab.yml"
+          echo "COMPOSE_FILE=$COMPOSE_FILE" >> "$GITHUB_ENV"
+          docker compose config -q
+          docker compose up -d --no-build --pull never webtop
+          bash lab/ready
+          docker compose logs webtop | grep -F 'P4 seeded'
+          for file in package.json files.txt R0.log R5-update.log; do
+            docker compose exec -T webtop cat "/opt/ddg/r0/$file" > "evidence/$file"
+            test -s "evidence/$file"
+          done
+          docker compose exec -T -u abc webtop test -s /config/.wine-duckduckgo/system.reg
 
       - name: R1 · Launch unpacked EXE as abc on a separate virtual display
         id: direct
@@ -414,13 +726,9 @@ jobs:
           PY
           cat > lab/session <<'SH'
           set -euo pipefail
-          export HOME=/config WINEPREFIX=/config/.wine-duckduckgo WINEARCH=win64
-          export WINEDLLOVERRIDES='winemenubuilder.exe=d'
+          source /opt/ddg/app-env
           export WINEDEBUG=err+all,warn+module
-          export DOTNET_ROOT='C:\Program Files\dotnet'
           stage=$1
-          exe="/opt/duckduckgo/$(cat /opt/lab/entry)"
-          cd "$(dirname "$exe")"
           log="/evidence/$stage.log"
           exec >>"$log" 2>&1
           # Resolve the server from the installed amd64 Wine packages, including multiarch layouts.
@@ -450,7 +758,7 @@ jobs:
           }
           trap stop_wine EXIT
           if [[ $stage == R1 ]]; then
-            bash /opt/lab/init-prefix
+            echo 'Using the preinstalled P4 prefix'
           elif [[ $stage == R2 ]]; then
             /usr/bin/python3 /opt/lab/repair.py "$exe"
           fi
@@ -769,38 +1077,31 @@ jobs:
           set -euo pipefail
           source .venv/bin/activate
           old=$(docker compose ps -q webtop)
-          docker compose up -d --force-recreate --pull never
+          docker compose up -d --no-build --force-recreate --pull never
           [[ $(docker compose ps -q webtop) != "$old" ]]
           bash lab/ready
           bash lab/with-page R5 timeout 280 bash lab/desktop R5
 
-      - name: R5 · Recheck upstream and test update policy without installing
-        id: refresh
-        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          python3 -u lab/package.py update 2>&1 | tee evidence/R5-update.log
-
       - name: Summarize, collect diagnostics and remove only this experiment
         if: always()
         env:
-          PACKAGE: ${{ steps.package.outcome }}
           DESKTOP: ${{ steps.desktop.outcome }}
           DIRECT: ${{ steps.direct.outputs.direct || 'skipped' }}
           REPAIR: ${{ steps.repair.outcome }}
           RENDER: ${{ steps.render.outcome }}
           INTEGRATION: ${{ steps.integration.outcome }}
           PERSISTENCE: ${{ steps.persistence.outcome }}
-          REFRESH: ${{ steps.refresh.outcome }}
         run: |
           set -euo pipefail
           mkdir -p evidence
-          if [[ "$DIRECT" == pass ]]; then REPAIR='not needed'; fi
+          if [[ "$DIRECT" == pass && $REPAIR == success ]]; then REPAIR='not needed'; fi
+          if [[ $PERSISTENCE != success ]]; then
+            echo '::warning::Wine compatibility did not pass. See the job summary and diagnostic artifact.'
+          fi
           {
             echo '### DuckDuckGo · Ubuntu KDE / Wine'
             echo '| Test | Result |'
             echo '|---|---|'
-            echo "| R0 · official x64 package | $PACKAGE |"
             echo "| Compose · host / loopback | $DESKTOP |"
             echo "| R1 · direct launch | $DIRECT |"
             for phase in R1 R2; do
@@ -812,256 +1113,14 @@ jobs:
             echo "| R3 · JS + pixels | $RENDER |"
             echo "| R4 · Selkies keyboard + pixels | $INTEGRATION |"
             echo "| R5 · recreate + browser storage | $PERSISTENCE |"
-            echo "| R5 · update dry run | $REFRESH |"
           } | tee evidence/summary.md >> "$GITHUB_STEP_SUMMARY"
           cat evidence/summary.md
-          if [[ -f compose.yaml && -n ${PASSWORD:-} ]]; then
+          if [[ -n ${COMPOSE_FILE:-} && -n ${PASSWORD:-} ]]; then
             docker compose logs --no-color --tail 150 webtop 2>&1 |
               sed "s/$PASSWORD/[masked]/g" > evidence/webtop.log || echo 'No Webtop log'
             if [[ $DESKTOP != success ]]; then tail -60 evidence/webtop.log; fi
             docker compose down --timeout 20
           fi
-
-      - name: P4 · Build a temporary Webtop image and verify prefix and shortcut reuse
-        id: preinstall
-        if: ${{ !cancelled() && steps.desktop.outcome == 'success' }}
-        run: |
-          # Exercise only the image and volume lifecycle. No MSIX registration or browser pass is implied.
-          set -euo pipefail
-          mkdir -p p4/context
-          cp -al app p4/context/app
-          cp lab/{entry,install-wine,init-prefix} p4/context/
-          cat > p4/context/Dockerfile <<'DOCKER'
-          # syntax=docker/dockerfile:1
-          ARG BASE
-          FROM ${BASE} AS runtime
-          COPY install-wine /opt/install-wine
-          RUN bash /opt/install-wine && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xdg-user-dirs util-linux \
-              && rm -rf /var/lib/apt/lists/* && install -d -o abc -g abc /config
-          FROM runtime AS prepared
-          COPY init-prefix /opt/init-prefix
-          USER abc
-          ENV HOME=/config USER=abc WINEARCH=win64 WINEPREFIX=/config/.wine-duckduckgo WINEDLLOVERRIDES=winemenubuilder.exe=d
-          WORKDIR /config
-          RUN --network=none xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp" \
-              bash -ec 'bash /opt/init-prefix && timeout 60 wineserver -w && test -s "$WINEPREFIX/system.reg" && test -s "$WINEPREFIX/user.reg"'
-          USER root
-          RUN mkdir -p /opt/template && cp -a /config/.wine-duckduckgo/. /opt/template/ && chmod -R a+rX /opt/template
-
-          FROM runtime
-          COPY --from=prepared --chown=0:0 /opt/template/ /opt/ddg/prefix/
-          COPY app/ /opt/duckduckgo/
-          COPY entry /opt/ddg/entry
-          COPY --chmod=0755 launch /usr/local/bin/ddg-webtop
-          COPY --chmod=0755 seed /usr/local/bin/ddg-seed
-          COPY --chmod=0755 hook /custom-cont-init.d/40-ddg.sh
-          COPY --chmod=0644 ddg.desktop /usr/share/applications/ddg-webtop.desktop
-          RUN test -s "/opt/duckduckgo/$(cat /opt/ddg/entry)" && test -s /opt/ddg/prefix/system.reg
-          DOCKER
-          cat > p4/context/launch <<'SH'
-          #!/bin/bash
-          set -euo pipefail
-          export HOME=/config WINEPREFIX=/config/.wine-duckduckgo WINEARCH=win64
-          export WINEDLLOVERRIDES='winemenubuilder.exe=d' DOTNET_ROOT='C:\Program Files\dotnet'
-          exe="/opt/duckduckgo/$(cat /opt/ddg/entry)"
-          [[ ! -L "$WINEPREFIX" && -d "$WINEPREFIX/drive_c" && -s "$exe" && -s "$WINEPREFIX/system.reg" && -s "$WINEPREFIX/user.reg" ]]
-          cd "$(dirname "$exe")"
-          exec wine "$exe" "$@"
-          SH
-          cat > p4/context/ddg.desktop <<'DESKTOP'
-          [Desktop Entry]
-          Type=Application
-          Name=DuckDuckGo (Wine Lab)
-          Exec=/usr/local/bin/ddg-webtop
-          Icon=web-browser
-          Categories=Network;WebBrowser;
-          Terminal=false
-          StartupNotify=false
-          DESKTOP
-          cat > p4/context/hook <<'SH'
-          #!/usr/bin/with-contenv bash
-          set -euo pipefail
-          if [[ -d /config/.cache && ! -L /config/.cache ]]; then
-            find /config/.cache -maxdepth 0 -type d -user root -empty -exec chown -h "$(id -u abc):$(id -g abc)" {} +
-          fi
-          exec s6-setuidgid abc env HOME=/config USER=abc XDG_CONFIG_HOME=/config/.config \
-            flock -w 30 /config /usr/local/bin/ddg-seed
-          SH
-          cat > p4/context/seed <<'SH'
-          #!/bin/bash
-          set -euo pipefail
-          umask 077
-          mkdir -p "$HOME/.config"
-          prefix=/config/.wine-duckduckgo
-          template=/opt/ddg/prefix
-          desktop_entry=/usr/share/applications/ddg-webtop.desktop
-          valid_prefix() {
-            [[ ! -L "$1" && -d "$1/drive_c" && -s "$1/system.reg" && -s "$1/user.reg" ]]
-          }
-          if [[ ! -e "$prefix" && ! -L "$prefix" ]]; then
-            stage=$(mktemp -d /config/.ddg-seed.XXXXXXXX)
-            trap 'rm -rf -- "$stage"' EXIT
-            cp -a --no-preserve=ownership "$template/." "$stage/"
-            valid_prefix "$stage"
-            mv -Tn -- "$stage" "$prefix"
-            [[ ! -e "$stage" ]]
-            trap - EXIT
-            echo 'P4 seeded'
-          else
-            valid_prefix "$prefix" || { echo 'P4 preserving invalid prefix' >&2; exit 1; }
-            echo 'P4 reused'
-          fi
-          [[ -f "$HOME/.config/user-dirs.dirs" ]] || xdg-user-dirs-update
-          desktop=$(realpath -m "$(xdg-user-dir DESKTOP)")
-          [[ "$desktop" == /config/* ]] || { echo 'P4 menu only'; exit 0; }
-          mkdir -p -- "$desktop"
-          link="$desktop/DuckDuckGo.desktop"
-          if [[ ! -e "$link" && ! -L "$link" ]]; then
-            install -m 0755 "$desktop_entry" "$link"
-          elif [[ -f "$link" && ! -L "$link" ]] && cmp -s "$desktop_entry" "$link"; then
-            chmod u+x "$link"
-          fi
-          SH
-          cat > p4/build.yml <<'YML'
-          services:
-            webtop:
-              build:
-                context: ./context
-                args:
-                  BASE: ${WEBTOP_IMAGE}
-          YML
-          cat > p4/compose.yml <<'YML'
-          name: ddg-webtop
-          services:
-            webtop:
-              image: local/ddg-lab:P4_TAG
-              pull_policy: never
-              platform: linux/amd64
-              network_mode: host
-              privileged: false
-              shm_size: 2gb
-              volumes:
-                - config:/config
-              environment:
-                PUID: '1000'
-                PGID: '1000'
-                TZ: Asia/Shanghai
-                PASSWORD: ${DDG_PASSWORD:?set DDG_PASSWORD in .env}
-                CUSTOM_USER: probe
-                SELKIES_ADDR: 127.0.0.1
-                CUSTOM_PORT: '3192'
-                CUSTOM_HTTPS_PORT: '3193'
-                SELKIES_WAYLAND: 'false'
-                PIXELFLUX_WAYLAND: 'false'
-                SELKIES_USE_CPU: true|locked
-                DISABLE_DRI3: 'true'
-                DISABLE_IPV6: 'true'
-                START_DOCKER: 'false'
-          volumes:
-            config:
-          YML
-          export COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT_NAME-p4" COMPOSE_FILE="$PWD/p4/compose.yml"
-          export DDG_PASSWORD="$PASSWORD"
-          sed -i "s/:P4_TAG$/:$COMPOSE_PROJECT_NAME/" "$COMPOSE_FILE"
-          docker compose config -q
-          docker compose -f "$COMPOSE_FILE" -f p4/build.yml build webtop
-          trap 'docker compose logs --no-color --tail 100 webtop 2>&1 | sed "s/$PASSWORD/[masked]/g" > evidence/P4-webtop.log || true; docker compose down --timeout 20' EXIT
-          docker compose up -d --no-build --pull never
-          bash lab/ready
-          first=$(docker compose ps -q webtop)
-          docker compose logs webtop | grep -F 'P4 seeded'
-          docker compose exec -T -u abc webtop env HOME=/config bash -eu <<'SH'
-          p=$HOME/.wine-duckduckgo
-          test -s "$p/system.reg"
-          test -s "$p/user.reg"
-          test -w "$p"
-          test ! -w /opt/ddg/prefix/system.reg
-          test -s "/opt/duckduckgo/$(cat /opt/ddg/entry)"
-          test -x /usr/local/bin/ddg-webtop
-          link="$(xdg-user-dir DESKTOP)/DuckDuckGo.desktop"
-          cmp "$link" /usr/share/applications/ddg-webtop.desktop
-          printf '%s\n' user-state > "$p/.p4-preserve"
-          printf '%s\n' '# user customization' >> "$link"
-          SH
-          docker compose up -d --no-build --pull never --force-recreate
-          bash lab/ready
-          [[ -n "$first" && $(docker compose ps -q webtop) != "$first" ]]
-          docker compose logs webtop | grep -F 'P4 reused'
-          docker compose exec -T -u abc webtop env HOME=/config bash -eu <<'SH'
-          grep -Fx user-state "$HOME/.wine-duckduckgo/.p4-preserve"
-          grep -Fx '# user customization' "$(xdg-user-dir DESKTOP)/DuckDuckGo.desktop"
-          SH
-          echo 'P4 image, prefix copy, volume reuse and shortcut preservation passed. Application not launched in this test.' | tee evidence/P4.txt >> "$GITHUB_STEP_SUMMARY"
-
-      - name: P4 · Export the tested image and standalone Compose file
-        id: p4_export
-        if: ${{ !cancelled() && steps.preinstall.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          if ! command -v zstd >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends zstd
-          fi
-          bundle="$RUNNER_TEMP/ddg-export"
-          mkdir "$bundle"
-          cp p4/compose.yml "$bundle/"
-          cd "$bundle"
-          # Use the unexpanded Compose file. Do not export the test password or /config.
-          if grep -Fq -- "$PASSWORD" compose.yml; then exit 1; fi
-          image=$(DDG_PASSWORD="$PASSWORD" docker compose -f compose.yml config --images)
-          [[ "$image" == "local/ddg-lab:${COMPOSE_PROJECT_NAME}-p4" ]]
-          archive=duckduckgo-webtop-linux-amd64.tar.zst
-          docker image save "$image" | zstd -T0 -3 -c | split -b 1900M -d -a 3 - "$archive.part"
-          parts=("$archive".part[0-9][0-9][0-9])
-          cat "${parts[@]}" | zstd -t
-          if (( ${#parts[@]} == 1 )); then mv "${parts[0]}" "$archive"; fi
-          cat > INSTALL.md <<'INSTRUCTIONS'
-          # DuckDuckGo Webtop · P4 实验镜像
-
-          适用于 Linux amd64、Docker Engine 和 Compose V2。已验证 KDE、Wine 前缀复制、容器重建和快捷方式保护。
-          镜像包含官方 MSIX 解包文件，未完成 MSIX 注册。DuckDuckGo 在 Wine 下仍可能无法打开，未验证网页渲染。
-
-          ## 导入和启动
-
-          将本次 ZIP 完整解压到空目录。不要混用不同运行的分卷。在该目录用 Bash 执行以下命令。
-
-          ```bash
-          set -euo pipefail
-          umask 077
-          if [[ ! -e .env && ! -L .env ]]; then
-            password=$(openssl rand -hex 24)
-            printf 'DDG_PASSWORD=%s\n' "$password" > .env
-            unset password
-          fi
-          archive=duckduckgo-webtop-linux-amd64.tar.zst
-          if [[ -f "$archive" ]]; then
-            zstd -dc "$archive" | docker image load
-          else
-            cat "$archive".part[0-9][0-9][0-9] | zstd -dc | docker image load
-          fi
-          docker compose -f compose.yml up -d --no-build --pull never webtop
-          ```
-
-          打开 https://127.0.0.1:3193/ ，使用账号 `probe` 和本地 `.env` 内的密码。默认使用自签名证书。
-          Host 网络下仅监听回环地址，需预留 3192、3193 端口。在 KDE 桌面或应用菜单中手动启动实验程序。
-
-          ## 配置与重建
-
-          首次启动将模板复制到命名卷中的 `/config/.wine-duckduckgo`。已有前缀及自定义快捷方式会保留。
-          更新前先备份配置卷。导入新镜像后替换原目录中的 compose.yml，保留 .env 和项目名，再执行上述启动命令。
-          停止并保留卷可用 `docker compose -f compose.yml down`。不要加 `-v`。
-          INSTRUCTIONS
-          du -h ./*
-
-      - name: Upload P4 experimental Webtop bundle for three days
-        if: ${{ !cancelled() && steps.p4_export.outcome == 'success' }}
-        uses: actions/upload-artifact@main
-        with:
-          name: duckduckgo-webtop-p4-linux-amd64-${{ github.run_id }}-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ddg-export/
-          if-no-files-found: error
-          retention-days: 3
-          compression-level: 0
 
       - name: Retain diagnostics and screenshots for three days
         if: always()
@@ -1088,10 +1147,11 @@ jobs:
 
   windows-reference:
     name: Native Windows · ${{ matrix.mode }}
-    needs: [windows-image, experiment]
+    needs: [windows-image, build]
+    continue-on-error: true
     if: >-
       ${{ !cancelled() && needs.windows-image.result == 'success' &&
-          needs.experiment.outputs.bundle_version != '' && needs.experiment.outputs.bundle_url != '' }}
+          needs.build.outputs.bundle_version != '' && needs.build.outputs.bundle_url != '' }}
     runs-on: ${{ needs.windows-image.outputs.WINDOWS_IMAGE }}
     strategy:
       fail-fast: false
@@ -1101,8 +1161,8 @@ jobs:
       - name: Measure x64 process identity and window lifetime on a clean runner
         env:
           MODE: ${{ matrix.mode }}
-          BUNDLE_VERSION: ${{ needs.experiment.outputs.bundle_version }}
-          BUNDLE_URL: ${{ needs.experiment.outputs.bundle_url }}
+          BUNDLE_VERSION: ${{ needs.build.outputs.bundle_version }}
+          BUNDLE_URL: ${{ needs.build.outputs.bundle_url }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1300,3 +1360,9 @@ jobs:
           else:
               raise ValueError(mode)
           PY
+
+      - name: Report a failed Windows comparison
+        if: failure()
+        run: |
+          echo '::warning::Windows ${{ matrix.mode }} comparison failed. See process identity and window evidence.'
+          echo 'Windows ${{ matrix.mode }} · FAIL or incomplete. Inspect the native job log.' >> "$GITHUB_STEP_SUMMARY"
