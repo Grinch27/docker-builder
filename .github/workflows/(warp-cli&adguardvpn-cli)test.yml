@@ -1099,6 +1099,37 @@ jobs:
             --tag local/cloudflare-warp:latest \
             application/cloudflare-warp
 
+      - name: (R5-E7-A5) WARP native help for tunnel MTU and PMTUD
+        id: warp_mtu_help
+        if: ${{ !cancelled() && steps.warp-cli_build.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          # Check CLI support before testing precedence. Help cannot prove runtime behavior.
+          # Reuse the local image without warp-svc, enrollment, network or tunnel changes.
+          # Keep all three outputs and report any failure independently of the existing tests.
+          set -euo pipefail
+          failures=0
+          show_help() {
+            local rc=0
+            echo "::group::R5-E7-A5 warp-cli --accept-tos tunnel $* --help"
+            docker run --rm --pull never --platform linux/amd64 \
+              --network none --cap-drop ALL --security-opt no-new-privileges:true \
+              --entrypoint /usr/bin/timeout local/cloudflare-warp:latest \
+              -k 2s 10s warp-cli --accept-tos tunnel "$@" --help || rc=$?
+            echo '::endgroup::'
+            echo "R5-E7-A5 tunnel $* --help exit=$rc"
+            if (( rc != 0 )); then
+              echo "::warning::WARP tunnel $* --help failed (exit $rc)"
+              failures=$((failures + 1))
+            fi
+          }
+          show_help mtu
+          show_help mtu set
+          show_help pmtud
+          echo "R5-E7-A5 help failures=$failures/3"
+          exit "$failures"
+
       - name: (R0) Test WARP standalone (60s)
         id: warp-cli_test
         if: ${{ !cancelled() && steps.warp-cli_build.outcome == 'success' }}
