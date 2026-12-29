@@ -2306,6 +2306,7 @@ jobs:
           Path(sys.argv[2]).write_text(candidate)
           PY
           quad9_log "$upstream" > "$r9/quad9.before"
+          window_ms="$(date +%s%3N)"
           docker run --detach --name "$name" --platform linux/amd64 --network host \
             --cap-drop ALL --security-opt no-new-privileges:true --env DEBUG=1 \
             --mount "type=bind,src=$r9/quad9.toml,dst=/etc/dnscrypt-proxy/dnscrypt-proxy.toml,readonly" \
@@ -2317,7 +2318,7 @@ jobs:
           docker exec "$name" cat /tmp/query.log > "$r9/business.log"
           cat "$r9/native.log" "$r9/business.log"
           test "$result" = 0
-          python3 - "$r9" "$unavailable" <<'PY'
+          python3 - "$r9" "$unavailable" "$window_ms" <<'PY'
           import os
           import re
           import sys
@@ -2340,9 +2341,20 @@ jobs:
                       yield [field.strip('"') for field in fields]
 
           hosts = ('raw.githubusercontent.com', 'dns.google')
-          observed = [e[2].rstrip('.').lower() for e in entries(delta)
-                      if e[3] == 'A' and e[4] == 'PASS' and e[6].startswith('quad9-')
-                      and e[2].rstrip('.').lower() in hosts]
+          # LTSV log time has second precision. Duration is truncated to ms.
+          # Ignore only queries that must have started before this container.
+          window_ms = int(sys.argv[3])
+          observed = []
+          for e in entries(delta):
+              host = e[2].rstrip('.').lower()
+              if not (host in hosts and e[3:5] == ['A', 'PASS'] and e[6].startswith('quad9-')):
+                  continue
+              assert e[0].isdigit() and e[5].isdigit(), 'Invalid Quad9 timing fields'
+              latest_start_ms = (int(e[0]) + 1) * 1000 - int(e[5])
+              if latest_start_ms <= window_ms:
+                  print(f'R9-C pre-existing query: host={host} duration_ms={e[5]} min_lead_ms={window_ms - latest_start_ms}')
+                  continue
+              observed.append(host)
           assert observed == list(hosts), f'Ambiguous Quad9 A query sequence: {observed}'
           native = (root / 'native.log').read_text()
           primary = re.escape(f'{dns_loopback}:{int(sys.argv[2])}')

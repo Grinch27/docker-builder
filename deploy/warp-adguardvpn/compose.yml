@@ -1,31 +1,20 @@
-# WARP + AdGuard VPN + 3proxy ｜ Linux amd64 ｜ 单文件部署
-# 使用 Docker Compose v5.1.3（与 #185 一致）、BuildKit、rootful Docker、/dev/net/tun。
-# 外部 adguardvpn_net 已有双栈网关和 DNSCrypt ECS。10.53.0.2 及固定 MAC 需空闲。
-# 首次部署进入本文件所在目录，准备私密目录、空构建上下文和自己的 MDM 原件。
-#   umask 077
-#   mkdir -p config/warp .build
-#   sudo install -m 0600 /安全目录/mdm.xml config/warp/mdm.xml
-#   docker compose --profile setup build --pull generate &&
-#   docker compose run --rm -T --no-deps generate < /安全目录/accounts.json &&
-#   docker compose up -d
-# 保持 .build 为空。把 accounts.json 放在部署目录之外，权限 0600。
-# JSON 格式示意，替换占位内容，删除不用的账号条目。
-# {
-#   "office": {"username":"<用户名>","password":"<密码>","totp":"<Base32 密钥>"},
-#   "home":   {"username":"<用户名>","password":"<密码>"}
-# }
-# totp 字段存在时使用密码加动态码，否则只用密码。遇到额外邮箱验证立即停止。
-# 生成器按输入顺序逐个登录、核验、导出和注销。全部成功才发布 config/adguard。
-# CLI 沿用 #185 的用户名和密码参数，请在可信主机执行，避免采集进程参数。
-# 固定 user/password 只用于可信专用桥内的 SOCKS5。宿主机仅发布回环 14665。
-# 默认使用第一个账号。指定别名可用 ADGUARD_ACTIVE_ACCOUNT=home docker compose up -d
-# 生成器与 WARP 共用固定 MAC，不能同时运行。重新生成前先 docker compose down，
-# 将旧 config/adguard 整目录移到安全位置。勿将备份放入 .build。
-# 日常启动只用 docker compose up -d。不要把 setup 设为常驻 profile。
-# HTTP/CONNECT 入口 0.0.0.0:8119 仅放行 IPv4 回环及 RFC1918。不要提交或公开 config、账号 JSON 和终端日志。
-# Actions 与实体机使用同一文件。仅验收时设置 ADGUARD_DEBUG=on，日常默认关闭。
-# 验证 8119 链路可用 curl --proxy http://127.0.0.1:8119 --noproxy "" https://connectivity.cloudflareclient.com/cdn-cgi/trace
-# 单独重启 WARP 会导致共享网络分离。需要重建时将三服务一并 down 再 up -d。
+# 8119 AdGuard VPN + 8120 WARP · Linux amd64 · rootful Docker + Compose v5 + BuildKit + /dev/net/tun
+# 单文件部署。已有双栈外部桥 adguardvpn_net (10.53.0.1/24, fd53::1/64) 和 warp_net (10.54.0.1/24, fd54::1/64)。
+# 两桥各自的 .2 和下方 MAC 需空闲。六实例 DNSCrypt 独立运行，主 ECS 监听两个网关及 127.0.0.153:53，
+# Dallas 监听 127.0.0.154:53。网关须能直达。HTTP 8119/8120 放行回环和 RFC1918，仅在可信网络使用。
+# 首次部署（Bash）。生成器使用内联 Dockerfile，只执行 FROM 和 RUN，不复制构建目录文件。
+#   docker compose -f compose.yml --profile setup build --pull generate
+#   ( set +x; read -rsp 'Accounts JSON: ' accounts && printf '%s' "$accounts" | docker compose -f compose.yml run --rm -T --no-deps generate )
+# 在隐藏提示中粘贴一行 JSON，示例 {"office":{"username":"...","password":"...","totp":"..."}}。
+# 可添加多个账号，totp 为可选 Base32 密钥。沿用 CLI 登录参数，仅在可信主机执行。已初始化的卷不会覆盖。
+# 启动或重建时，在隐藏提示中粘贴单行 tunnelonly MDM XML，或从密码管理器提供 WARP_MDM_XML。
+#   ( set +x; read -rsp 'WARP MDM XML: ' WARP_MDM_XML && export WARP_MDM_XML && docker compose -f compose.yml up -d )
+# 两个 WARP 设备使用同一注册策略，注册状态各自独立。默认用首个账号，其他账号可预先 export ADGUARD_ACTIVE_ACCOUNT=office。
+# 仅 Docker 管理的卷保存账号配置和注册状态。请保护 Docker 管理权限和卷备份。不要将真实凭据写入 YAML。
+# 日常停止和启动用 docker compose stop / start。重建用 down 后重新 up，不要 down -v。旧部署须先停机并保留原配置。
+# 固定 user/password 仅用于 8119 内部 SOCKS5。14665、14666 在宿主机仅发布到回环。无常驻探测。
+#   curl --fail --noproxy "" --proxy http://127.0.0.1:8119 https://connectivity.cloudflareclient.com/cdn-cgi/trace
+#   curl --fail --noproxy "" --proxy http://127.0.0.1:8120 https://www.cloudflare.com/cdn-cgi/trace
 name: warp-adguardvpn
 x-dns: &bridge_dns ["${WARP_GATEWAY_V4:-10.53.0.1}", "${WARP_GATEWAY_V6:-fd53::1}"]
 x-mac: &vpn_mac "${MAC_CONTAINER:-02:00:00:00:81:19}"
@@ -39,7 +28,7 @@ services:
   generate:
     profiles: [setup]
     build:
-      context: ./.build
+      context: .
       dockerfile_inline: |
         FROM grinch27/adguardvpn-cli:release
         RUN apk add --no-cache python3
@@ -58,13 +47,8 @@ services:
     tmpfs:
       - /root:mode=0700
       - /tmp:mode=1777
-      - /out/warp:mode=0700
     volumes:
-      - type: bind
-        source: ./config
-        target: /out
-        bind:
-          create_host_path: false
+      - accounts:/out
     entrypoint: [python3, -I, -u, -c]
     command:
       # 调度进程从标准输入读取一次 JSON。登录子进程只收到本账号的字段。
@@ -88,7 +72,7 @@ services:
             lock = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if os.path.lexists(published):
-                stop("config/adguard exists. Back it up before regenerating.")
+                stop("Account volume already initialized. Refusing to overwrite.")
             try:
                 accounts = json.load(sys.stdin, object_pairs_hook=unique)
             except (ValueError, RecursionError):
@@ -139,7 +123,8 @@ services:
                     if (not stat.S_ISREG(check.st_mode) or check.st_uid != 0 or not check.st_size
                             or stat.S_IMODE(check.st_mode) != 0o600 or stat.S_IMODE(dest.stat().st_mode) != 0o700):
                         stop("Unexpected output permissions")
-                (stage / "_active").symlink_to(active, target_is_directory=True)
+                (stage / "_active").mkdir(mode=0o700)
+                os.link(stage / active / "adguardvpn-cli.conf", stage / "_active" / "adguardvpn-cli.conf")
                 if os.path.lexists(published):
                     stop("Output directory appeared. Refusing to overwrite.")
                 stage.rename(published)
@@ -421,6 +406,7 @@ services:
       net.ipv6.conf.all.disable_ipv6: "0"
       net.ipv6.conf.default.disable_ipv6: "0"
     volumes:
+      - warp_state_8119:/var/lib/cloudflare-warp
       - warp_start:/run/warp-start
     secrets: [warp_mdm]
     stdin_open: false
@@ -481,12 +467,13 @@ services:
     devices:
       - /dev/net/tun:/dev/net/tun
     volumes:
-      - type: bind
-        source: "./config/adguard/${ADGUARD_ACTIVE_ACCOUNT:-_active}/adguardvpn-cli.conf"
-        target: /tmp/adguardvpn-cli.conf
+      - type: volume
+        source: accounts
+        target: /run/adguard-account
         read_only: true
-        bind:
-          create_host_path: false
+        volume:
+          nocopy: true
+          subpath: "adguard/${ADGUARD_ACTIVE_ACCOUNT:-_active}"
       - type: volume
         source: warp_start
         target: /run/warp-start
@@ -515,10 +502,10 @@ services:
         umask 077
         dir=/root/.local/share/adguardvpn-cli
         mkdir -p "$$dir"
-        test -s /tmp/adguardvpn-cli.conf
-        cp /tmp/adguardvpn-cli.conf "$$dir/adguardvpn-cli.conf"
+        test -s /run/adguard-account/adguardvpn-cli.conf
+        cp /run/adguard-account/adguardvpn-cli.conf "$$dir/adguardvpn-cli.conf"
         chmod 600 "$$dir/adguardvpn-cli.conf"
-        cmp -s /tmp/adguardvpn-cli.conf "$$dir/adguardvpn-cli.conf"
+        cmp -s /run/adguard-account/adguardvpn-cli.conf "$$dir/adguardvpn-cli.conf"
         echo "AdGuard read-only file copied equality=PASS"
 
         # 先设置认证，再监听共享网栈的指定桥地址。保留 QUIC 出口绑定。
@@ -599,12 +586,174 @@ services:
         EOF
         exec /bin/3proxy /etc/3proxy/3proxy.cfg
 
+  # 8120 · independent WARP tunnel and SOCKS5 shared network namespace.
+  warp_8120:
+    image: grinch27/cloudflare-warp:latest
+    platform: linux/amd64
+    pull_policy: always
+    restart: unless-stopped
+    dns: ["${WARP_8120_GATEWAY_V4:-10.54.0.1}", "${WARP_8120_GATEWAY_V6:-fd54::1}"]
+    networks:
+      warp_net:
+        mac_address: "02:00:00:00:81:20"
+        ipv4_address: 10.54.0.2
+    ports:
+      - "127.0.0.1:14666:14666/tcp"
+    privileged: false
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "0"
+      net.ipv6.conf.default.disable_ipv6: "0"
+    volumes:
+      - warp_state_8120:/var/lib/cloudflare-warp
+      - warp_start_8120:/run/warp-start
+    secrets: [warp_mdm]
+    stdin_open: false
+    tty: false
+    entrypoint: []
+    command:
+      - /bin/sh
+      - -euc
+      - |
+        umask 077
+        mkdir --parents /var/lib/cloudflare-warp
+        chmod 700 /var/lib/cloudflare-warp
+        rm -f /var/lib/cloudflare-warp/mdm.xml
+        cp /run/secrets/warp_mdm /var/lib/cloudflare-warp/mdm.xml
+        test -s /var/lib/cloudflare-warp/mdm.xml
+        chmod 600 /var/lib/cloudflare-warp/mdm.xml
+        # Share one startup signal with the inner proxy in this network namespace.
+        ready="/run/warp-start/$$(readlink /proc/self/ns/net)"
+        rm -f "$$ready"
+        /bin/warp-svc &
+        svc=$$!
+        stop() {
+          rm -f "$$ready"
+          kill -TERM "$$svc" 2>/dev/null || :
+          wait "$$svc" 2>/dev/null || :
+        }
+        trap stop EXIT
+        trap 'exit 0' INT TERM
+        timeout -k 2s 30s sh -ec '
+          until warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done'
+        timeout -k 2s 10s warp-cli --accept-tos disconnect
+        timeout -k 2s 30s sh -ec '
+          until warp-cli --accept-tos status | grep -Fxq "Status update: Disconnected"; do sleep 1; done'
+        timeout -k 2s 10s warp-cli --accept-tos connect
+        timeout -k 2s 60s sh -ec '
+          until warp-cli --accept-tos status | grep -Fxq "Status update: Connected" &&
+                test -d /sys/class/net/CloudflareWARP; do sleep 1; done'
+        kill -0 "$$svc"
+        echo "WARP state=Connected interface=CloudflareWARP"
+        : > "$$ready"
+        wait "$$svc"
+
+  # 仅监听专用桥地址。允许来自宿主机网关的 SOCKS CONNECT，不允许 BIND/UDP。
+  inner:
+    image: 3proxy/3proxy:busybox
+    network_mode: service:warp_8120
+    depends_on: [warp_8120]
+    restart: unless-stopped
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    volumes:
+      - warp_start_8120:/run/warp-start:ro
+    tmpfs:
+      - /etc/3proxy:rw,noexec,nosuid,nodev,size=1m,mode=0700
+    logging:
+      driver: local
+      options:
+        max-size: "256k"
+        max-file: "2"
+    entrypoint: []
+    command:
+      - /bin/sh
+      - -euc
+      - |
+        umask 077
+        ready="/run/warp-start/$$(readlink /proc/self/ns/net)"
+        timeout 165 sh -ec 'until test -f "$$1" && test -d /sys/class/net/CloudflareWARP; do sleep 1; done' sh "$$ready"
+        cat > /etc/3proxy/3proxy.cfg <<'EOF'
+        log
+        logformat "G%t result:%E client:%C destination:%R port:%r"
+        auth iponly
+        allow * ${WARP_8120_GATEWAY_V4:-10.54.0.1} * * CONNECT
+        deny *
+        maxconn 256
+        backlog 128
+        socks -46 -p14666 -i10.54.0.2 -DeCloudflareWARP
+        EOF
+        exec /bin/3proxy /etc/3proxy/3proxy.cfg
+
+  # 外层先用主 ECS 解析目标。普通 socks5 传目标 IP，避免 socks5+ 转交域名。
+  proxy_8120:
+    container_name: 3proxy_warp_cli_8120
+    image: 3proxy/3proxy:busybox
+    restart: unless-stopped
+    network_mode: host
+    depends_on: [inner]
+    dns:
+      - "127.0.0.153"
+      - "::ffff:127.0.0.153"
+    privileged: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: "local"
+      options:
+        max-size: "256k"
+        max-file: "2"
+    stdin_open: false
+    tty: false
+    read_only: true
+    tmpfs: ["/etc/3proxy:mode=0700"]
+    entrypoint: []
+    command:
+      - /bin/sh
+      - -euc
+      - |
+        umask 077
+        cat > /etc/3proxy/3proxy.cfg <<'EOF'
+        log
+        logformat "G%t result:%E client:%C requested:%Q port:%q parent:%R hops:%h"
+        nserver 127.0.0.153:53
+        nscache 65536
+        nscache6 65536
+        auth iponly
+        allow * 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+        parent 1000 socks5 127.0.0.1 14666
+        deny *
+        maxconn 256
+        backlog 128
+        proxy -46 -p8120 -i0.0.0.0
+        EOF
+        exec /bin/3proxy /etc/3proxy/3proxy.cfg
+
 networks:
   adguardvpn_net:
     name: "${WARP_NETWORK:-adguardvpn_net}"
     external: true
+  warp_net:
+    name: "${WARP_8120_NETWORK:-warp_net}"
+    external: true
 volumes:
+  accounts: {}
+  warp_state_8119: {}
   warp_start: {}
+  warp_state_8120: {}
+  warp_start_8120: {}
 secrets:
   warp_mdm:
-    file: ./config/warp/mdm.xml
+    environment: WARP_MDM_XML

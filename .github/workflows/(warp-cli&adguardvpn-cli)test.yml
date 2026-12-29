@@ -14,7 +14,6 @@ name: "(warp-cli&adguardvpn-cli)test"
     paths:
       - '.github/workflows/(warp-cli&adguardvpn-cli)test.yml'
       - 'deploy/warp-adguardvpn/compose.yml'
-      - 'deploy/warp-8120/compose.yml'
       - 'application/cloudflare-warp/latest.Dockerfile'
       - 'application/adguardvpn-cli/release.Dockerfile'
 
@@ -966,7 +965,6 @@ jobs:
           umask 077
           root="$(mktemp -d "$RUNNER_TEMP/adguard-accounts.XXXXXXXX")"
           echo "ADGUARD_ACCOUNT_ROOT=$root" >> "$GITHUB_ENV"
-          mkdir -p "$root/.build" "$root/config/warp"
           cp deploy/warp-adguardvpn/compose.yml "$root/compose.yml"
           docker compose -f "$root/compose.yml" --profile setup build --pull generate
 
@@ -1039,10 +1037,22 @@ jobs:
           compose = ["docker", "compose", "-f", str(root / "compose.yml")]
           subprocess.run(compose + ["run", "--rm", "-T", "--no-deps", "generate"],
                          input=raw.encode(), check=True)
-          # Let the runner traverse and clean private directories without changing root-owned files.
-          subprocess.run(["sudo", "find", str(root / "config"), "-type", "d", "-exec",
-                          "chown", f"{os.getuid()}:{os.getgid()}", "{}", "+"], check=True)
-          config = root / "config" / "adguard" / active / "adguardvpn-cli.conf"
+          # Only standalone CI experiments still need a private runner copy.
+          # Read the selected account from the same volume used by the six services.
+          model = json.loads(subprocess.check_output(compose + ["--profile", "setup", "config", "--format", "json"]))
+          assert len(model["services"]) == 7
+          assert all(m["type"] != "bind" for service in model["services"].values() for m in service.get("volumes", []))
+          assert model["secrets"]["warp_mdm"]["environment"] == "WARP_MDM_XML"
+          volume = model["volumes"]["accounts"]["name"]
+          config = root / "adguardvpn-cli.conf"
+          with config.open("xb") as output:
+              subprocess.run(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                              "--mount", f"type=volume,src={volume},dst=/out,readonly",
+                              "python:3-alpine", "cat", f"/out/adguard/{active}/adguardvpn-cli.conf"],
+                             stdout=output, check=True)
+          # Consumers drop all capabilities and run as UID 0. Keep the copy root-only.
+          subprocess.run(["sudo", "chown", "0:0", str(config)], check=True)
+          print("Single Compose: no host binds, account volume and WARP secret=PASS")
           if not config.is_file() or not config.stat().st_size:
               raise SystemExit("Missing generated account config")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
@@ -1488,7 +1498,6 @@ jobs:
       - name: (R1.5 / P5-B) AdGuard QUIC, authenticated SOCKS5 14665 and Host HTTP 8119
         id: warp-cli_and_adguardvpn-cli_compose_test
         if: ${{ !cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
-        continue-on-error: true
         timeout-minutes: 12
         env:
           ADGUARD_DEBUG: "on"
@@ -1517,10 +1526,14 @@ jobs:
           }
           trap cleanup EXIT
           compose() { docker compose -f "$compose_file" "$@"; }
-          test "$ADGUARD_CONFIG" = "$deploy_dir/config/adguard/$ADGUARD_ACTIVE_ACCOUNT/adguardvpn-cli.conf"
-          sudo install -m 0400 "$RUNNER_TEMP/mdm.xml" "$deploy_dir/config/warp/mdm.xml"
+          test "$ADGUARD_CONFIG" = "$deploy_dir/adguardvpn-cli.conf"
           config_before="$(sudo sha256sum -- "$ADGUARD_CONFIG")"
-          compose up -d
+          set +x
+          mdm="$(sudo cat "$RUNNER_TEMP/mdm.xml")"
+          WARP_MDM_XML="$mdm"$'\n' docker compose -f "$compose_file" up -d
+          unset mdm
+          [[ "$(compose ps --status running --services | wc -l)" == 6 ]]
+          echo 'Single Compose: 8119 + 8120 running together=PASS'
           warp_id="$(compose ps -q warp_cli)"
           adguard_id="$(compose ps -q adguardvpn_cli)"
           proxy_id="$(compose ps -q proxy)"
@@ -1705,8 +1718,10 @@ jobs:
           adguard_start="$(docker inspect -f '{{.State.StartedAt}}' "$adguard_id")"
           verify_chain R1.5 "$adguard_start"
           [[ "$(sudo sha256sum -- "$ADGUARD_CONFIG")" == "$config_before" ]]
+          compose exec -T adguardvpn_cli cat /run/adguard-account/adguardvpn-cli.conf | sudo cmp -s "$ADGUARD_CONFIG" -
           echo 'P5-B generated AdGuard config unchanged=PASS'
           echo 'P5-B result=PASS (cleanup pending)'
+          trap - EXIT  # Keep both chains running until the 8120 step.
 
       - name: (R1.6) Probe Compose config generator capabilities
         id: adguardvpn-cli_compose_generator_probe
@@ -1815,14 +1830,14 @@ jobs:
           printf 'R1.6-G3 compose exit=%s elapsed_s=%s\n' "$help_all_rc" "$((SECONDS - help_all_start))"
           exit "$help_all_rc"
 
-      - name: (R1.7) WARP tunnelonly, inner SOCKS5 14666 and Host HTTP 8120
+      - name: (R1.7 / 8120 R2-B) Check WARP tunnelonly, SOCKS5 isolation and recovery
         id: warp_8120_compose
         if: ${{ !cancelled() && steps.ecs_ready.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
-        timeout-minutes: 6
+        timeout-minutes: 8
         run: |
           set -euo pipefail
           umask 077
-          # Isolate registration, netns and volumes. Only copy the existing enrollment policy.
+          # Reuse the running stack. If 8119 failed, 8120 can still run independently.
           # A trace alone cannot establish the DNS or parent path. Keep public logs minimal.
           root="$(mktemp -d "$RUNNER_TEMP/warp-8120.XXXXXXXX")"
           compose() { docker compose -f "$root/compose.yml" "$@"; }
@@ -1836,14 +1851,17 @@ jobs:
             if (( rc == 0 )); then rc=$down_rc; fi
             exit "$rc"
           }
-          cp deploy/warp-8120/compose.yml "$root/compose.yml"
+          cp deploy/warp-adguardvpn/compose.yml "$root/compose.yml"
           trap cleanup EXIT
-          mkdir "$root/config-8120"
-          sudo install -m 0400 "$RUNNER_TEMP/mdm.xml" "$root/config-8120/mdm.xml"
-          compose up -d
-          warp_id="$(compose ps -q warp_cli)"
+          if [[ -z "$(compose ps -q warp_8120)" ]]; then
+            set +x
+            mdm="$(sudo cat "$RUNNER_TEMP/mdm.xml")"
+            WARP_MDM_XML="$mdm"$'\n' docker compose -f "$root/compose.yml" up -d proxy_8120
+            unset mdm
+          fi
+          warp_id="$(compose ps -q warp_8120)"
           inner_id="$(compose ps -q inner)"
-          proxy_id="$(compose ps -q proxy)"
+          proxy_id="$(compose ps -q proxy_8120)"
           [[ -n "$warp_id" && -n "$inner_id" && -n "$proxy_id" ]]
           [[ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$proxy_id")" == host ]]
           [[ "$(docker inspect -f '{{join .HostConfig.Dns " "}}' "$warp_id")" == "$WARP_8120_GATEWAY_V4 $WARP_8120_GATEWAY_V6" ]]
@@ -1855,8 +1873,9 @@ jobs:
           [[ "$netns" == "$(sudo readlink "/proc/$inner_pid/ns/net")" ]]
           timeout 180s sudo nsenter -t "$warp_pid" -n -- sh -ec '
             until ss -H -ltn "sport = :14666" | grep -q .; do sleep 1; done'
-          compose exec -T warp_cli warp-cli --accept-tos status | grep -Fx 'Status update: Connected'
+          compose exec -T warp_8120 warp-cli --accept-tos status | grep -Fx 'Status update: Connected'
           sudo nsenter -t "$warp_pid" -n -- ip link show dev CloudflareWARP >/dev/null
+          compose exec -T warp_8120 cat /var/lib/cloudflare-warp/mdm.xml | sudo cmp -s "$RUNNER_TEMP/mdm.xml" -
           since="$(date -u +%FT%T.%NZ)"
           curl --disable --fail --silent --show-error --noproxy '' \
             --proxy http://127.0.0.1:8120 --connect-timeout 10 --max-time 30 \
@@ -1876,6 +1895,62 @@ jobs:
             /result:00000 / && index($0, "client:" peer " ") && /port:443/ {ok=1}
             END {exit !ok}'
           echo '8120 ECS lookup, parent, inner SOCKS, WARP trace, CONNECT, HTTP and TLS=PASS'
+
+          # One controlled loss of the tunnel in the disposable 8120 namespace.
+          # Hold the destination constant even if DNS is unavailable after disconnect.
+          target="$(dig @"$DNS_ECS_IP" +short +time=3 +tries=1 www.cloudflare.com A |
+            awk '/^[0-9.]+$/ && !ip {ip=$0} END {print ip}')"
+          [[ "$target" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+          request=(curl --disable --silent --fail --noproxy '' --proxy http://127.0.0.1:8120
+            --connect-to "www.cloudflare.com:443:$target:443" --connect-timeout 4 --max-time 6
+            https://www.cloudflare.com/cdn-cgi/trace)
+          trace() {
+            "${request[@]}" --write-out '\n%{http_connect} %{http_code} %{ssl_verify_result}\n' |
+              awk '/^warp=(on|plus)$/ {warp=1} /^200 200 0$/ {ok=1} END {exit !(warp && ok)}'
+          }
+          switch_8120() {
+            timeout 10s docker exec "$warp_id" warp-cli --accept-tos "$1"
+            timeout 60s docker exec "$warp_id" sh -ec '
+              until warp-cli --accept-tos status | grep -Fxq "Status update: $1"; do sleep 1; done' sh "$2"
+          }
+          started="$(docker inspect -f '{{.State.StartedAt}}' "$inner_id" "$proxy_id")"
+          trace
+          echo '8120 R2-A pinned IPv4 CONNECT via WARP=PASS'
+          switch_8120 disconnect Disconnected
+          ns=(sudo nsenter -t "$warp_pid" -n --)
+          "${ns[@]}" ip -4 route get "$target" | grep -q 'dev eth0 '
+          "${ns[@]}" ss -H -ltn 'sport = :14666' | grep -q .
+          # Count only client traffic to SOCKS and possible direct egress to this destination.
+          sudo timeout -s INT -k 2s 10s nsenter -t "$warp_pid" -n -- \
+            tcpdump -p -i eth0 -nn -l -s 96 "tcp and (dst port 14666 or (dst host $target and dst port 443))" \
+            > "$root/packets" 2> "$root/capture.log" &
+          capture=$!
+          for i in {1..30}; do
+            grep -q 'listening on eth0' "$root/capture.log" && break
+            sleep 0.1
+          done
+          grep -q 'listening on eth0' "$root/capture.log"
+          since="$(date -u +%FT%T.%NZ)"
+          rc=0
+          code="$("${request[@]}" --output /dev/null --write-out '%{http_connect}')" || rc=$?
+          kill -0 "$capture"
+          capture_rc=0
+          wait "$capture" || capture_rc=$?
+          [[ "$capture_rc" == 124 ]]
+          grep -q '^0 packets dropped by kernel' "$root/capture.log"
+          read -r socks direct < <(awk '/[.]14666:/ {s++} /[.]443:/ {d++} END {print s+0,d+0}' "$root/packets")
+          echo "8120 R2-B curl=$rc connect=$code socks_packets=$socks direct_packets=$direct"
+          (( socks > 0 && direct == 0 && rc != 0 )) && [[ "$code" != 200 ]] || exit 1
+          docker logs --since "$since" "$inner_id" 2>&1 | awk -v peer="$WARP_8120_GATEWAY_V4" '
+            /result:[0-9]+ / && !/result:00000 / && index($0, "client:" peer " ") && /port:443/ {failed=1}
+            END {exit !failed}'
+          compose exec -T warp_8120 warp-cli --accept-tos status | grep -Fx 'Status update: Disconnected'
+          echo '8120 R2-B tunnel down, SOCKS request rejected, no direct IPv4 packets=PASS'
+          # Explicit disconnect requires an explicit connect. Neither proxy may restart.
+          switch_8120 connect Connected
+          trace
+          [[ "$started" == "$(docker inspect -f '{{.State.StartedAt}}' "$inner_id" "$proxy_id")" ]]
+          echo '8120 controlled reconnect, same proxies and WARP trace=PASS'
 
       - name: (R2) Create integration containers
         id: warp-cli_and_adguardvpn-cli_create
@@ -2129,21 +2204,44 @@ jobs:
             return 1
           }
           probe() {
-            local phase="$1" family="$2" index="$3" address result rc=0
+            local phase="$1" family="$2" index="$3" address response result detail rc attempt
             shift 3
             if [[ "$family" == 4 ]]; then
               address="${ipv4[index]}"
             else
               address="[${ipv6[index]}]"
             fi
-            result="$("$@" curl "-$family" --http1.1 --noproxy '*' \
-              --resolve "${hosts[index]}:443:$address" \
-              --fail --silent --show-error --output /dev/null \
-              --connect-timeout 3 --max-time 7 \
-              --write-out 'http=%{http_code} tls=%{ssl_verify_result} total=%{time_total}' \
-              "https://${hosts[index]}${paths[index]}" 2>/dev/null)" || rc=$?
-            printf '%s IPv%s target=%s exit=%s %s\n' "$phase" "$family" "${hosts[index]}" "$rc" "$result"
-            (( rc == 0 )) && [[ "$result" == 'http=200 tls=0 '* ]]
+            for attempt in 1 2; do
+              rc=0
+              response="$("$@" curl --disable "-$family" --http1.1 --noproxy '*' \
+                --resolve "${hosts[index]}:443:$address" \
+                --fail --silent --show-error --output /dev/null \
+                --connect-timeout 3 --max-time 7 \
+                --write-out '\nhttp=%{http_code} tls=%{ssl_verify_result} total=%{time_total} tcp=%{time_connect} handshake=%{time_appconnect}' \
+                "https://${hosts[index]}${paths[index]}" 2>&1)" || rc=$?
+              result="${response##*$'\n'}"
+              # Keep raw diagnostics and addresses out of the public log.
+              [[ "$result" =~ ^http=[0-9]+[[:space:]]tls=[0-9]+[[:space:]]total=[0-9.]+[[:space:]]tcp=[0-9.]+[[:space:]]handshake=[0-9.]+$ ]] || result='metrics=unavailable'
+              printf '%s IPv%s target=%s attempt=%d exit=%s %s\n' "$phase" "$family" "${hosts[index]}" "$attempt" "$rc" "$result"
+              if (( rc == 0 )) && [[ "$result" == 'http=200 tls=0 '* ]]; then return 0; fi
+              case "${response,,}" in
+                *'certificate'*) detail=certificate ;;
+                *'connection reset'*) detail=connection-reset ;;
+                *'unexpected eof'*) detail=unexpected-eof ;;
+                *'ssl_error_syscall'*) detail=ssl-syscall ;;
+                *'alert '*) detail=tls-alert ;;
+                *'timed out'*|*'timeout'*) detail=timeout ;;
+                *'network is unreachable'*) detail=network-unreachable ;;
+                *'connection refused'*) detail=connection-refused ;;
+                *'failed to connect'*) detail=connect-failed ;;
+                *) detail=unclassified ;;
+              esac
+              printf '%s IPv%s target=%s attempt=%d diagnostic=%s\n' "$phase" "$family" "${hosts[index]}" "$attempt" "$detail"
+              # One retry only for N0 IPv4 TLS transport failure, same address and SNI.
+              [[ "$phase" == N0 && "$family" == 4 && "$attempt" == 1 && "$rc" == 35 && "$detail" != certificate ]] || return 1
+              sleep 1
+            done
+            return 1
           }
           observe() {
             local phase="$1" family index
@@ -3436,6 +3534,9 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${ADGUARD_ACCOUNT_ROOT:-}" == "$RUNNER_TEMP"/adguard-accounts.???????? ]]; then
+            if [[ -f "$ADGUARD_ACCOUNT_ROOT/compose.yml" ]]; then
+              docker compose -f "$ADGUARD_ACCOUNT_ROOT/compose.yml" --profile setup down --volumes
+            fi
             sudo rm -rf -- "$ADGUARD_ACCOUNT_ROOT"
           fi
 
