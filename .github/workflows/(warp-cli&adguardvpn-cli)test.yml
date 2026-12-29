@@ -1154,6 +1154,11 @@ jobs:
         id: warp-cli_test
         if: ${{ !cancelled() && steps.warp-cli_build.outcome == 'success' }}
         timeout-minutes: 5
+        env:
+          RUN_A6: >-
+            ${{ github.event_name == 'push' && github.run_attempt == '1' &&
+               github.event.before == 'c3a17fd5fc0be1414e211f01d4efc5e0eda3402f' &&
+               startsWith(github.event.head_commit.message, 'ci(warp): R5-E7-A6 compare MTU 1398 and PMTUD once in the R0 container') }}
         run: |
           docker run --detach \
             --name warp-cli \
@@ -1207,7 +1212,143 @@ jobs:
             "$RUNNER_TEMP/mdm.xml"
           sudo chown 0:0 "$RUNNER_TEMP/mdm.xml"
           sudo chmod 600 "$RUNNER_TEMP/mdm.xml"
-          docker rm --force --volumes warp-cli
+          if [[ "$RUN_A6" == true ]]; then
+            a6_id="$(docker inspect --format '{{.Id}}' warp-cli)"
+            echo "a6_id=$a6_id" >> "$GITHUB_OUTPUT"
+          else
+            docker rm --force --volumes warp-cli
+          fi
+
+      - name: (R5-E7-A6) Compare MTU 1398 with automatic PMTUD and reset
+        id: warp_mtu_1398
+        if: ${{ !cancelled() && steps.warp-cli_test.outputs.a6_id != '' }}
+        continue-on-error: true
+        timeout-minutes: 4
+        env:
+          A6_ID: ${{ steps.warp-cli_test.outputs.a6_id }}
+        run: |
+          # Reuse the disposable R0 connection. The MDM copy for R1 is already sealed.
+          # Check whether QUIC PMTU follows the interface without changing PMTUD.
+          # Never log raw settings or daemon output. Reset even on rejection, then remove R0.
+          # The 1451 threshold is a hypothesis. Payload delivery needs separate evidence.
+          set -euo pipefail
+          [[ "$A6_ID" =~ ^[0-9a-f]{64}$ ]]
+          cleanup() {
+            local rc=$?
+            timeout -k 1s 15s docker rm --force --volumes "$A6_ID" >/dev/null || rc=1
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          python3 -u - <<'PY'
+          import json
+          import os
+          import re
+          import signal
+          import socket
+          import subprocess
+          import sys
+          import time
+
+          cid = os.environ["A6_ID"]
+          execute = ["docker", "exec", cid]
+          cli = execute + ["warp-cli", "--accept-tos"]
+
+          def run(*args, timeout=8):
+              try:
+                  result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                          timeout=timeout, text=True, errors="replace")
+                  return result.returncode, re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+              except subprocess.TimeoutExpired:
+                  return 124, ""
+
+          def read(*args):
+              rc, data = run(*args)
+              return data.strip() if rc == 0 else ""
+
+          def mtu():
+              value = read(*execute, "cat", "/sys/class/net/CloudflareWARP/mtu")
+              return int(value) if value.isdecimal() else None
+
+          def override(logs):
+              # Only fall back to UserOverrides events from the current phase.
+              raw = read(*execute, "cat", "/var/lib/cloudflare-warp/settings.json")
+              try:
+                  value = json.loads(raw)["override_tunnel_mtu"]
+                  if value is None or type(value) is int:
+                      return str(value)
+              except (ValueError, KeyError, TypeError):
+                  pass
+              values = re.findall(r"UserOverrides updated: .*?override_tunnel_mtu: (None|Some\(\d+\)|\d+)", logs)
+              return values[-1].removeprefix("Some(").removesuffix(")") if values else "unknown"
+
+          def ipv6():
+              pid = read("docker", "inspect", "--format", "{{.State.Pid}}", cid)
+              if not address or not pid.isdecimal() or int(pid) <= 1:
+                  return False
+              rc, status = run("sudo", "nsenter", "-t", pid, "-n", "--", "curl", "-q", "-6",
+                               "--interface", "if!CloudflareWARP", "--noproxy", "*", "--silent",
+                               "--connect-timeout", "3", "--max-time", "7", "--output", "/dev/null",
+                               "--write-out", "%{http_code}", "--resolve", f"{host}:443:[{address}]",
+                               f"https://{host}/cdn-cgi/trace", timeout=10)
+              print(f"R5-E7-A6 IPv6 curl_exit={rc} HTTP={status if status.isdecimal() else 'unknown'}")
+              return rc == 0 and status == "200"
+
+          def snapshot(phase, since, stats_since):
+              logs = read("docker", "logs", "--since", since, cid)
+              stats = read("docker", "logs", "--since", stats_since, cid)
+              samples = [int(v) for v in re.findall(r'stats_type="quic".*?\bclient_pmtu=(\d+)', stats)]
+              enabled = re.search(r"PMTUD enabled:\s*(true|false)", read(*cli, "settings"), re.I)
+              state = dict(override_tunnel_mtu=override(logs), tunnel_mtu=mtu(),
+                           pmtud=enabled[1].lower() if enabled else "unknown",
+                           connected=bool(re.search(r"^Status update: Connected$", read(*cli, "status"), re.M)),
+                           client_pmtu=samples[-1] if samples else None, ipv6_https=ipv6())
+              print(f"R5-E7-A6 {phase} {json.dumps(state)} quic_samples={samples}")
+              return state
+
+          def change(action, *args):
+              since = f"{time.time():.6f}"
+              rc, reply = run(*cli, "tunnel", "mtu", action, *args, timeout=12)
+              print(f"R5-E7-A6 mtu {action} exit={rc} immediate_mtu={mtu()}")
+              if rc:
+                  for line in reply.splitlines():
+                      if re.search(r"mtu|range|invalid value|must be|denied|managed|permitted", line, re.I):
+                          print(f"R5-E7-A6 CLI diagnostic {line[:180]!r}")
+              # Exclude pre-command and transition statistics. R0 reports QUIC every 15 s.
+              time.sleep(5)
+              stats_since = str(int(time.time()) + 1)
+              time.sleep(21)
+              return rc, snapshot(action, since, stats_since)
+
+          def stop(signum, frame):
+              raise SystemExit(128 + signum)
+
+          host = "www.cloudflare.com"
+          try:
+              address = socket.getaddrinfo(host, 443, socket.AF_INET6, socket.SOCK_STREAM)[0][4][0]
+          except socket.gaierror:
+              print("::warning::R5-E7-A6 IPv6 probe target could not be resolved")
+              address = None
+          before = snapshot("before", "5m", "30s")
+          if before["override_tunnel_mtu"] != "None" or not before["connected"]:
+              sys.exit("::warning::R5-E7-A6 baseline unsafe or unavailable, no set attempted")
+          signal.signal(signal.SIGTERM, stop)
+          try:
+              set_rc, after = change("set", "1398")
+          finally:
+              reset_rc, restored = change("reset")
+              print(f"R5-E7-A6 reset_matches_baseline={reset_rc == 0 and restored == before}")
+
+          expected = dict(override_tunnel_mtu="None", tunnel_mtu=1300, pmtud="true",
+                          connected=True, client_pmtu=1353, ipv6_https=True)
+          if reset_rc or restored != before or restored["override_tunnel_mtu"] != "None":
+              sys.exit("::warning::R5-E7-A6 reset or baseline recovery unconfirmed")
+          if before != expected or after["client_pmtu"] is None or "unknown" in after.values():
+              sys.exit("::warning::R5-E7-A6 inconclusive baseline or missing evidence")
+          expected.update(override_tunnel_mtu="1398", tunnel_mtu=1398, client_pmtu=after["client_pmtu"])
+          if set_rc or after != expected or after["client_pmtu"] < 1451:
+              sys.exit("::warning::R5-E7-A6 joint telemetry target not met")
+          print("R5-E7-A6 joint telemetry target met, reset verified")
+          PY
 
       - name: (R1) Create integration containers
         id: warp-cli_and_adguardvpn-cli_r1_create
