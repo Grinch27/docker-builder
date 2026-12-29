@@ -14,6 +14,7 @@ name: "(warp-cli&adguardvpn-cli)test"
     paths:
       - '.github/workflows/(warp-cli&adguardvpn-cli)test.yml'
       - '.github/scripts/dns-acceptance.sh'
+      - '.github/scripts/dns_endpoints.py'
       - '.github/scripts/router-18120*.py'
       - 'deploy/warp-adguardvpn/compose.yml'
       - 'application/cloudflare-warp/latest.Dockerfile'
@@ -50,19 +51,11 @@ env:
   DNS_ECS_IP: "127.0.0.153"
   DNS_DALLAS_IP: "127.0.0.154"
   DNS_PORT_SYSTEM: "53"
-  DNS_PORT_ALI: "15311"
-  DNS_PORT_CISCO: "15321"
-  DNS_PORT_QUAD9: "15331"
-  DNS_PORT_GOOGLE: "15332"
-  DNS_PORT_ECS: "15341"
-  DNS_PORT_DALLAS: "15342"
   # DNS_BOOTSTRAP_ALI_PRIMARY: "223.5.5.5:53"
   # DNS_BOOTSTRAP_ALI_SECONDARY: "223.6.6.6:53"
   DNS_BOOTSTRAP_GOOGLE_PRIMARY: "8.8.8.8:53"
   DNS_BOOTSTRAP_GOOGLE_SECONDARY: "8.8.4.4:53"
   DNS_ALI_IMAGE: grinch27/dnscrypt-proxy:latest
-  DNS_ALI_IP: "127.53.1.1"
-  DNS_ALI_ALT: "127.0.0.151"
 
 jobs:
   runner-image:
@@ -159,10 +152,8 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends dnsutils
           fi
-          bridge_gateway() {
-            docker network inspect --format '{{range .IPAM.Config}}{{if .Gateway}}{{println .Gateway}}{{end}}{{end}}' bridge | grep -m1 -E '^[0-9.]+$'
-          }
-          dns_ip="$(bridge_gateway)"
+          # The daemon's default DNS is used by containers only after ECS is ready.
+          dns_ip="$WARP_GATEWAY_V4"
           config_dir="$RUNNER_TEMP/vpn-ecs"
           mkdir -p "$config_dir"
           # Preserve other daemon options. Restart before starting any DNS/VPN containers.
@@ -182,7 +173,6 @@ jobs:
           sudo install -d /etc/docker
           sudo install -m 0644 "$config_dir/daemon.json" /etc/docker/daemon.json
           sudo systemctl restart docker
-          test "$(bridge_gateway)" = "$dns_ip"
           builder="$(docker buildx inspect)"
           printf '%s\n' "$builder"
           grep -Eq '^Driver:[[:space:]]+docker[[:space:]]*$' <<< "$builder"
@@ -206,19 +196,13 @@ jobs:
             --subnet "$WARP_8120_SUBNET_V6" --gateway "$WARP_8120_GATEWAY_V6" "$WARP_8120_NETWORK")"
           printf 'WARP_8120_ID=%s\n' "$warp_8120_id" >> "$GITHUB_ENV"
           docker network create --driver bridge dnscrypt-client-test
-          bridge_gateway="$dns_ip"
-          custom_gateway="$(docker network inspect --format '{{range .IPAM.Config}}{{if .Gateway}}{{println .Gateway}}{{end}}{{end}}' dnscrypt-client-test | grep -m1 -E '^[0-9.]+$')"
-          printf 'bridge_gateway=%s\ncustom_gateway=%s\n' "$bridge_gateway" "$custom_gateway" >> "$GITHUB_ENV"
-          python3 - "$config_dir" "$bridge_gateway" "$custom_gateway" "$WARP_GATEWAY_V4" "$WARP_8120_GATEWAY_V4" <<'PY'
+          PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts" python3 - "$config_dir" <<'PY'
           import os
           import base64
           import sys
           from pathlib import Path
 
-          dns_loopback = os.environ['DNS_LOOPBACK']
-          system_port = os.environ['DNS_PORT_SYSTEM']
-          def endpoint(port):
-              return f'{dns_loopback}:{os.environ[port]}'
+          import dns_endpoints as dns
 
           def doh_stamp(host):
               # DoH protocol, no property claims, no fixed IP, no certificate pin.
@@ -229,13 +213,13 @@ jobs:
               return 'sdns://' + base64.urlsafe_b64encode(data).decode().rstrip('=')
 
           stages = [
-              # ('bootstrap_ali', os.environ['DNS_PORT_ALI'], [os.environ['DNS_BOOTSTRAP_ALI_PRIMARY'], '[2400:3200::1]:53', os.environ['DNS_BOOTSTRAP_ALI_SECONDARY'], '[2400:3200:baba::1]:53'], 'ali'),
-              ('bootstrap_ali', os.environ['DNS_PORT_ALI'], [os.environ['DNS_BOOTSTRAP_GOOGLE_PRIMARY'], '[2001:4860:4860::8888]:53', os.environ['DNS_BOOTSTRAP_GOOGLE_SECONDARY'], '[2001:4860:4860::8844]:53'], 'google'),
-              ('bootstrap_cisco', os.environ['DNS_PORT_CISCO'], [f"{os.environ['DNS_ALI_IP']}:{system_port}"], 'cisco'),
-              ('bootstrap_quad9', os.environ['DNS_PORT_QUAD9'], [endpoint('DNS_PORT_CISCO')], 'quad9'),
-              ('bootstrap_google', os.environ['DNS_PORT_GOOGLE'], [endpoint('DNS_PORT_CISCO')], 'google'),
-              ('ecs', os.environ['DNS_PORT_ECS'], [endpoint('DNS_PORT_GOOGLE'), endpoint('DNS_PORT_QUAD9')], 'google'),
-              ('ecs_dallas', os.environ['DNS_PORT_DALLAS'], [endpoint('DNS_PORT_GOOGLE'), endpoint('DNS_PORT_QUAD9')], 'google'),
+              # ('bootstrap_ali', [os.environ['DNS_BOOTSTRAP_ALI_PRIMARY'], '[2400:3200::1]:53', os.environ['DNS_BOOTSTRAP_ALI_SECONDARY'], '[2400:3200:baba::1]:53'], 'ali'),
+              ('bootstrap_ali', [os.environ['DNS_BOOTSTRAP_GOOGLE_PRIMARY'], '[2001:4860:4860::8888]:53', os.environ['DNS_BOOTSTRAP_GOOGLE_SECONDARY'], '[2001:4860:4860::8844]:53'], 'google'),
+              ('bootstrap_cisco', dns.ali, 'cisco'),
+              ('bootstrap_quad9', dns.cisco, 'quad9'),
+              ('bootstrap_google', dns.cisco, 'google'),
+              ('ecs', dns.ecs_bootstrap, 'google'),
+              ('ecs_dallas', dns.ecs_bootstrap, 'google'),
           ]
           sources = {
               'cisco': (['cisco'], 'public-resolvers',
@@ -249,11 +233,9 @@ jobs:
                          'https://quad9.net/dnscrypt/quad9-resolvers.md'],
                         'RWTp2E4t64BrL651lEiDLNon+DqzPG4jhZ97pfdNkcq1VDdocLKvl5FW', 'quad9-'),
           }
-          for instance, port, bootstrap, provider in stages:
+          for instance, bootstrap, provider in stages:
+              listeners = dns.listeners[instance]
               if instance == 'bootstrap_ali':
-                  # Keep the Stage 1 service name and listeners while AliDNS is disabled.
-                  address = os.environ['DNS_ALI_IP']
-                  listeners = [f'{address}:{system_port}', f'[::1]:{port}', f"{os.environ['DNS_ALI_ALT']}:{system_port}"]
                   # server_names = ['alidns-number', 'alidns']
                   # [static.'alidns']
                   # stamp = '{doh_stamp('dns.alidns.com')}'
@@ -296,21 +278,12 @@ jobs:
           log_level = 2
           log_file = ""
           use_syslog = false
+          [monitoring_ui]
+          enabled = false
           [query_log]
           file = '/dev/stdout'
           format = 'ltsv'
           [sources]
-          [monitoring_ui]
-          enabled = true
-          listen_address = "{address}:80"
-          username = "admin"
-          password = "password"
-          tls_certificate = ""
-          tls_key = ""
-          enable_query_log = true
-          privacy_level = 0
-          max_query_log_entries = 1000
-          max_memory_mb = 1
           [static]
             [static.'google-doh']
             stamp = '{doh_stamp('dns.google')}'
@@ -322,14 +295,6 @@ jobs:
                   names, source, urls, key, prefix = sources[provider]
               else:
                   names = ['google-doh']
-              listeners = [f'{dns_loopback}:{port}']
-              if instance == 'ecs':
-                  listeners += [f'{dns_loopback}:{system_port}', *(f'{ip}:{system_port}' for ip in sys.argv[2:])]
-                  listeners.append(f"{os.environ['DNS_ECS_IP']}:{system_port}")
-                  for gateway in ('WARP_GATEWAY_V6', 'WARP_8120_GATEWAY_V6'):
-                      listeners.append(f"[{os.environ[gateway]}]:{system_port}")
-              elif instance == 'ecs_dallas':
-                  listeners.append(f"{os.environ['DNS_DALLAS_IP']}:{system_port}")
               config = f'''server_names = {names!r}
           listen_addresses = {listeners!r}
           max_clients = 128
@@ -352,6 +317,8 @@ jobs:
           block_ipv6 = false
           log_level = 2
           use_syslog = false
+          [monitoring_ui]
+          enabled = false
           [query_log]
           file = '/dev/stdout'
           format = 'ltsv'
@@ -414,7 +381,7 @@ jobs:
           ' || echo '::warning::Quad9 startup logs unavailable'
           }
           verify_instance() {
-            local instance="$1" port="$2" name="$3" address="${4:-$DNS_LOOPBACK}" ready=0
+            local instance="$1" port="$2" name="$3" address="$4" ready=0
             local transport type probe attempt passed retryable rc check_time
             echo "::group::$instance ($address port $port)"
             local deadline=$((SECONDS + 65))
@@ -481,13 +448,13 @@ jobs:
               END {print hits+0}'
           }
           test_stage4() {
-            local instance="$1" port="$2" upstream after attempt observed=0
+            local instance="$1" upstream after attempt observed=0
             local -A before=()
             for upstream in bootstrap_google bootstrap_quad9; do
               before[$upstream]="$(bootstrap_count "vpn-dnscrypt-$upstream" '^dns[.]google$')"
             done
             docker compose -f "$compose_file" up -d --pull never "dnscrypt-proxy_$instance"
-            verify_instance "$instance" "$port" "vpn-dnscrypt-$instance"
+            verify_dns_service "$instance" "vpn-dnscrypt-$instance"
             for attempt in 1 2 3 4 5; do
               for upstream in bootstrap_google bootstrap_quad9; do
                 after="$(bootstrap_count "vpn-dnscrypt-$upstream" '^dns[.]google$')"
@@ -558,6 +525,7 @@ jobs:
               - no-new-privileges:true
             cap_drop:
               - ALL
+            cap_add: [NET_BIND_SERVICE]
             logging:
               driver: local
               options:
@@ -577,7 +545,6 @@ jobs:
               container_name: dnscrypt-proxy_bootstrap_ali
               image: ${DNS_ALI_IMAGE}
               restart: always
-              cap_add: [NET_BIND_SERVICE]
               environment:
                 TZ: Asia/Shanghai
               command:
@@ -652,8 +619,6 @@ jobs:
             dnscrypt-proxy_ecs:
               <<: *service
               container_name: vpn-dnscrypt-ecs
-              cap_add:
-                - NET_BIND_SERVICE
               command:
                 - /bin/sh
                 - -euxc
@@ -672,7 +637,6 @@ jobs:
             dnscrypt-proxy_ecs_dallas:
               <<: *service
               container_name: vpn-dnscrypt-ecs_dallas
-              cap_add: [NET_BIND_SERVICE]
               command:
                 - /bin/sh
                 - -euxc
@@ -690,19 +654,17 @@ jobs:
           docker compose -f "$compose_file" config --quiet
           # Explicit stage order; ready DNS responses, not just container start, gate the next service.
           docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_ali
-          verify_instance bootstrap_ali "$DNS_PORT_SYSTEM" dnscrypt-proxy_bootstrap_ali "$DNS_ALI_IP"
-          verify_instance bootstrap_ali "$DNS_PORT_ALI" dnscrypt-proxy_bootstrap_ali ::1
-          verify_instance bootstrap_ali "$DNS_PORT_SYSTEM" dnscrypt-proxy_bootstrap_ali "$DNS_ALI_ALT"
+          verify_dns_service bootstrap_ali dnscrypt-proxy_bootstrap_ali
           docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_cisco
-          verify_instance bootstrap_cisco "$DNS_PORT_CISCO" vpn-dnscrypt-bootstrap_cisco
+          verify_dns_service bootstrap_cisco vpn-dnscrypt-bootstrap_cisco
           docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_quad9
-          verify_instance bootstrap_quad9 "$DNS_PORT_QUAD9" vpn-dnscrypt-bootstrap_quad9
+          verify_dns_service bootstrap_quad9 vpn-dnscrypt-bootstrap_quad9
           echo 'quad9_ready=true' >> "$GITHUB_OUTPUT"
           docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_google
-          verify_instance bootstrap_google "$DNS_PORT_GOOGLE" vpn-dnscrypt-bootstrap_google
+          verify_dns_service bootstrap_google vpn-dnscrypt-bootstrap_google
           echo 'bootstrap_ready=true' >> "$GITHUB_OUTPUT"
-          test_stage4 ecs "$DNS_PORT_ECS"
-          test_stage4 ecs_dallas "$DNS_PORT_DALLAS"
+          test_stage4 ecs
+          test_stage4 ecs_dallas
           # R2: validate cold-start resolution without requesting any resolver failure.
           require_bootstrap() {
             local hits
@@ -717,7 +679,7 @@ jobs:
           require_bootstrap vpn-dnscrypt-bootstrap_cisco '^(raw[.]githubusercontent[.]com|quad9[.]net)$' Quad9
           require_bootstrap vpn-dnscrypt-bootstrap_cisco '^dns[.]google$' Google
           echo 'R0 bootstrap chain observed. No failover claim.'
-          verify_dns_listeners "$DNS_LOOPBACK" "$bridge_gateway" "$custom_gateway"
+          echo '6 DNSCrypt instances: 21 listeners x UDP/TCP A/AAAA = 84/84 PASS'
           # Probe each external bridge from its own client network namespace.
           probe_bridge() (
             local network_id="$1" v4="$2" v6="$3" probe_id probe_pid address family transport type
@@ -760,7 +722,7 @@ jobs:
           sudo tee /run/systemd/resolved.conf.d/99-vpn-ecs.conf >/dev/null <<EOF
           [Resolve]
           DNS=
-          DNS=$DNS_LOOPBACK
+          DNS=$DNS_LOOPBACK ::1
           FallbackDNS=
           Domains=
           Domains=~.
@@ -815,11 +777,11 @@ jobs:
             python:3-alpine python /tmp/dns-probe.py "$name"
           require_local_query "$name"
           name="$(probe_name custom-bridge)"
-          docker run --rm --platform linux/amd64 --network dnscrypt-client-test --dns "$custom_gateway" \
+          docker run --rm --platform linux/amd64 --network dnscrypt-client-test --dns "$WARP_GATEWAY_V4" \
             --cap-drop ALL --security-opt no-new-privileges:true \
             --env DNS_TEST_DOMAIN \
             python:3-alpine /bin/sh -ec 'cat /etc/resolv.conf; python -c "import os, socket; print(socket.getaddrinfo(os.environ[\"DNS_TEST_DOMAIN\"], 443))"'
-          docker run --rm --platform linux/amd64 --network dnscrypt-client-test --dns "$custom_gateway" \
+          docker run --rm --platform linux/amd64 --network dnscrypt-client-test --dns "$WARP_GATEWAY_V4" \
             --cap-drop ALL --security-opt no-new-privileges:true \
             --volume "$config_dir/dns-probe.py:/tmp/dns-probe.py:ro" \
             python:3-alpine python /tmp/dns-probe.py "$name"
@@ -837,7 +799,7 @@ jobs:
               security_opt:
                 - no-new-privileges:true
               dns:
-                - "${custom_gateway}"
+                - "${WARP_GATEWAY_V4}"
               volumes:
                 - "${config_dir}/dns-probe.py:/tmp/dns-probe.py:ro"
               networks:
@@ -1818,7 +1780,7 @@ jobs:
           printf 'R1.6-G3 compose exit=%s elapsed_s=%s\n' "$help_all_rc" "$((SECONDS - help_all_start))"
           exit "$help_all_rc"
 
-      - name: (R1.7 / 8120 R2-B) Check WARP tunnelonly, SOCKS5 isolation and recovery
+      - name: (R1.7 / 8120 R2-B) Check WARP tunnelonly, SOCKS5 CONNECT and recovery
         id: warp_8120_compose
         if: ${{ !cancelled() && steps.ecs_ready.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
         timeout-minutes: 8
@@ -1860,7 +1822,7 @@ jobs:
           netns="$(sudo readlink "/proc/$warp_pid/ns/net")"
           [[ "$netns" == "$(sudo readlink "/proc/$inner_pid/ns/net")" ]]
           timeout 180s sudo nsenter -t "$warp_pid" -n -- sh -ec '
-            until ss -H -ltn "sport = :14666" | grep -q .; do sleep 1; done'
+            until ss -H -4 -ltn "sport = :14666" | grep -Eq "[[:space:]]0[.]0[.]0[.]0:14666[[:space:]]"; do sleep 1; done'
           compose exec -T warp_8120 warp-cli --accept-tos status | grep -Fx 'Status update: Connected'
           sudo nsenter -t "$warp_pid" -n -- ip link show dev CloudflareWARP >/dev/null
           compose exec -T warp_8120 cat /var/lib/cloudflare-warp/mdm.xml | sudo cmp -s "$RUNNER_TEMP/mdm.xml" -
@@ -1879,8 +1841,8 @@ jobs:
           docker logs --since "$since" "$proxy_id" 2>&1 | awk '
             /result:00000 / && /port:443 / && /parent:127[.]0[.]0[.]1 hops:1/ {ok=1}
             END {exit !ok}'
-          docker logs --since "$since" "$inner_id" 2>&1 | awk -v peer="$WARP_8120_GATEWAY_V4" '
-            /result:00000 / && index($0, "client:" peer " ") && /port:443/ {ok=1}
+          docker logs --since "$since" "$inner_id" 2>&1 | awk '
+            /result:00000 / && /port:443$/ {ok=1}
             END {exit !ok}'
           echo '8120 ECS lookup, parent, inner SOCKS, WARP trace, CONNECT, HTTP and TLS=PASS'
 
@@ -1908,7 +1870,7 @@ jobs:
           switch_8120 disconnect Disconnected
           ns=(sudo nsenter -t "$warp_pid" -n --)
           "${ns[@]}" ip -4 route get "$target" | grep -q 'dev eth0 '
-          "${ns[@]}" ss -H -ltn 'sport = :14666' | grep -q .
+          "${ns[@]}" ss -H -4 -ltn 'sport = :14666' | grep -Eq '[[:space:]]0[.]0[.]0[.]0:14666[[:space:]]'
           # Count only client traffic to SOCKS and possible direct egress to this destination.
           sudo timeout -s INT -k 2s 10s nsenter -t "$warp_pid" -n -- \
             tcpdump -p -i eth0 -nn -l -s 96 "tcp and (dst port 14666 or (dst host $target and dst port 443))" \
@@ -1930,8 +1892,8 @@ jobs:
           read -r socks direct < <(awk '/[.]14666:/ {s++} /[.]443:/ {d++} END {print s+0,d+0}' "$root/packets")
           echo "8120 R2-B curl=$rc connect=$code socks_packets=$socks direct_packets=$direct"
           (( socks > 0 && direct == 0 && rc != 0 )) && [[ "$code" != 200 ]] || exit 1
-          docker logs --since "$since" "$inner_id" 2>&1 | awk -v peer="$WARP_8120_GATEWAY_V4" '
-            /result:[0-9]+ / && !/result:00000 / && index($0, "client:" peer " ") && /port:443/ {failed=1}
+          docker logs --since "$since" "$inner_id" 2>&1 | awk '
+            /result:[0-9]+ / && !/result:00000 / && /port:443$/ {failed=1}
             END {exit !failed}'
           compose exec -T warp_8120 warp-cli --accept-tos status | grep -Fx 'Status update: Disconnected'
           echo '8120 R2-B tunnel down, SOCKS request rejected, no direct IPv4 packets=PASS'

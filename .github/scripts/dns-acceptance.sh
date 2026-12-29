@@ -31,19 +31,12 @@ query_dns() {
   checked_dig "$transport" NOERROR "$type" "$@" "$DNS_TEST_DOMAIN" "$type"
 }
 
-# Four queries per listener, all from the runner. The two namespace probes are separate.
-verify_dns_listeners() {
-  local address transport type
-  local -a listeners=("$DNS_ECS_IP" "$DNS_DALLAS_IP" "$WARP_GATEWAY_V4" "$WARP_GATEWAY_V6"
-                      "$WARP_8120_GATEWAY_V4" "$WARP_8120_GATEWAY_V6")
-  [[ "$(printf '%s\n' "${listeners[@]}" | sort -u | wc -l)" == 6 ]] || return 1
-  for address in "${listeners[@]}" "$@"; do
-    [[ -n "$address" ]] || return 1
-    for transport in +notcp +tcp; do
-      for type in A AAAA; do
-        query_dns "$type" "$transport" @"$address" -p "$DNS_PORT_SYSTEM" || return "$?"
-      done
-    done
-  done
-  echo 'ECS + Dallas + two dual-stack bridges: UDP 12/12 TCP 12/12 A+AAAA=24/24 PASS'
+# Gate each stage on every declared IPv4 and IPv6 socket. verify_instance
+# retains the workflow-specific log format and Quad9 full-set retry policy.
+verify_dns_service() {
+  local instance="$1" name="$2" entries address port
+  entries="$(python3 "$GITHUB_WORKSPACE/.github/scripts/dns_endpoints.py" "$config_dir" "$instance")" || return 1
+  while read -r address port; do
+    verify_instance "$instance" "$port" "$name" "$address" || return "$?"
+  done <<< "$entries"
 }

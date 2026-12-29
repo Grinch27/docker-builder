@@ -656,7 +656,7 @@ services:
         : > "$$ready"
         wait "$$svc"
 
-  # 仅监听专用桥地址。允许来自宿主机网关的 SOCKS CONNECT，不允许 BIND/UDP。
+  # 共享 B 栈的所有 IPv4 接口。任意可达来源仅允许 SOCKS CONNECT，出口仍绑定 WARP。
   inner:
     image: 3proxy/3proxy:busybox
     network_mode: service:warp_8120
@@ -687,11 +687,11 @@ services:
         log
         logformat "G%t result:%E client:%C destination:%R port:%r"
         auth iponly
-        allow * ${WARP_8120_GATEWAY_V4:-10.54.0.1} * * CONNECT
+        allow * * * * CONNECT
         deny *
         maxconn 256
         backlog 128
-        socks -46 -p14666 -i10.54.0.2 -DeCloudflareWARP
+        socks -46 -p14666 -i0.0.0.0 -DeCloudflareWARP
         EOF
         exec /bin/3proxy /etc/3proxy/3proxy.cfg
 
