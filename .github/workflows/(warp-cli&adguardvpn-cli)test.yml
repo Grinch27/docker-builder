@@ -14,6 +14,7 @@ name: "(warp-cli&adguardvpn-cli)test"
     paths:
       - '.github/workflows/(warp-cli&adguardvpn-cli)test.yml'
       - 'deploy/warp-adguardvpn/compose.yml'
+      - 'deploy/warp-8120/compose.yml'
       - 'application/cloudflare-warp/latest.Dockerfile'
       - 'application/adguardvpn-cli/release.Dockerfile'
 
@@ -45,6 +46,8 @@ env:
   # R0 DNSCrypt Proxy
   DNS_TEST_DOMAIN: connectivity.cloudflareclient.com
   DNS_LOOPBACK: "127.0.0.1"
+  DNS_ECS_IP: "127.0.0.153"
+  DNS_DALLAS_IP: "127.0.0.154"
   DNS_PORT_SYSTEM: "53"
   DNS_PORT_ALI: "15311"
   DNS_PORT_CISCO: "15321"
@@ -80,13 +83,20 @@ jobs:
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     timeout-minutes: 45
     env:
+      SOCKS_USERNAME: "user"
+      SOCKS_PASSWORD: "password"
       MAC_CONTAINER: "02:00:00:00:81:19"
-      # R0 owns the external warp_net bridge for both R4 experiments.
-      WARP_NETWORK: warp-cli_net
+      # Keep 8119 and the existing R4 experiments on the original subnet.
+      WARP_NETWORK: adguardvpn_net
       WARP_SUBNET_V4: 10.53.0.0/24
       WARP_GATEWAY_V4: 10.53.0.1
       WARP_SUBNET_V6: fd53::/64
       WARP_GATEWAY_V6: fd53::1
+      WARP_8120_NETWORK: warp_net
+      WARP_8120_SUBNET_V4: 10.54.0.0/24
+      WARP_8120_GATEWAY_V4: 10.54.0.1
+      WARP_8120_SUBNET_V6: fd54::/64
+      WARP_8120_GATEWAY_V6: fd54::1
     steps:
       - name: Checkout source
         id: source_checkout
@@ -175,24 +185,30 @@ jobs:
           builder="$(docker buildx inspect)"
           printf '%s\n' "$builder"
           grep -Eq '^Driver:[[:space:]]+docker[[:space:]]*$' <<< "$builder"
-          # .github/workflows/(dnscrypt-proxy)test.yml, blob 59c03788b659142732e7a18bb3d60597a22badd4
+          # Keep the two VPN bridges aligned with (dnscrypt-proxy)test.yml.
           # R0 TOML, R1/R2 evidence, R3 Compose, R4 clients and R10 system DNS.
           # Test each service in Compose once. Do not run a second stack on the same ports.
           echo "config_dir=$config_dir" >> "$GITHUB_ENV"
-          # Host-mode ECS listens on both Docker bridge gateways.
-          if docker network inspect "$WARP_NETWORK" >/dev/null 2>&1; then
-            echo '::error::R0 WARP network already exists. Existing resources left untouched.'
-            exit 1
-          fi
+          # Record each ID immediately so cleanup only removes our own bridges.
+          for network in "$WARP_NETWORK" "$WARP_8120_NETWORK"; do
+            if docker network inspect "$network" >/dev/null 2>&1; then
+              echo "::error::Network $network already exists. Existing resources left untouched."
+              exit 1
+            fi
+          done
           warp_network_id="$(docker network create --driver bridge --ipv6 \
             --subnet "$WARP_SUBNET_V4" --gateway "$WARP_GATEWAY_V4" \
             --subnet "$WARP_SUBNET_V6" --gateway "$WARP_GATEWAY_V6" "$WARP_NETWORK")"
           printf 'WARP_NETWORK_ID=%s\n' "$warp_network_id" >> "$GITHUB_ENV"
+          warp_8120_id="$(docker network create --driver bridge --ipv6 \
+            --subnet "$WARP_8120_SUBNET_V4" --gateway "$WARP_8120_GATEWAY_V4" \
+            --subnet "$WARP_8120_SUBNET_V6" --gateway "$WARP_8120_GATEWAY_V6" "$WARP_8120_NETWORK")"
+          printf 'WARP_8120_ID=%s\n' "$warp_8120_id" >> "$GITHUB_ENV"
           docker network create --driver bridge dnscrypt-client-test
           bridge_gateway="$dns_ip"
           custom_gateway="$(docker network inspect --format '{{range .IPAM.Config}}{{if .Gateway}}{{println .Gateway}}{{end}}{{end}}' dnscrypt-client-test | grep -m1 -E '^[0-9.]+$')"
           printf 'bridge_gateway=%s\ncustom_gateway=%s\n' "$bridge_gateway" "$custom_gateway" >> "$GITHUB_ENV"
-          python3 - "$config_dir" "$bridge_gateway" "$custom_gateway" "$WARP_GATEWAY_V4" <<'PY'
+          python3 - "$config_dir" "$bridge_gateway" "$custom_gateway" "$WARP_GATEWAY_V4" "$WARP_8120_GATEWAY_V4" <<'PY'
           import os
           import base64
           import sys
@@ -308,7 +324,11 @@ jobs:
               listeners = [f'{dns_loopback}:{port}']
               if instance == 'ecs':
                   listeners += [f'{dns_loopback}:{system_port}', *(f'{ip}:{system_port}' for ip in sys.argv[2:])]
-                  listeners.append(f"[{os.environ['WARP_GATEWAY_V6']}]:{system_port}")
+                  listeners.append(f"{os.environ['DNS_ECS_IP']}:{system_port}")
+                  for gateway in ('WARP_GATEWAY_V6', 'WARP_8120_GATEWAY_V6'):
+                      listeners.append(f"[{os.environ[gateway]}]:{system_port}")
+              elif instance == 'ecs_dallas':
+                  listeners.append(f"{os.environ['DNS_DALLAS_IP']}:{system_port}")
               config = f'''server_names = {names!r}
           listen_addresses = {listeners!r}
           max_clients = 128
@@ -673,6 +693,7 @@ jobs:
             dnscrypt-proxy_ecs_dallas:
               <<: *service
               container_name: vpn-dnscrypt-ecs_dallas
+              cap_add: [NET_BIND_SERVICE]
               command:
                 - /bin/sh
                 - -euxc
@@ -717,33 +738,37 @@ jobs:
           require_bootstrap vpn-dnscrypt-bootstrap_cisco '^(raw[.]githubusercontent[.]com|quad9[.]net)$' Quad9
           require_bootstrap vpn-dnscrypt-bootstrap_cisco '^dns[.]google$' Google
           echo 'R0 bootstrap chain observed. No failover claim.'
-          for address in "$DNS_LOOPBACK" "$bridge_gateway" "$custom_gateway" "$WARP_GATEWAY_V4" "$WARP_GATEWAY_V6"; do
+          for address in "$DNS_LOOPBACK" "$bridge_gateway" "$custom_gateway" "$DNS_ECS_IP" "$DNS_DALLAS_IP" \
+            "$WARP_GATEWAY_V4" "$WARP_GATEWAY_V6" "$WARP_8120_GATEWAY_V4" "$WARP_8120_GATEWAY_V6"; do
             for transport in +notcp +tcp; do
               for type in A AAAA; do
                 query_dns "$type" "$transport" @"$address" -p "$DNS_PORT_SYSTEM"
               done
             done
           done
-          # Issue eight direct DNS queries from a client netns, bypassing Docker's DNS forwarder.
-          (
+          # Probe each external bridge from its own client network namespace.
+          probe_bridge() (
+            local network_id="$1" v4="$2" v6="$3" probe_id probe_pid address family transport type
             probe_id="$(docker run --detach --rm --pull never --platform linux/amd64 \
-              --network "$warp_network_id" --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
+              --network "$network_id" --dns "$v4" --dns "$v6" \
               --cap-drop ALL --security-opt no-new-privileges:true python:3-alpine sleep 60)"
             trap 'docker rm -f "$probe_id" >/dev/null' EXIT
             probe_pid="$(docker inspect --format '{{.State.Pid}}' "$probe_id")"
             [[ "$probe_pid" =~ ^[1-9][0-9]*$ ]]
             for family in 4 6; do
-              address="$WARP_GATEWAY_V4"
-              if [[ "$family" == 6 ]]; then address="$WARP_GATEWAY_V6"; fi
+              address="$v4"
+              if [[ "$family" == 6 ]]; then address="$v6"; fi
               for transport in +notcp +tcp; do
                 for type in A AAAA; do
                   echo "ECS IPv$family @$address port 53 $transport $type"
-                  query_dns "$type" "$transport" "-$family" @"$address" -p 53
+                  query_dns "$type" "$transport" "-$family" @"$address" -p "$DNS_PORT_SYSTEM"
                 done
               done
             done
+            echo "ECS bridge $v4,$v6 IPv4+IPv6 UDP+TCP A+AAAA=8/8 PASS"
           )
-          echo 'ECS bridge DNS IPv4+IPv6 UDP+TCP A+AAAA=8/8 PASS'
+          probe_bridge "$warp_network_id" "$WARP_GATEWAY_V4" "$WARP_GATEWAY_V6"
+          probe_bridge "$warp_8120_id" "$WARP_8120_GATEWAY_V4" "$WARP_8120_GATEWAY_V6"
           echo 'ecs_ready=true' >> "$GITHUB_OUTPUT"
           docker compose -f "$compose_file" ps
 
@@ -958,8 +983,8 @@ jobs:
           cmp -s /tmp/adguardvpn-cli.conf "$dir/adguardvpn-cli.conf"
           {
             adguardvpn-cli config set-mode socks
-            adguardvpn-cli config set-socks-port 14664
-            adguardvpn-cli config set-socks-username runner
+            adguardvpn-cli config set-socks-port 14665
+            adguardvpn-cli config set-socks-username "$SOCKS_USERNAME"
             adguardvpn-cli config set-socks-password "$SOCKS_PASSWORD"
             adguardvpn-cli config set-socks-host 0.0.0.0
             adguardvpn-cli config set-tun-routing-mode none
@@ -1027,11 +1052,6 @@ jobs:
           print(f"R0.2 generated={len(accounts)} active={active}")
           PY
 
-          SOCKS_PASSWORD="$(sudo cat "$ADGUARD_ACCOUNT_ROOT/config/proxy/socks.password")"
-          [[ "$SOCKS_PASSWORD" =~ ^[0-9a-f]{32}$ ]]
-          echo "::add-mask::$SOCKS_PASSWORD"
-          printf 'SOCKS_PASSWORD=%s\n' "$SOCKS_PASSWORD" >> "$GITHUB_ENV"
-
       - name: (R0) Test AdGuard VPN standalone (60s)
         id: adguardvpn-cli_test
         if: ${{ !cancelled() && steps.adguard_accounts.outcome == 'success' }}
@@ -1056,7 +1076,7 @@ jobs:
             --platform linux/amd64 \
             --network "$WARP_NETWORK_ID" \
             --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
-            --publish 127.0.0.1:14664:14664/tcp \
+            --publish 127.0.0.1:14665:14665/tcp \
             --mac-address ${{ env.MAC_CONTAINER }} \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
@@ -1070,14 +1090,14 @@ jobs:
             adguardvpn-cli --help-all
             adguardvpn-cli --version
           '
-          docker exec -i --env SOCKS_PASSWORD adguardvpn-cli /bin/sh -eu < "$ADGUARD_INIT"
+          docker exec -i --env SOCKS_USERNAME --env SOCKS_PASSWORD adguardvpn-cli /bin/sh -eu < "$ADGUARD_INIT"
           docker exec --detach adguardvpn-cli /bin/sh -euxc '
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
             '
           timeout --kill-after 3s 60s docker logs --follow --timestamps adguardvpn-cli || [[ $? == 124 ]]
           curl --disable --fail --silent --show-error \
-            --proxy socks5h://127.0.0.1:14664 --noproxy '' \
-            --proxy-user "runner:$SOCKS_PASSWORD" \
+            --proxy socks5h://127.0.0.1:14665 --noproxy '' \
+            --proxy-user "$SOCKS_USERNAME:$SOCKS_PASSWORD" \
             --connect-timeout 5 --max-time 20 \
             --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
             https://connectivity.cloudflareclient.com/cdn-cgi/trace
@@ -1208,7 +1228,7 @@ jobs:
             --platform linux/amd64 \
             --network "$WARP_NETWORK_ID" \
             --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
-            --publish 127.0.0.1:14664:14664/tcp \
+            --publish 127.0.0.1:14665:14665/tcp \
             --mac-address ${{ env.MAC_CONTAINER }} \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
@@ -1270,7 +1290,7 @@ jobs:
             local/adguardvpn-cli:release -euc 'exec sleep infinity'
           warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli-r1)"
           sudo nsenter -t "$warp_pid" -n -- ip link show dev CloudflareWARP >/dev/null
-          docker exec -i --env SOCKS_PASSWORD adguardvpn-cli-r1 /bin/sh -eu < "$ADGUARD_INIT"
+          docker exec -i --env SOCKS_USERNAME --env SOCKS_PASSWORD adguardvpn-cli-r1 /bin/sh -eu < "$ADGUARD_INIT"
           docker exec adguardvpn-cli-r1 /bin/sh -euc '
               adguardvpn-cli config set-protocol http2 >/dev/null
               adguardvpn-cli config set-bound-if-override CloudflareWARP
@@ -1292,16 +1312,16 @@ jobs:
           warp_logs=""
           docker exec warp-cli-r1 warp-cli --accept-tos status | grep -Fx 'Status update: Connected'
           # Check inside the shared netns. The published host port alone can reset connections.
-          if sudo nsenter -t "$warp_pid" -n -- ss -H -lntp 'sport = :14664' |
+          if sudo nsenter -t "$warp_pid" -n -- ss -H -lntp 'sport = :14665' |
             grep -F '"adguardvpn-cli"' >/dev/null; then
-            echo 'R1 AdGuard SOCKS listener ready on port 14664'
+            echo 'R1 AdGuard SOCKS listener ready on port 14665'
           else
             echo '::warning::R1 AdGuard SOCKS listener not observed after 60s. Running the trace to verify.'
           fi
           trace_rc=0
           trace="$(curl --disable --fail --silent --show-error --output /dev/null \
-            --proxy socks5h://127.0.0.1:14664 --noproxy '' \
-            --proxy-user "runner:$SOCKS_PASSWORD" \
+            --proxy socks5h://127.0.0.1:14665 --noproxy '' \
+            --proxy-user "$SOCKS_USERNAME:$SOCKS_PASSWORD" \
             --connect-timeout 5 --max-time 20 \
             --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
             https://connectivity.cloudflareclient.com/cdn-cgi/trace)" || trace_rc=$?
@@ -1324,7 +1344,7 @@ jobs:
           fi
           exit "$trace_rc"
 
-      - name: (R1.5 / P5-B) Run the deployment Compose with published images (QUIC, 3proxy 8119)
+      - name: (R1.5 / P5-B) AdGuard QUIC, authenticated SOCKS5 14665 and Host HTTP 8119
         id: warp-cli_and_adguardvpn-cli_compose_test
         if: ${{ !cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
         continue-on-error: true
@@ -1373,7 +1393,17 @@ jobs:
             timeout 195s sudo nsenter -t "$1" -n -- sh -ec '
               until ss -H -ltn "sport = :$1" | grep -q .; do sleep 1; done' sh "$2"
           }
-          wait_for_socks "$warp_pid" 14664
+          wait_for_socks "$warp_pid" 14665
+          [[ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$proxy_id")" == host ]]
+          [[ "$(docker port "$warp_id" 14665/tcp)" == 127.0.0.1:14665 ]]
+          # Only offer anonymous SOCKS. The fixed parent credentials must be required.
+          python3 - <<'PY'
+          import socket
+          with socket.create_connection(("127.0.0.1", 14665), timeout=5) as sock:
+              sock.sendall(bytes((5, 1, 0)))
+              if sock.recv(2, socket.MSG_WAITALL) != bytes((5, 255)):
+                  raise SystemExit("14665 did not reject anonymous SOCKS")
+          PY
           assert_warp_on() {
             timeout -k 1s 8s docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos status |
               grep -Fx 'Status update: Connected'
@@ -1391,11 +1421,12 @@ jobs:
           verify_http() {
             awk '/^warp=/ {print}
                  /http=[0-9][0-9][0-9] tls=/ {print; ok=($0 ~ /http=200 tls=0( |$)/)}
-                 END {exit !ok}'
+                 /3proxy chain/ && !/connect=200 / {bad_connect=1}
+                 END {exit !ok || bad_connect}'
           }
           probe_time() { date -u +%FT%T.%NZ; }
           count_proxy_queries() {
-            docker logs vpn-dnscrypt-ecs 2>&1 | awk -F '\t' -v ip="$proxy_ip" '
+            docker logs vpn-dnscrypt-ecs_dallas 2>&1 | awk -F '\t' -v ip="$DNS_LOOPBACK" '
               $2 == "host:" ip && ($3 == "message:connectivity.cloudflareclient.com" ||
               $3 == "message:connectivity.cloudflareclient.com.") && $5 == "return:PASS" && $6 == "cached:0" {n++}
               END {print n+0}'
@@ -1403,7 +1434,7 @@ jobs:
 
           verify_chain() {
             local phase="$1" started="$2" trace_rc proxy_rc host_start curl_start proxy_start before after
-            local running service proxy_ip parent_ip curl_rc=0
+            local running service parent_ip curl_rc=0
             echo "=== $phase WARP ON / QUIC ==="
             assert_warp_on
             running="$(compose ps --status running --services)"
@@ -1422,8 +1453,8 @@ jobs:
             trace_rc=0
             host_start="$(probe_time)"
             curl --disable --fail --silent --show-error \
-              --proxy socks5h://127.0.0.1:14664 --noproxy '' \
-              --proxy-user "runner:$SOCKS_PASSWORD" \
+              --proxy socks5h://127.0.0.1:14665 --noproxy '' \
+              --proxy-user "$SOCKS_USERNAME:$SOCKS_PASSWORD" \
               --connect-timeout 5 --max-time 20 \
               --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
               https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http || trace_rc=$?
@@ -1462,30 +1493,27 @@ jobs:
                   printf "R1.5 public TOTP stdin handoff=PASS\n"
                 '
               curl_start="$(probe_time)"
-              printf 'proxy-user = "runner:%s"\n' "$SOCKS_PASSWORD" |
+              printf 'proxy-user = "%s:%s"\n' "$SOCKS_USERNAME" "$SOCKS_PASSWORD" |
                 docker run --rm -i --network "$WARP_NETWORK" --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
                   --read-only --cap-drop ALL --security-opt no-new-privileges:true --entrypoint curl curlimages/curl:latest \
                   --disable --config - --fail --silent --show-error \
-                  --proxy socks5h://warp_cli:14664 --noproxy '' \
+                  --proxy socks5h://warp_cli:14665 --noproxy '' \
                   --connect-timeout 5 --max-time 20 \
                   --write-out "\n$phase curl container http=%{http_code} tls=%{ssl_verify_result}\n" \
                   https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http || curl_rc=$?
             fi
-            proxy_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$proxy_id")"
-            test -n "$proxy_ip"
             before="$(count_proxy_queries)"
             proxy_rc=0
             proxy_start="$(probe_time)"
             curl --disable --fail --silent --show-error \
-              --proxy socks5h://127.0.0.1:8119 --noproxy '' \
+              --proxy http://127.0.0.1:8119 --noproxy '' \
               --connect-timeout 5 --max-time 20 \
-              --write-out "\n$phase 3proxy chain http=%{http_code} tls=%{ssl_verify_result}\n" \
+              --write-out "\n$phase 3proxy chain connect=%{http_connect} http=%{http_code} tls=%{ssl_verify_result}\n" \
               https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http || proxy_rc=$?
             after="$(count_proxy_queries)"
-            printf '%s 3proxy ECS queries: %s -> %s\n' "$phase" "$before" "$after"
+            printf '%s 3proxy Dallas ECS queries: %s -> %s\n' "$phase" "$before" "$after"
             assert_warp_on
-            parent_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$warp_id")"
-            test -n "$parent_ip"
+            parent_ip="$DNS_LOOPBACK"
             if docker logs --since "$proxy_start" "$proxy_id" 2>&1 | awk -v parent="parent:$parent_ip" '
               /result:00000 / && /port:443 / && index($0, parent " hops:1") {hit=1}
               END {exit !hit}'; then
@@ -1495,7 +1523,7 @@ jobs:
               if (( proxy_rc == 0 )); then proxy_rc=1; fi
             fi
             if (( after <= before )); then
-              echo '::error::3proxy ECS query not observed'
+              echo '::error::3proxy Dallas ECS query not observed'
               if (( proxy_rc == 0 )); then proxy_rc=1; fi
             fi
             if (( trace_rc || curl_rc || proxy_rc )); then
@@ -1646,6 +1674,68 @@ jobs:
           printf 'R1.6-G3 compose exit=%s elapsed_s=%s\n' "$help_all_rc" "$((SECONDS - help_all_start))"
           exit "$help_all_rc"
 
+      - name: (R1.7) WARP tunnelonly, inner SOCKS5 14666 and Host HTTP 8120
+        id: warp_8120_compose
+        if: ${{ !cancelled() && steps.ecs_ready.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          umask 077
+          # Isolate registration, netns and volumes. Only copy the existing enrollment policy.
+          # A trace alone cannot establish the DNS or parent path. Keep public logs minimal.
+          root="$(mktemp -d "$RUNNER_TEMP/warp-8120.XXXXXXXX")"
+          compose() { docker compose -f "$root/compose.yml" "$@"; }
+          cleanup() {
+            local rc=$? down_rc=0
+            trap - EXIT
+            set +e
+            if (( rc != 0 )); then compose ps -a; fi
+            timeout -k 2s 30s docker compose -f "$root/compose.yml" down --volumes || down_rc=$?
+            sudo rm -rf -- "$root" || down_rc=$?
+            if (( rc == 0 )); then rc=$down_rc; fi
+            exit "$rc"
+          }
+          cp deploy/warp-8120/compose.yml "$root/compose.yml"
+          trap cleanup EXIT
+          mkdir "$root/config-8120"
+          sudo install -m 0400 "$RUNNER_TEMP/mdm.xml" "$root/config-8120/mdm.xml"
+          compose up -d
+          warp_id="$(compose ps -q warp_cli)"
+          inner_id="$(compose ps -q inner)"
+          proxy_id="$(compose ps -q proxy)"
+          [[ -n "$warp_id" && -n "$inner_id" && -n "$proxy_id" ]]
+          [[ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$proxy_id")" == host ]]
+          [[ "$(docker inspect -f '{{join .HostConfig.Dns " "}}' "$warp_id")" == "$WARP_8120_GATEWAY_V4 $WARP_8120_GATEWAY_V6" ]]
+          [[ "$(docker port "$warp_id" 14666/tcp)" == 127.0.0.1:14666 ]]
+          warp_pid="$(docker inspect -f '{{.State.Pid}}' "$warp_id")"
+          inner_pid="$(docker inspect -f '{{.State.Pid}}' "$inner_id")"
+          [[ "$warp_pid" =~ ^[1-9][0-9]*$ && "$inner_pid" =~ ^[1-9][0-9]*$ ]]
+          netns="$(sudo readlink "/proc/$warp_pid/ns/net")"
+          [[ "$netns" == "$(sudo readlink "/proc/$inner_pid/ns/net")" ]]
+          timeout 180s sudo nsenter -t "$warp_pid" -n -- sh -ec '
+            until ss -H -ltn "sport = :14666" | grep -q .; do sleep 1; done'
+          compose exec -T warp_cli warp-cli --accept-tos status | grep -Fx 'Status update: Connected'
+          sudo nsenter -t "$warp_pid" -n -- ip link show dev CloudflareWARP >/dev/null
+          since="$(date -u +%FT%T.%NZ)"
+          curl --disable --fail --silent --show-error --noproxy '' \
+            --proxy http://127.0.0.1:8120 --connect-timeout 10 --max-time 30 \
+            --write-out '\nconnect=%{http_connect} http=%{http_code} tls=%{ssl_verify_result}\n' \
+            https://www.cloudflare.com/cdn-cgi/trace |
+            awk '/^warp=(on|plus)$/ {warp=1}
+                 /^connect=200 http=200 tls=0$/ {ok=1}
+                 END {exit !(warp && ok)}'
+          docker logs --since "$since" vpn-dnscrypt-ecs 2>&1 | awk -F '\t' '
+            $2 == "host:127.0.0.1" && $3 ~ /^message:www[.]cloudflare[.]com[.]?$/ &&
+            $4 ~ /^type:(A|AAAA)$/ && $5 == "return:PASS" && $6 == "cached:0" {ok=1}
+            END {exit !ok}'
+          docker logs --since "$since" "$proxy_id" 2>&1 | awk '
+            /result:00000 / && /port:443 / && /parent:127[.]0[.]0[.]1 hops:1/ {ok=1}
+            END {exit !ok}'
+          docker logs --since "$since" "$inner_id" 2>&1 | awk -v peer="$WARP_8120_GATEWAY_V4" '
+            /result:00000 / && index($0, "client:" peer " ") && /port:443/ {ok=1}
+            END {exit !ok}'
+          echo '8120 ECS lookup, parent, inner SOCKS, WARP trace, CONNECT, HTTP and TLS=PASS'
+
       - name: (R2) Create integration containers
         id: warp-cli_and_adguardvpn-cli_create
         if: ${{ !cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
@@ -1660,7 +1750,7 @@ jobs:
             --platform linux/amd64 \
             --network "$WARP_NETWORK_ID" \
             --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
-            --publish 127.0.0.1:14664:14664/tcp \
+            --publish 127.0.0.1:14665:14665/tcp \
             --mac-address ${{ env.MAC_CONTAINER }} \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
@@ -1742,7 +1832,7 @@ jobs:
             adguard_active=1
             timeout --foreground -k 1s 180s docker logs --follow --timestamps adguardvpn-cli &
             adguard_logs=$!
-            docker exec -i --env SOCKS_PASSWORD adguardvpn-cli /bin/sh -eu < "$ADGUARD_INIT"
+            docker exec -i --env SOCKS_USERNAME --env SOCKS_PASSWORD adguardvpn-cli /bin/sh -eu < "$ADGUARD_INIT"
             timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli config set-protocol "$protocol"
             timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli config set-bound-if-override "$binding" || binding_rc=$?
             if (( binding_rc != 0 )); then
@@ -1767,8 +1857,8 @@ jobs:
               rc=0
               echo "$(date --utc --iso-8601=ns) AdGuard SOCKS5h trace (Runner) sample=$sample/$samples:"
               timeout -k 1s 13s curl --disable --silent --show-error \
-                --proxy socks5h://127.0.0.1:14664 --noproxy '' \
-                --proxy-user "runner:$SOCKS_PASSWORD" \
+                --proxy socks5h://127.0.0.1:14665 --noproxy '' \
+                --proxy-user "$SOCKS_USERNAME:$SOCKS_PASSWORD" \
                 --connect-timeout 3 --max-time 12 \
                 --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
                 https://connectivity.cloudflareclient.com/cdn-cgi/trace || rc=$?
@@ -2275,7 +2365,7 @@ jobs:
           warp_id="$(docker create \
             --name "$warp_name" --platform linux/amd64 --network "$network_id" \
             --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
-            --publish 127.0.0.1:14664:14664/tcp --mac-address "$MAC_CONTAINER" \
+            --publish 127.0.0.1:14665:14665/tcp --mac-address "$MAC_CONTAINER" \
             --cap-drop ALL --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun --cap-add NET_ADMIN --cap-add NET_RAW \
             --sysctl net.ipv6.conf.all.disable_ipv6=0 \
@@ -2335,7 +2425,7 @@ jobs:
               --volume "$ADGUARD_CONFIG:/tmp/adguardvpn-cli.conf:ro" \
               --entrypoint /bin/sh local/adguardvpn-cli:release -euc 'exec sleep infinity')"
             docker start "$adguard_id" >/dev/null
-            docker exec -i --env SOCKS_PASSWORD "$adguard_id" /bin/sh -eu < "$ADGUARD_INIT"
+            docker exec -i --env SOCKS_USERNAME --env SOCKS_PASSWORD "$adguard_id" /bin/sh -eu < "$ADGUARD_INIT"
             timeout -k 1s 10s docker exec "$adguard_id" adguardvpn-cli config set-protocol quic >/dev/null 2>&1
             config="$(timeout -k 1s 10s docker exec "$adguard_id" adguardvpn-cli config set-bound-if-override "$binding" 2>&1)"
             expected="Outbound interface override: ${binding:-not set}"
@@ -2379,7 +2469,7 @@ jobs:
               start="$(date +%s.%N)"
               rc=0
               result="$(timeout -k 1s 13s curl --disable --silent --show-error --output /dev/null \
-                --proxy socks5h://127.0.0.1:14664 --noproxy '' --proxy-user "runner:$SOCKS_PASSWORD" \
+                --proxy socks5h://127.0.0.1:14665 --noproxy '' --proxy-user "$SOCKS_USERNAME:$SOCKS_PASSWORD" \
                 --connect-timeout 3 --max-time 12 \
                 --write-out 'http=%{http_code} tls=%{ssl_verify_result} total=%{time_total}' \
                 https://connectivity.cloudflareclient.com/cdn-cgi/trace 2>/dev/null)" || rc=$?
@@ -2933,7 +3023,7 @@ jobs:
               --name adguard-gateway \
               --platform linux/amd64 \
               --network bridge \
-              --publish 127.0.0.1:14664:14664/tcp \
+              --publish 127.0.0.1:14665:14665/tcp \
               --mac-address ${{ env.MAC_CONTAINER }} \
               --cap-drop ALL \
               --security-opt no-new-privileges:true \
@@ -2965,7 +3055,7 @@ jobs:
               adguard_ns ip -6 route add unreachable default table 100
               adguard_ns ip -6 rule add priority 1000 oif warp0 lookup 100
             fi
-            docker exec -i --env SOCKS_PASSWORD adguard-gateway /bin/sh -eu < "$ADGUARD_INIT"
+            docker exec -i --env SOCKS_USERNAME --env SOCKS_PASSWORD adguard-gateway /bin/sh -eu < "$ADGUARD_INIT"
             timeout --foreground -k 1s 360s docker logs --follow --timestamps adguard-gateway &
             adguard_logs=$!
           }
@@ -3081,8 +3171,8 @@ jobs:
             # No direct curl through warp0: gateway counter changes during the window
             # must not be contaminated by a separate direct egress probe.
             timeout -k 1s 13s curl --disable --silent --show-error \
-              --proxy socks5h://127.0.0.1:14664 --noproxy '' \
-              --proxy-user "runner:$SOCKS_PASSWORD" \
+              --proxy socks5h://127.0.0.1:14665 --noproxy '' \
+              --proxy-user "$SOCKS_USERNAME:$SOCKS_PASSWORD" \
               --connect-timeout 3 --max-time 12 \
               --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
               https://connectivity.cloudflareclient.com/cdn-cgi/trace || rc=$?
@@ -3208,12 +3298,15 @@ jobs:
             sudo rm -rf -- "$ADGUARD_ACCOUNT_ROOT"
           fi
 
-      - name: (R0) Release the WARP bridge
+      - name: (R0) Release both VPN bridges
         if: ${{ always() }}
         timeout-minutes: 1
         run: |
           set -euo pipefail
-          if [[ -n "${WARP_NETWORK_ID:-}" ]]; then
-            timeout -k 1s 15s docker network rm "$WARP_NETWORK_ID" >/dev/null
-            echo 'R0 WARP bridge cleanup=PASS'
-          fi
+          rc=0
+          for network_id in "${WARP_8120_ID:-}" "${WARP_NETWORK_ID:-}"; do
+            if [[ -n "$network_id" ]]; then
+              timeout -k 1s 15s docker network rm "$network_id" >/dev/null || rc=$?
+            fi
+          done
+          exit "$rc"

@@ -1,6 +1,6 @@
 # WARP + AdGuard VPN + 3proxy ｜ Linux amd64 ｜ 单文件部署
 # 使用 Docker Compose v5.1.3（与 #185 一致）、BuildKit、rootful Docker、/dev/net/tun。
-# 外部 warp-cli_net 已有双栈网关和 DNSCrypt ECS。10.53.0.2 及固定 MAC 需空闲。
+# 外部 adguardvpn_net 已有双栈网关和 DNSCrypt ECS。10.53.0.2 及固定 MAC 需空闲。
 # 首次部署进入本文件所在目录，准备私密目录、空构建上下文和自己的 MDM 原件。
 #   umask 077
 #   mkdir -p config/warp .build
@@ -17,18 +17,22 @@
 # totp 字段存在时使用密码加动态码，否则只用密码。遇到额外邮箱验证立即停止。
 # 生成器按输入顺序逐个登录、核验、导出和注销。全部成功才发布 config/adguard。
 # CLI 沿用 #185 的用户名和密码参数，请在可信主机执行，避免采集进程参数。
-# 首次成功自动创建 config/proxy/socks.password。后续保留已有的 32 位小写十六进制密码。
+# 固定 user/password 只用于可信专用桥内的 SOCKS5。宿主机仅发布回环 14665。
 # 默认使用第一个账号。指定别名可用 ADGUARD_ACTIVE_ACCOUNT=home docker compose up -d
 # 生成器与 WARP 共用固定 MAC，不能同时运行。重新生成前先 docker compose down，
 # 将旧 config/adguard 整目录移到安全位置。勿将备份放入 .build。
 # 日常启动只用 docker compose up -d。不要把 setup 设为常驻 profile。
-# 下游 SOCKS5 为 127.0.0.1:8119。不要提交或公开 config、账号 JSON 和终端日志。
+# HTTP/CONNECT 入口 0.0.0.0:8119 仅放行 IPv4 回环及 RFC1918。不要提交或公开 config、账号 JSON 和终端日志。
 # Actions 与实体机使用同一文件。仅验收时设置 ADGUARD_DEBUG=on，日常默认关闭。
-# 验证 8119 链路可用 curl --proxy socks5h://127.0.0.1:8119 --noproxy "" https://connectivity.cloudflareclient.com/cdn-cgi/trace
+# 验证 8119 链路可用 curl --proxy http://127.0.0.1:8119 --noproxy "" https://connectivity.cloudflareclient.com/cdn-cgi/trace
 # 单独重启 WARP 会导致共享网络分离。需要重建时将三服务一并 down 再 up -d。
 name: warp-adguardvpn
 x-dns: &bridge_dns ["${WARP_GATEWAY_V4:-10.53.0.1}", "${WARP_GATEWAY_V6:-fd53::1}"]
 x-mac: &vpn_mac "${MAC_CONTAINER:-02:00:00:00:81:19}"
+
+x-socks:
+  username: &socks_user 'user'
+  password: &socks_pass 'password'
 
 services:
   # 一次性配置生成器。仅本服务派生含 Python 的镜像，日常服务直接使用发布镜像。
@@ -43,7 +47,7 @@ services:
     restart: "no"
     devices: ["/dev/net/tun:/dev/net/tun"]
     networks:
-      warp_net:
+      adguardvpn_net:
         mac_address: *vpn_mac
     dns: *bridge_dns
     cap_drop: [ALL]
@@ -65,7 +69,7 @@ services:
     command:
       # 调度进程从标准输入读取一次 JSON。登录子进程只收到本账号的字段。
       - |
-        import base64, fcntl, json, os, re, secrets, shutil, stat, subprocess, sys, tempfile
+        import base64, fcntl, json, os, re, shutil, stat, subprocess, sys, tempfile
         from pathlib import Path
 
         os.umask(0o077)
@@ -113,17 +117,6 @@ services:
                         raise SystemExit(f"Invalid TOTP seed for {alias}") from None
                     account["totp"] = seed
 
-            proxy = root / "proxy"
-            proxy.mkdir(mode=0o700, exist_ok=True)
-            if proxy.is_symlink() or not proxy.is_dir():
-                stop("Invalid proxy directory")
-            password_file = proxy / "socks.password"
-            if os.path.lexists(password_file):
-                st = password_file.lstat()
-                if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o077
-                        or not re.fullmatch(rb"[0-9a-f]{32}\n?", password_file.read_bytes())):
-                    stop("Expected a private, root-owned 32-character lowercase hex SOCKS password file")
-
             stage = Path(tempfile.mkdtemp(prefix=".accounts-", dir=root))
             profile = Path("/root/.local/share/adguardvpn-cli")
             try:
@@ -147,10 +140,6 @@ services:
                             or stat.S_IMODE(check.st_mode) != 0o600 or stat.S_IMODE(dest.stat().st_mode) != 0o700):
                         stop("Unexpected output permissions")
                 (stage / "_active").symlink_to(active, target_is_directory=True)
-                if not os.path.lexists(password_file):
-                    with password_file.open("xb") as out:
-                        out.write(secrets.token_hex(16).encode())
-                    password_file.chmod(0o400)
                 if os.path.lexists(published):
                     stop("Output directory appeared. Refusing to overwrite.")
                 stage.rename(published)
@@ -410,14 +399,14 @@ services:
     image: grinch27/cloudflare-warp:latest
     platform: linux/amd64
     pull_policy: always
-    restart: "no"
+    restart: unless-stopped
     dns: *bridge_dns
     networks:
-      warp_net:
+      adguardvpn_net:
         mac_address: *vpn_mac
         ipv4_address: &warp_ip 10.53.0.2
     ports:
-      - "127.0.0.1:14664:14664/tcp"
+      - "127.0.0.1:14665:14665/tcp"
     privileged: false
     cap_drop:
       - ALL
@@ -481,7 +470,7 @@ services:
     pull_policy: always
     depends_on:
       - warp_cli
-    restart: "no"
+    restart: unless-stopped
     # Use the DNS settings of the shared WARP network namespace.
     network_mode: service:warp_cli
     privileged: false
@@ -502,11 +491,13 @@ services:
         source: warp_start
         target: /run/warp-start
         read_only: true
-    secrets: [socks_password]
     environment:
       ADGUARD_LOCATION: Dallas
       ADGUARD_DEBUG: "${ADGUARD_DEBUG:-off}"
       EXPECTED_MAC: *vpn_mac
+      SOCKS_HOST: *warp_ip
+      SOCKS_USER: *socks_user
+      SOCKS_PASS: *socks_pass
     stdin_open: false
     tty: false
     entrypoint: []
@@ -519,11 +510,9 @@ services:
         timeout 165 sh -ec 'until test -f "$$1"; do sleep 1; done' sh "$$ready"
         test "$$(cat /sys/class/net/eth0/address)" = "$$EXPECTED_MAC"
         echo "shared network MAC=PASS"
-        SOCKS_PASSWORD="$$(cat /run/secrets/socks_password)"
 
         # 只修改容器内副本，设置运行参数前检查复制结果。
         umask 077
-        : "$${SOCKS_PASSWORD:?Missing deployment SOCKS password}"
         dir=/root/.local/share/adguardvpn-cli
         mkdir -p "$$dir"
         test -s /tmp/adguardvpn-cli.conf
@@ -532,13 +521,13 @@ services:
         cmp -s /tmp/adguardvpn-cli.conf "$$dir/adguardvpn-cli.conf"
         echo "AdGuard read-only file copied equality=PASS"
 
-        # SOCKS5 认证与 VPN 账号分开，禁止输出凭据。
+        # 先设置认证，再监听共享网栈的指定桥地址。保留 QUIC 出口绑定。
         {
           adguardvpn-cli config set-mode socks
-          adguardvpn-cli config set-socks-port 14664
-          adguardvpn-cli config set-socks-username runner
-          adguardvpn-cli config set-socks-password "$$SOCKS_PASSWORD"
-          adguardvpn-cli config set-socks-host 0.0.0.0
+          adguardvpn-cli config set-socks-port 14665
+          adguardvpn-cli config set-socks-username "$$SOCKS_USER"
+          adguardvpn-cli config set-socks-password "$$SOCKS_PASS"
+          adguardvpn-cli config set-socks-host "$$SOCKS_HOST"
 
           # 网络及 DNS
           adguardvpn-cli config set-tun-routing-mode none
@@ -559,62 +548,63 @@ services:
         if [ "$$ADGUARD_DEBUG" = on ]; then set -- --verbose; fi
         exec adguardvpn-cli connect --location "$$ADGUARD_LOCATION" --no-fork "$$@"
 
-  # ========== Group 3 / 3proxy · ECS 解析及 SOCKS5 转发 ==========
+  # 入口仍按客户端来源 IP 放行，父代理认证由 3proxy 完成。
   proxy:
-    depends_on: [adguardvpn_cli]
-    pull_policy: always
-    networks: [warp_net]
-    dns: *bridge_dns
-    image: 3proxy/3proxy:busybox
+    container_name: 3proxy_adguardvpn_cli_8119
     platform: linux/amd64
-    restart: "no"
+    pull_policy: always
+    image: 3proxy/3proxy:busybox
+    restart: unless-stopped
+    network_mode: host
+    depends_on: [adguardvpn_cli]
+    environment:
+      SOCKS_USER: *socks_user
+      SOCKS_PASS: *socks_pass
+    dns:
+      - "127.0.0.154"
+      - "::ffff:127.0.0.154"
     privileged: false
-    read_only: true
-    cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: "local"
+      options:
+        max-size: "256k"
+        max-file: "2"
     stdin_open: false
     tty: false
-    ports:
-      - "127.0.0.1:8119:8119/tcp"
-    tmpfs:
-      - /etc/3proxy:mode=0700
-    secrets: [socks_password]
-    environment:
-      ECS_DNS_IP: "${WARP_GATEWAY_V4:-10.53.0.1}"
-      ADGUARD_PROXY_IP: *warp_ip
+    read_only: true
+    tmpfs: ["/etc/3proxy:mode=0700"]
     entrypoint: []
     command:
       - /bin/sh
       - -euc
       - |
-        # SOCKS 密码为 32 位小写十六进制，仅在文件中传递。
-        SOCKS_PASSWORD="$$(cat /run/secrets/socks_password)"
-        case "$${SOCKS_PASSWORD}" in
-          ''|*[!0123456789abcdef]*) echo 'Invalid SOCKS password format' >&2; exit 1 ;;
-        esac
-        test "$${#SOCKS_PASSWORD}" -eq 32
         umask 077
-        cat > /etc/3proxy/3proxy.cfg <<EOF_3PROXY
+        cat > /etc/3proxy/3proxy.cfg <<EOF
         log
         logformat "G%t result:%E client:%C requested:%Q port:%q parent:%R hops:%h"
-        nserver $${ECS_DNS_IP}:53
+        nserver 127.0.0.154:53
+        nscache 65536
+        nscache6 65536
         auth iponly
-        allow * 127.0.0.1,$${ECS_DNS_IP} * * CONNECT
-        parent 1000 socks5 $${ADGUARD_PROXY_IP} 14664 runner "$${SOCKS_PASSWORD}"
+        allow * 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+        parent 1000 socks5 127.0.0.1 14665 $$SOCKS_USER $$SOCKS_PASS
         deny *
-        socks -4 -p8119 -i0.0.0.0
-        EOF_3PROXY
+        maxconn 256
+        backlog 128
+        proxy -46 -p8119 -i0.0.0.0
+        EOF
         exec /bin/3proxy /etc/3proxy/3proxy.cfg
 
 networks:
-  warp_net:
-    name: "${WARP_NETWORK:-warp-cli_net}"
+  adguardvpn_net:
+    name: "${WARP_NETWORK:-adguardvpn_net}"
     external: true
 volumes:
   warp_start: {}
 secrets:
-  socks_password:
-    file: ./config/proxy/socks.password
   warp_mdm:
     file: ./config/warp/mdm.xml
