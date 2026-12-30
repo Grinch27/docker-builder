@@ -18,17 +18,18 @@ def run_router():
     compose = ["docker", "compose", "-f", "deploy/warp-adguardvpn/compose.yml"]
     service = json.loads(subprocess.check_output(compose + ["config", "--format", "json"]))["services"]["3proxy_18120"]
     assert service["network_mode"] == "host" and not service.get("depends_on")
+    assert service["platform"] == "linux/amd64" and service["pull_policy"] == "never"
     assert service["container_name"] == "3proxy_18120"
     cmd = service["command"]
     rules = [line.split() for line in cmd[-1].splitlines() if line.startswith(("auth ", "allow ", "parent ", "deny "))]
-    sources = "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    sources = "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,10.53.0.0/24,10.54.0.0/24,fd53::/64,fd54::/64"
     assert rules == [["auth", "iponly"], ["allow", "*", sources, rules[1][3]],
                      ["parent", "1000", "http", "127.0.0.1", "8119"],
                      ["allow", "*", sources], ["parent", "1000", "http", "127.0.0.1", "8120"], ["deny", "*"]]
     assert sorted(rules[1][3].split(",")) == sorted(EXACT + SUFFIXES + ["*." + d for d in SUFFIXES])
     assert "fakeresolve" in cmd[-1].splitlines()
     opts = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges:true"]
-    router = subprocess.check_output(["docker", "run", "-d", "--network", "none", *opts,
+    router = subprocess.check_output(["docker", "run", "-d", "--pull", "never", "--network", "none", *opts,
                                       "--entrypoint", cmd[0],
                                       service["image"], *cmd[1:]], text=True).strip()
     try:

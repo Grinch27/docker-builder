@@ -81,12 +81,10 @@ jobs:
       SOCKS_PASSWORD: "password"
       MAC_CONTAINER: "02:00:00:00:81:19"
       # Keep 8119 and the existing R4 experiments on the original subnet.
-      WARP_NETWORK: adguardvpn_net
       WARP_SUBNET_V4: 10.53.0.0/24
       WARP_GATEWAY_V4: 10.53.0.1
       WARP_SUBNET_V6: fd53::/64
       WARP_GATEWAY_V6: fd53::1
-      WARP_8120_NETWORK: warp_net
       WARP_8120_SUBNET_V4: 10.54.0.0/24
       WARP_8120_GATEWAY_V4: 10.54.0.1
       WARP_8120_SUBNET_V6: fd54::/64
@@ -181,7 +179,7 @@ jobs:
           # Test each service in Compose once. Do not run a second stack on the same ports.
           echo "config_dir=$config_dir" >> "$GITHUB_ENV"
           # Record each ID immediately so cleanup only removes our own bridges.
-          for network in "$WARP_NETWORK" "$WARP_8120_NETWORK"; do
+          for network in "adguardvpn_net" "warp_net"; do
             if docker network inspect "$network" >/dev/null 2>&1; then
               echo "::error::Network $network already exists. Existing resources left untouched."
               exit 1
@@ -189,11 +187,11 @@ jobs:
           done
           warp_network_id="$(docker network create --driver bridge --ipv6 \
             --subnet "$WARP_SUBNET_V4" --gateway "$WARP_GATEWAY_V4" \
-            --subnet "$WARP_SUBNET_V6" --gateway "$WARP_GATEWAY_V6" "$WARP_NETWORK")"
+            --subnet "$WARP_SUBNET_V6" --gateway "$WARP_GATEWAY_V6" "adguardvpn_net")"
           printf 'WARP_NETWORK_ID=%s\n' "$warp_network_id" >> "$GITHUB_ENV"
           warp_8120_id="$(docker network create --driver bridge --ipv6 \
             --subnet "$WARP_8120_SUBNET_V4" --gateway "$WARP_8120_GATEWAY_V4" \
-            --subnet "$WARP_8120_SUBNET_V6" --gateway "$WARP_8120_GATEWAY_V6" "$WARP_8120_NETWORK")"
+            --subnet "$WARP_8120_SUBNET_V6" --gateway "$WARP_8120_GATEWAY_V6" "warp_net")"
           printf 'WARP_8120_ID=%s\n' "$warp_8120_id" >> "$GITHUB_ENV"
           docker network create --driver bridge dnscrypt-client-test
           PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts" python3 - "$config_dir" <<'PY'
@@ -807,13 +805,12 @@ jobs:
             warp_client:
               <<: *client
               dns: ["${WARP_GATEWAY_V4}", "${WARP_GATEWAY_V6}"]
-              networks: [warp_net]
+              networks: [adguardvpn_net]
           networks:
             client:
               external: true
               name: dnscrypt-client-test
-            warp_net:
-              name: "${WARP_NETWORK}"
+            adguardvpn_net:
               external: true
           COMPOSE
           docker compose -f "$config_dir/client-compose.yml" run --rm --no-deps -e DNS_TEST_DOMAIN client \
@@ -864,6 +861,8 @@ jobs:
         timeout-minutes: 3
         run: |
           set -euo pipefail
+          # Provision the disposable runner once. All four Compose proxies use pull_policy never.
+          docker pull --platform linux/amd64 3proxy/3proxy:busybox
           python3 -I .github/scripts/router-18120-isolated.py
 
       - name: (R0) Build AdGuard VPN CLI image
@@ -897,7 +896,7 @@ jobs:
             --tag local/adguardvpn-cli:release \
             application/adguardvpn-cli
 
-      - name: (R0) Build the deployment Compose PTY generator
+      - name: (R0) Pull the published AdGuard release-python generator
         id: adguard_generator
         if: ${{ !cancelled() && steps.adguardvpn-cli_build.outcome == 'success' }}
         timeout-minutes: 10
@@ -908,7 +907,7 @@ jobs:
           root="$(mktemp -d "$RUNNER_TEMP/adguard-accounts.XXXXXXXX")"
           echo "ADGUARD_ACCOUNT_ROOT=$root" >> "$GITHUB_ENV"
           cp deploy/warp-adguardvpn/compose.yml "$root/compose.yml"
-          docker compose -f "$root/compose.yml" --profile setup build --pull adguardvpn_setup
+          docker pull --platform linux/amd64 grinch27/adguardvpn-cli:release-python
 
           # Run in each consumer against a private copy. Keep the account file immutable.
           cat > "$root/load.sh" <<'LOAD'
@@ -986,7 +985,10 @@ jobs:
                                              "warp_14666", "3proxy_14666", "3proxy_8120", "3proxy_18120"}
           assert all(service['container_name'] == key for key, service in model["services"].items())
           assert all(m["type"] != "bind" for service in model["services"].values() for m in service.get("volumes", []))
-          assert model["secrets"]["warp_mdm"]["environment"] == "WARP_MDM_XML"
+          assert model["services"]["adguardvpn_setup"]["image"] == "grinch27/adguardvpn-cli:release-python"
+          assert not model.get("secrets")
+          for name in ("warp_14665", "warp_14666"):
+              assert "EOF_MDM" in model["services"][name]["command"][-1]
           volume = model["volumes"]["accounts"]["name"]
           config = root / "adguardvpn-cli.conf"
           with config.open("xb") as output:
@@ -996,7 +998,7 @@ jobs:
                              stdout=output, check=True)
           # Consumers drop all capabilities and run as UID 0. Keep the copy root-only.
           subprocess.run(["sudo", "chown", "0:0", str(config)], check=True)
-          print("Single Compose: no host binds, account volume and WARP secret=PASS")
+          print("Single Compose: no host binds, account volume and inline WARP MDM=PASS")
           if not config.is_file() or not config.stat().st_size:
               raise SystemExit("Missing generated account config")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
@@ -1444,7 +1446,9 @@ jobs:
         if: ${{ !cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
         timeout-minutes: 12
         env:
-          ADGUARD_DEBUG: "on"
+          APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
+          APP_WARP_CLI_CLIENT_ID: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
+          APP_WARP_CLI_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           test -n "${SOCKS_PASSWORD:?Missing job-local SOCKS password}"
@@ -1473,9 +1477,10 @@ jobs:
           test "$ADGUARD_CONFIG" = "$deploy_dir/adguardvpn-cli.conf"
           config_before="$(sudo sha256sum -- "$ADGUARD_CONFIG")"
           set +x
-          mdm="$(sudo cat "$RUNNER_TEMP/mdm.xml")"
-          WARP_MDM_XML="$mdm"$'\n' docker compose -f "$compose_file" up -d
-          unset mdm
+          # R1.5 requires H3 trace evidence. Only this disposable runner copy enables verbose output.
+          sed -i -e 's/set-debug-logging off$/set-debug-logging on/' \
+            -e 's/connect --location Dallas --no-fork$/connect --location Dallas --no-fork --verbose/' "$compose_file"
+          docker compose -f "$compose_file" up -d
           [[ "$(compose ps --status running --services | wc -l)" == 7 ]]
           echo 'Single Compose: 8119 + 8120 + 18120 running together=PASS'
           warp_id="$(compose ps -q warp_14665)"
@@ -1592,7 +1597,7 @@ jobs:
                 '
               curl_start="$(probe_time)"
               printf 'proxy-user = "%s:%s"\n' "$SOCKS_USERNAME" "$SOCKS_PASSWORD" |
-                docker run --rm -i --network "$WARP_NETWORK" --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
+                docker run --rm -i --network "adguardvpn_net" --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
                   --read-only --cap-drop ALL --security-opt no-new-privileges:true --entrypoint curl curlimages/curl:latest \
                   --disable --config - --fail --silent --show-error \
                   --proxy socks5h://warp_14665:14665 --noproxy '' \
@@ -1785,6 +1790,10 @@ jobs:
         id: warp_8120_compose
         if: ${{ !cancelled() && steps.ecs_ready.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
         timeout-minutes: 8
+        env:
+          APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
+          APP_WARP_CLI_CLIENT_ID: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
+          APP_WARP_CLI_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           umask 077
@@ -1806,9 +1815,7 @@ jobs:
           trap cleanup EXIT
           if [[ -z "$(compose ps -q warp_14666)" ]]; then
             set +x
-            mdm="$(sudo cat "$RUNNER_TEMP/mdm.xml")"
-            WARP_MDM_XML="$mdm"$'\n' docker compose -f "$root/compose.yml" up -d warp_14666 3proxy_14666 3proxy_8120
-            unset mdm
+            docker compose -f "$root/compose.yml" up -d warp_14666 3proxy_14666 3proxy_8120
           fi
           warp_id="$(compose ps -q warp_14666)"
           inner_id="$(compose ps -q 3proxy_14666)"
@@ -2065,7 +2072,7 @@ jobs:
           # Verify: fixed DNS targets, HTTPS/TLS, tunnel/outer packet metadata, PMTUD, recovery.
           # Keep R4-B1, AdGuard, DNSCrypt, host routing, MTU and Monitor unchanged.
           # Public log: omit public IP response bodies, MDM, raw sockets and packet metadata.
-          network="$WARP_NETWORK"
+          network="adguardvpn_net"
           name=warp-cli-n6
           network_id="${WARP_NETWORK_ID:?Missing R0 WARP bridge}"
           container_id=''
@@ -2476,7 +2483,7 @@ jobs:
           # Verify: config, business HTTP/TLS, H3 tunnel logs, owned UDP tuple and interface.
           # Limits: correlated metadata is not a direct fd-to-H3 mapping; ambiguous => PARTIAL.
           # Public logs: never emit credentials, response bodies, raw sockets or packet metadata.
-          network="$WARP_NETWORK"
+          network="adguardvpn_net"
           warp_name=warp-cli-b1
           adguard_name=adguardvpn-cli-b1
           network_id="${WARP_NETWORK_ID:?Missing R0 WARP bridge}"

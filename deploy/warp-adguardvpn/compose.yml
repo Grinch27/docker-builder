@@ -2,33 +2,37 @@
 # 单文件部署。已有双栈外部桥 adguardvpn_net (10.53.0.1/24, fd53::1/64) 和 warp_net (10.54.0.1/24, fd54::1/64)。
 # 两桥各自的 .2 和下方 MAC 需空闲。六实例 DNSCrypt 独立运行，主 ECS 监听两个网关及 127.0.0.153:53，
 # Dallas 监听 127.0.0.154:53。网关须能直达。HTTP 8119/8120/18120 放行回环和 RFC1918，仅在可信网络使用。
-# 首次部署（Bash）。生成器使用内联 Dockerfile，只执行 FROM 和 RUN，不复制构建目录文件。
-#   docker compose -f compose.yml --profile setup build --pull adguardvpn_setup
+# 四个 3proxy 和一次性生成器只使用本地镜像。已有镜像时可跳过对应拉取步骤。
+#   docker pull --platform linux/amd64 3proxy/3proxy:busybox
+# 以下两步仅用于首次生成账号。请在本文件所在目录执行，生成器退出后再启动 WARP A。
+#   docker pull --platform linux/amd64 grinch27/adguardvpn-cli:release-python
 #   ( set +x; read -rsp 'Accounts JSON: ' accounts && printf '%s' "$accounts" | docker compose -f compose.yml run --rm -T --no-deps --name adguardvpn_setup adguardvpn_setup )
 # 在隐藏提示中粘贴一行 JSON，示例 {"office":{"username":"...","password":"...","totp":"..."}}。
 # 可添加多个账号，totp 为可选 Base32 密钥。沿用 CLI 登录参数，仅在可信主机执行。已初始化的卷不会覆盖。
-# 启动或重建时，在隐藏提示中粘贴单行 tunnelonly MDM XML，或从密码管理器提供 WARP_MDM_XML。
-#   ( set +x; read -rsp 'WARP MDM XML: ' WARP_MDM_XML && export WARP_MDM_XML && docker compose -f compose.yml up -d )
+# 两个 WARP 的 command 直接生成 tunnelonly MDM。首次启动或重建前提供以下环境变量。
+# 从密码管理器导入 APP_WARP_CLI_ORGANIZATION、APP_WARP_CLI_CLIENT_ID、APP_WARP_CLI_CLIENT_SECRET。
+# 容器配置会保存这些值。仅在可信主机使用，勿共享完整 docker inspect 或 compose config 输出。
+#   docker compose -f compose.yml up -d
 # 两个 WARP 设备使用同一注册策略，注册状态各自独立。默认用首个账号，其他账号可预先 export ADGUARD_ACTIVE_ACCOUNT=office。
 # 仅 Docker 管理的卷保存账号配置和注册状态。请保护 Docker 管理权限和卷备份。不要将真实凭据写入 YAML。
 # 日常停止和启动用 docker compose stop / start。重建用 down 后重新 up，不要 down -v。旧部署须先停机并保留原配置。
 # 固定 user/password 仅用于 8119 内部 SOCKS5。14665、14666 在宿主机仅发布到回环。无常驻探测。
 #   curl --fail --noproxy "" --proxy http://127.0.0.1:8119 https://connectivity.cloudflareclient.com/cdn-cgi/trace
 #   curl --fail --noproxy "" --proxy http://127.0.0.1:8120 https://www.cloudflare.com/cdn-cgi/trace
+# 18120 名单域名走 8119，其余域名和 IP 走 8120。
+#   curl --fail --noproxy "" --proxy http://127.0.0.1:18120 https://js.stripe.com/v3/ -o /dev/null
+#   curl --fail --noproxy "" --proxy http://127.0.0.1:18120 https://speed.cloudflare.com/cdn-cgi/trace
 # 使用 up -d 整组启动。按服务启动入口时需同时指定对应上游。
 name: warp-adguardvpn
 x-mac: &vpn_mac "${MAC_CONTAINER:-02:00:00:00:81:19}"
 
 services:
-  # 一次性配置生成器。仅本服务派生含 Python 的镜像，日常服务直接使用发布镜像。
+  # 一次性配置生成器。仅本服务使用含 Python 的派生镜像，日常服务直接使用发布镜像。
   adguardvpn_setup:
     container_name: adguardvpn_setup
     profiles: [setup]
-    build:
-      context: .
-      dockerfile_inline: |
-        FROM grinch27/adguardvpn-cli:release
-        RUN apk add --no-cache python3
+    image: grinch27/adguardvpn-cli:release-python
+    pull_policy: never
     platform: linux/amd64
     restart: "no"
     devices: ["/dev/net/tun:/dev/net/tun"]
@@ -48,335 +52,6 @@ services:
       - /tmp:mode=1777
     volumes:
       - accounts:/out
-    entrypoint: [python3, -I, -u, -c]
-    command:
-      # 调度进程从标准输入读取一次 JSON。登录子进程只收到本账号的字段。
-      - |
-        import base64, fcntl, json, os, re, shutil, stat, subprocess, sys, tempfile
-        from pathlib import Path
-
-        os.umask(0o077)
-        root = Path("/out")
-        published = root / "adguard"
-        def stop(reason):
-            raise SystemExit(reason)
-
-        def unique(pairs):
-            obj = dict(pairs)
-            if len(obj) != len(pairs):
-                stop("Duplicate alias or field")
-            return obj
-
-        def generate():
-            lock = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if os.path.lexists(published):
-                stop("Account volume already initialized. Refusing to overwrite.")
-            try:
-                accounts = json.load(sys.stdin, object_pairs_hook=unique)
-            except (ValueError, RecursionError):
-                stop("Invalid accounts JSON")
-            if not isinstance(accounts, dict) or not accounts:
-                stop("Expected a non-empty account object")
-            active = next(iter(accounts))
-            for alias, account in accounts.items():
-                if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,47}", alias):
-                    raise SystemExit("Invalid account alias")
-                if not isinstance(account, dict) or set(account) not in (
-                        {"username", "password"}, {"username", "password", "totp"}):
-                    raise SystemExit(f"Invalid fields for {alias}")
-                if any(not isinstance(v, str) or not v.strip() or "\0" in v for v in account.values()):
-                    raise SystemExit(f"Empty or invalid field for {alias}")
-                if "totp" in account:
-                    seed = "".join(account["totp"].split()).upper()
-                    try:
-                        if not re.fullmatch(r"[A-Z2-7]+=*", seed):
-                            raise ValueError
-                        if "=" not in seed:
-                            seed += "=" * (-len(seed) % 8)
-                        if base64.b32encode(base64.b32decode(seed)).decode() != seed:
-                            raise ValueError
-                    except ValueError:
-                        raise SystemExit(f"Invalid TOTP seed for {alias}") from None
-                    account["totp"] = seed
-
-            stage = Path(tempfile.mkdtemp(prefix=".accounts-", dir=root))
-            profile = Path("/root/.local/share/adguardvpn-cli")
-            try:
-                for alias, account in accounts.items():
-                    dest = stage / alias
-                    dest.mkdir(mode=0o700)
-                    print(f"Generating account {alias}")
-                    # A fresh CLI profile and Python process per account. No credentials in argv of the worker.
-                    if profile.exists():
-                        shutil.rmtree(profile)
-                    try:
-                        result = subprocess.run(
-                            [sys.executable, "-I", "-u", "-c", sys.argv[1], str(dest)],
-                            input=json.dumps(account).encode(), timeout=180)
-                    except subprocess.TimeoutExpired:
-                        stop("Account login timed out. No batch published.")
-                    if result.returncode:
-                        stop(f"Account {alias} failed. No batch published.")
-                    check = (dest / "adguardvpn-cli.conf").lstat()
-                    if (not stat.S_ISREG(check.st_mode) or check.st_uid != 0 or not check.st_size
-                            or stat.S_IMODE(check.st_mode) != 0o600 or stat.S_IMODE(dest.stat().st_mode) != 0o700):
-                        stop("Unexpected output permissions")
-                (stage / "_active").mkdir(mode=0o700)
-                os.link(stage / active / "adguardvpn-cli.conf", stage / "_active" / "adguardvpn-cli.conf")
-                if os.path.lexists(published):
-                    stop("Output directory appeared. Refusing to overwrite.")
-                stage.rename(published)
-                print(f"Generated {len(accounts)} account(s), default={active}")
-            finally:
-                if stage.exists():
-                    shutil.rmtree(stage)
-
-        try:
-            generate()
-        except Exception as exc:
-            stop("Generator error: " + type(exc).__name__)
-      # 独立 PTY 登录程序，沿用 #185 的提示识别、单次提交、license 核对和注销流程。
-      - |
-        import base64, errno, hmac, json, os, pty, re, select
-        import signal, subprocess, sys, termios, time
-        from pathlib import Path
-
-        os.umask(0o077)
-        sys.excepthook = lambda t, v, tb: print("Login worker error: " + t.__name__, file=sys.stderr)
-        target = Path(sys.argv[1]) / "adguardvpn-cli.conf"
-        if target.exists():
-            raise SystemExit("Account output already exists")
-
-        account = json.load(sys.stdin)
-        user = account["username"].encode()
-        password = account["password"].encode()
-        key = base64.b32decode(account["totp"]) if "totp" in account else None
-
-        cli = "adguardvpn-cli"
-        source = Path("/root/.local/share/adguardvpn-cli/adguardvpn-cli.conf")
-        for setting, value in [("set-mode", "socks"), ("set-telemetry", "off"),
-                               ("set-crash-reporting", "off"), ("set-show-hints", "off")]:
-            operation = subprocess.run([cli, "config", setting, value], stdin=subprocess.DEVNULL,
-                                       capture_output=True, timeout=10)
-            if operation.returncode or b"cannot encrypt config file" in (operation.stdout + operation.stderr).lower():
-                raise SystemExit("Config initialization failed. Check the CLI and network MAC.")
-
-        # Initialization can create an unauthenticated config. Compare privately before
-        # running license, which can itself touch the file. Never log either payload.
-        def config_bytes():
-            return source.read_bytes() if source.is_file() else b""
-
-        def check_license(timeout):
-            try:
-                result = subprocess.run([cli, "license"], stdin=subprocess.DEVNULL,
-                                        capture_output=True, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                return "timeout", False
-            except OSError:
-                return "unavailable", False
-            data = re.sub(rb"\x1b\[[0-9;]*m", b"", (result.stdout + b"\n" + result.stderr).lower())
-            identities = re.findall(rb"[^\s<>()\[\],:]+@[a-z0-9.-]+", data)
-            return result.returncode, result.returncode == 0 and user.lower() in identities
-
-        # Output labels only. An exit code alone cannot distinguish MFA from email.
-        email_prompt = re.compile(rb"unusual login|sent to (?:your )?(?:e-?mail|inbox)|e-?mail verification|check your e-?mail")
-        browser_prompt = re.compile(rb"open link in browser|speed up check")
-        bad_code = re.compile(rb"(?:incorrect|invalid|expired|wrong)\s+(?:(?:mfa|2fa|totp|verification)\s+)?(?:code|otp)")
-        responses = (
-            ("email", email_prompt),
-            ("browser", browser_prompt),
-            ("code_rejected", bad_code),
-            ("code_rejected", re.compile(rb"(?:2fa|mfa|totp|verification) code (?:is )?(?:invalid|incorrect|expired|wrong)|invalid totp")),
-            ("rate_limit", re.compile(rb"too many (?:requests|attempts)|rate limit|try again later")),
-            ("account", re.compile(rb"account (?:is )?(?:locked|blocked|disabled|suspended)|user (?:is )?not registered|invalid credentials|(?:invalid|incorrect|wrong) (?:username|password)")),
-            ("network", re.compile(rb"timed out|timeout|cannot resolve|could not resolve|connection (?:refused|reset|failed)|network (?:error|is unreachable)|tls handshake|certificate verify")),
-            ("config", re.compile(rb"cannot (?:encrypt|decrypt) config file")),
-            ("login_success", re.compile(rb"successfully logged in|logged in successfully")),
-            ("request_failed", re.compile(rb"request failed|unknown error")),
-        )
-
-        def classify(data):
-            return next((label for label, pattern in responses if pattern.search(data)),
-                        "unknown" if data.strip() else "empty")
-
-        before_login = config_bytes()
-        # Keep the tested terminal geometry and never log PTY content.
-        pid, fd = pty.fork()
-        if pid == 0:
-            try:
-                termios.tcsetwinsize(0, (40, 160))
-                os.environ["TERM"] = "xterm"
-                os.execlp(cli, cli, "login", "--username", user, "--password", password)
-            except (OSError, termios.error):
-                os._exit(127)
-
-        started = time.monotonic()
-        deadline = started + 90
-        tail = b""
-        sent = matched = received = ansi = cursor = echo_off = False
-        category = "none"
-        candidate = b""
-        stable_since = started
-        status = None
-        eof = drained_data = False
-        clean = b""
-        exit_code = drain_until = stop_at = None
-        blocked = None
-        # Only submit on a recognized, stable input prompt. Redraws of the
-        # same prompt must not restart the timer or prevent a deadline check.
-        challenge = re.compile(
-            rb"^(?:(?:please\s+)?(?:enter|input|provide|type)\s+(?:(?:your|the|a)\s+)?)?"
-            rb"(?:(?:mfa|2fa|totp|authenticator(?: app)?|authentication|two[- ]factor|one[- ]time)"
-            rb"(?:\s+verification)?\s+|verification\s+)?(?:code|otp)(?:\s+required)?\s*[:?]\s*\Z"
-            rb"|^(?:2fa|mfa|totp)\s*:\s*\Z"
-            rb"|(?:^|\s)(?:2fa|mfa|totp|authenticator(?: app)?)\s+(?:verification\s+)?code(?:\s+required)?\s*[:?]?\s*\Z"
-            rb"|^(?:please\s+)?(?:enter|input|provide|type)\s+(?:(?:your|the)\s+)?(?:verification|authentication)\s+code\Z"
-        )
-        print(f"pty_created=yes totp_configured={key is not None}")
-        try:
-            while time.monotonic() < deadline:
-                if eof:
-                    time.sleep(0.05)
-                elif select.select([fd], [], [], 0.1)[0]:
-                    try:
-                        chunk = os.read(fd, 4096)
-                    except OSError as exc:
-                        if exc.errno != errno.EIO:
-                            raise
-                        chunk = b""
-                    eof = not chunk
-                    if chunk:
-                        received = True
-                        tail = (tail + chunk)[-16384:]
-                        ansi |= b"\x1b" in tail
-                        cursor |= b"\x1b[6n" in tail
-                        clean = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", tail).lower()
-                        drained_data |= pid is None
-                        if sent:
-                            # A terminal echo alone is not a CLI response.
-                            clean = clean.removeprefix(payload[:-1]).lstrip(b"\r\n")
-                            # No further input. Give an explicit failure a short window
-                            # to finish printing and return its own exit status.
-                            label = classify(clean)
-                            if label in ("email", "browser", "code_rejected") and blocked is None:
-                                blocked = label
-                                stop_at = time.monotonic() + 1
-                        else:
-                            if email_prompt.search(clean):
-                                category = "email"
-                                raise SystemExit("Email verification required. No config exported.")
-                            if browser_prompt.search(clean):
-                                category = "browser"
-                                raise SystemExit("Browser authorization required. No config exported.")
-                            line = re.split(rb"[\r\n]", clean.strip())[-1].strip()
-                            # CLI 1.9.4 can display this prompt before any code is submitted.
-                            # A split read may deliver the trailing colon in the next chunk.
-                            rejection = bad_code.search(clean)
-                            legacy = re.fullmatch(rb"incorrect 2fa code\s*:", line)
-                            partial = line == b"incorrect 2fa code"
-                            if rejection and not ((legacy or partial) and rejection.start() == len(clean.rstrip()) - len(line)):
-                                category = "pre_submit_error"
-                                raise SystemExit("Verification error. No further input sent.")
-                            current = line if legacy or (not partial and challenge.search(line)) else b""
-                            if current != candidate:
-                                candidate = current
-                                stable_since = time.monotonic()
-                            if candidate:
-                                if not matched:
-                                    print("prompt_matched=yes")
-                                matched = True
-                                category = "mfa" if re.search(rb"mfa|2fa|totp|authenticator|two[- ]factor", line) else "code"
-                            else:
-                                category = "unknown"
-
-                if pid is not None:
-                    done, status = os.waitpid(pid, os.WNOHANG)
-                    if done:
-                        pid = None
-                        exit_code = os.waitstatus_to_exitcode(status)
-                        print(f"login_exit={exit_code}")
-                        # The PTY can contain more than one read after the child exits.
-                        drain_until = time.monotonic() + 1
-                if pid is None:
-                    if eof or time.monotonic() >= drain_until:
-                        break
-                    continue
-                if stop_at is not None and time.monotonic() >= stop_at:
-                    raise SystemExit("Verification failed. No further input sent.")
-                if eof or sent:
-                    continue
-                try:
-                    echo_off |= not bool(termios.tcgetattr(fd)[3] & termios.ECHO)
-                except termios.error:
-                    pass  # A closing PTY may stop reporting terminal attributes.
-                now = time.monotonic()
-                if not candidate or now - started < 3 or now - stable_since < 0.25:
-                    continue
-                if key is None:
-                    raise SystemExit("Additional verification required for password account. No config exported.")
-                # Keep reading the terminal while waiting for a fresh 30-second window.
-                timestamp = time.time()
-                if timestamp % 30 > 26:
-                    continue
-                digest = hmac.digest(key, (int(timestamp) // 30).to_bytes(8, "big"), "sha1")
-                offset = digest[-1] & 15
-                number = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
-                payload = f"{number % 1000000:06d}\r".encode()
-                if os.write(fd, payload) != len(payload):
-                    raise SystemExit("Incomplete terminal write. No retry.")
-                sent = True
-                tail = clean = b""  # Classify only new output after submission.
-                print("totp_submitted=yes enter_submitted=yes")
-            else:
-                stage = "after_submission" if sent else "before_submission" if matched else "before_prompt"
-                raise SystemExit(f"Login timed out. timeout_stage={stage}")
-            if exit_code != 0 or blocked or not eof:
-                raise SystemExit("Login failed or PTY output incomplete. No config exported.")
-        finally:
-            try:
-                rows, cols = termios.tcgetwinsize(fd)
-            except (OSError, termios.error):
-                rows, cols = 0, 0
-            print(f"tty_size={cols}x{rows} terminal_output={received} prompt_category={category} prompt_matched={matched} "
-                  f"totp_submitted={sent} ansi={ansi} cursor_query={cursor} echo_off={echo_off}")
-            os.close(fd)
-            if pid is not None:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                os.waitpid(pid, 0)
-
-            label = blocked or classify(clean)
-            print(f"response_stage={'after_submission' if sent else 'before_submission'} "
-                  f"response_category={label} pty_eof={eof} drained_data={drained_data}")
-            after_login = config_bytes()
-            print(f"config_before={bool(before_login)} config_after={bool(after_login)} "
-                  f"config_changed={before_login != after_login}")
-            # Diagnostic only on failure. A matching license never overrides a failed login.
-            license_exit, verified = check_license(30 if exit_code == 0 and not blocked and eof else 10)
-            print(f"license_exit={license_exit} account_match={verified}")
-
-        if not verified:
-            raise SystemExit("Could not confirm account via license. No config exported.")
-        print(f"login=PASS totp_configured={key is not None} totp_submitted={sent}")
-        # Export a separate file before logging out of the disposable CLI profile.
-        try:
-            if not after_login or not config_bytes():
-                raise SystemExit("No config generated")
-            with target.open("xb") as output:
-                output.write(source.read_bytes())
-            print("account verified, config exported")
-        finally:
-            try:
-                result = subprocess.run([cli, "logout"], stdin=subprocess.DEVNULL,
-                                        capture_output=True, timeout=10)
-            except subprocess.TimeoutExpired:
-                raise SystemExit("logout timed out") from None
-            print(f"logout_exit={result.returncode}")
-            if result.returncode:
-                raise SystemExit("logout failed")
 
   # ========== Group 1 / Cloudflare WARP · 共享网络 ==========
   warp_14665:
@@ -395,13 +70,9 @@ services:
     ports:
       - "127.0.0.1:14665:14665/tcp"
     privileged: false
-    cap_drop:
-      - ALL
-    cap_add:
-      - NET_ADMIN
-      - NET_RAW
-    security_opt:
-      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW]
+    security_opt: [no-new-privileges:true]
     devices:
       - /dev/net/tun:/dev/net/tun
     sysctls:
@@ -410,7 +81,10 @@ services:
     volumes:
       - warp_state_8119:/var/lib/cloudflare-warp
       - warp_start:/run/warp-start
-    secrets: [warp_mdm]
+    environment:
+      - APP_WARP_CLI_ORGANIZATION
+      - APP_WARP_CLI_CLIENT_ID
+      - APP_WARP_CLI_CLIENT_SECRET
     # stdin_open: false
     # tty: false
     entrypoint: []
@@ -421,8 +95,22 @@ services:
         umask 077
         mkdir --parents /var/lib/cloudflare-warp
         chmod 700 /var/lib/cloudflare-warp
+        : "$${APP_WARP_CLI_ORGANIZATION:?Missing WARP organization}"
+        : "$${APP_WARP_CLI_CLIENT_ID:?Missing WARP client ID}"
+        : "$${APP_WARP_CLI_CLIENT_SECRET:?Missing WARP client secret}"
         rm -f /var/lib/cloudflare-warp/mdm.xml
-        cp /run/secrets/warp_mdm /var/lib/cloudflare-warp/mdm.xml
+        cat > /var/lib/cloudflare-warp/mdm.xml <<EOF_MDM
+        <dict>
+          <key>organization</key><string>$$APP_WARP_CLI_ORGANIZATION</string>
+          <key>auth_client_id</key><string>$$APP_WARP_CLI_CLIENT_ID</string>
+          <key>auth_client_secret</key><string>$$APP_WARP_CLI_CLIENT_SECRET</string>
+          <key>auto_connect</key><integer>0</integer>
+          <key>switch_locked</key><false/>
+          <key>onboarding</key><false/>
+          <key>service_mode</key><string>tunnelonly</string>
+        </dict>
+        EOF_MDM
+        unset APP_WARP_CLI_ORGANIZATION APP_WARP_CLI_CLIENT_ID APP_WARP_CLI_CLIENT_SECRET
         test -s /var/lib/cloudflare-warp/mdm.xml
         chmod 600 /var/lib/cloudflare-warp/mdm.xml
         # Share one startup signal with AdGuard in this network namespace.
@@ -465,10 +153,8 @@ services:
     #   - "10.53.0.1"
     #   - "fd53::1"
     privileged: false
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     devices:
       - /dev/net/tun:/dev/net/tun
     volumes:
@@ -484,8 +170,6 @@ services:
         target: /run/warp-start
         read_only: true
     environment:
-      ADGUARD_LOCATION: Dallas
-      ADGUARD_DEBUG: "${ADGUARD_DEBUG:-off}"
       EXPECTED_MAC: *vpn_mac
       SOCKS_HOST: *warp_ip
     # stdin_open: false
@@ -528,22 +212,20 @@ services:
           adguardvpn-cli config set-bound-if-override CloudflareWARP
 
           # 日志与通知
-          adguardvpn-cli config set-debug-logging "$$ADGUARD_DEBUG"
+          adguardvpn-cli config set-debug-logging off
           adguardvpn-cli config set-show-hints off
           adguardvpn-cli config set-show-notifications off
         } </dev/null >/dev/null
 
         echo "AdGuard starting QUIC bound to CloudflareWARP"
-        set --
-        if [ "$$ADGUARD_DEBUG" = on ]; then set -- --verbose; fi
-        exec adguardvpn-cli connect --location "$$ADGUARD_LOCATION" --no-fork "$$@"
+        exec adguardvpn-cli connect --location Dallas --no-fork
 
   # 入口仍按客户端来源 IP 放行，父代理认证由 3proxy 完成。
   3proxy_8119:
     container_name: 3proxy_8119
-    platform: linux/amd64
-    pull_policy: always
     image: 3proxy/3proxy:busybox
+    platform: linux/amd64
+    pull_policy: never
     restart: unless-stopped
     # depends_on: [adguardvpn_14665]
     network_mode: host
@@ -551,12 +233,10 @@ services:
       - "127.0.0.154"
       - "::ffff:127.0.0.154"
     privileged: false
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
     logging:
-      driver: "local"
+      driver: local
       options:
         max-size: "256k"
         max-file: "2"
@@ -576,7 +256,7 @@ services:
         nscache 65536
         nscache6 65536
         auth iponly
-        allow * 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+        allow * 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,10.53.0.0/24,10.54.0.0/24,fd53::/64,fd54::/64
         parent 1000 socks5 127.0.0.1 14665 user password
         deny *
         maxconn 256
@@ -602,13 +282,9 @@ services:
     ports:
       - "127.0.0.1:14666:14666/tcp"
     privileged: false
-    cap_drop:
-      - ALL
-    cap_add:
-      - NET_ADMIN
-      - NET_RAW
-    security_opt:
-      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW]
+    security_opt: [no-new-privileges:true]
     devices:
       - /dev/net/tun:/dev/net/tun
     sysctls:
@@ -616,7 +292,10 @@ services:
       net.ipv6.conf.default.disable_ipv6: "0"
     volumes:
       - warp_state_8120:/var/lib/cloudflare-warp
-    secrets: [warp_mdm]
+    environment:
+      - APP_WARP_CLI_ORGANIZATION
+      - APP_WARP_CLI_CLIENT_ID
+      - APP_WARP_CLI_CLIENT_SECRET
     # stdin_open: false
     # tty: false
     entrypoint: []
@@ -627,8 +306,22 @@ services:
         umask 077
         mkdir --parents /var/lib/cloudflare-warp
         chmod 700 /var/lib/cloudflare-warp
+        : "$${APP_WARP_CLI_ORGANIZATION:?Missing WARP organization}"
+        : "$${APP_WARP_CLI_CLIENT_ID:?Missing WARP client ID}"
+        : "$${APP_WARP_CLI_CLIENT_SECRET:?Missing WARP client secret}"
         rm -f /var/lib/cloudflare-warp/mdm.xml
-        cp /run/secrets/warp_mdm /var/lib/cloudflare-warp/mdm.xml
+        cat > /var/lib/cloudflare-warp/mdm.xml <<EOF_MDM
+        <dict>
+          <key>organization</key><string>$$APP_WARP_CLI_ORGANIZATION</string>
+          <key>auth_client_id</key><string>$$APP_WARP_CLI_CLIENT_ID</string>
+          <key>auth_client_secret</key><string>$$APP_WARP_CLI_CLIENT_SECRET</string>
+          <key>auto_connect</key><integer>0</integer>
+          <key>switch_locked</key><false/>
+          <key>onboarding</key><false/>
+          <key>service_mode</key><string>tunnelonly</string>
+        </dict>
+        EOF_MDM
+        unset APP_WARP_CLI_ORGANIZATION APP_WARP_CLI_CLIENT_ID APP_WARP_CLI_CLIENT_SECRET
         test -s /var/lib/cloudflare-warp/mdm.xml
         chmod 600 /var/lib/cloudflare-warp/mdm.xml
         /bin/warp-svc &
@@ -656,6 +349,8 @@ services:
   3proxy_14666:
     container_name: 3proxy_14666
     image: 3proxy/3proxy:busybox
+    platform: linux/amd64
+    pull_policy: never
     # depends_on: [warp_14666]
     restart: unless-stopped
     network_mode: service:warp_14666
@@ -663,12 +358,9 @@ services:
     #   - "10.54.0.1"
     #   - "fd54::1"
     privileged: false
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    cap_add:
-      - NET_RAW
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
     logging:
       driver: local
       options:
@@ -690,6 +382,7 @@ services:
         nscache 65536
         nscache6 65536
         auth iponly
+        # 来源 * 已覆盖 10.53.0.0/24、10.54.0.0/24、fd53::/64 和 fd54::/64。
         allow * * * * CONNECT
         deny *
         maxconn 256
@@ -702,6 +395,8 @@ services:
   3proxy_8120:
     container_name: 3proxy_8120
     image: 3proxy/3proxy:busybox
+    platform: linux/amd64
+    pull_policy: never
     restart: unless-stopped
     # depends_on: [3proxy_14666]
     network_mode: host
@@ -709,12 +404,10 @@ services:
       - "127.0.0.153"
       - "::ffff:127.0.0.153"
     privileged: false
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
     logging:
-      driver: "local"
+      driver: local
       options:
         max-size: "256k"
         max-file: "2"
@@ -734,7 +427,7 @@ services:
         nscache 65536
         nscache6 65536
         auth iponly
-        allow * 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+        allow * 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,10.53.0.0/24,10.54.0.0/24,fd53::/64,fd54::/64
         parent 1000 socks5 127.0.0.1 14666
         deny *
         maxconn 256
@@ -748,6 +441,8 @@ services:
   3proxy_18120:
     container_name: 3proxy_18120
     image: 3proxy/3proxy:busybox
+    platform: linux/amd64
+    pull_policy: never
     # depends_on:
     #   - 3proxy_8119
     #   - 3proxy_8120
@@ -757,10 +452,8 @@ services:
       - "127.0.0.153"
       - "::ffff:127.0.0.153"
     privileged: false
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
     logging:
       driver: local
       options:
@@ -780,9 +473,9 @@ services:
         logformat "G%t result:%E port:%q parent_port:%r hops:%h"
         fakeresolve
         auth iponly
-        allow * 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16 chatgpt.com,*.chatgpt.com,openai.com,*.openai.com,oaistatic.com,*.oaistatic.com,oaiusercontent.com,*.oaiusercontent.com,oaistatsig.com,*.oaistatsig.com,cdn.openaimerge.com,challenges.cloudflare.com,workos.com,*.workos.com,workoscdn.com,*.workoscdn.com,workos.imgix.net,ct.sendgrid.net,*.ct.sendgrid.net,intercom.io,*.intercom.io,intercomcdn.com,*.intercomcdn.com,js.stripe.com,humb.apple.com,ingest.sentry.io,*.ingest.sentry.io,browser-intake-datadoghq.com,*.browser-intake-datadoghq.com
+        allow * 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,10.53.0.0/24,10.54.0.0/24,fd53::/64,fd54::/64 chatgpt.com,*.chatgpt.com,openai.com,*.openai.com,oaistatic.com,*.oaistatic.com,oaiusercontent.com,*.oaiusercontent.com,oaistatsig.com,*.oaistatsig.com,cdn.openaimerge.com,challenges.cloudflare.com,workos.com,*.workos.com,workoscdn.com,*.workoscdn.com,workos.imgix.net,ct.sendgrid.net,*.ct.sendgrid.net,intercom.io,*.intercom.io,intercomcdn.com,*.intercomcdn.com,js.stripe.com,humb.apple.com,ingest.sentry.io,*.ingest.sentry.io,browser-intake-datadoghq.com,*.browser-intake-datadoghq.com
         parent 1000 http 127.0.0.1 8119
-        allow * 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+        allow * 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,10.53.0.0/24,10.54.0.0/24,fd53::/64,fd54::/64
         parent 1000 http 127.0.0.1 8120
         deny *
         maxconn 256
@@ -793,16 +486,11 @@ services:
 
 networks:
   adguardvpn_net:
-    name: "${WARP_NETWORK:-adguardvpn_net}"
     external: true
   warp_net:
-    name: "${WARP_8120_NETWORK:-warp_net}"
     external: true
 volumes:
   accounts: {}
   warp_state_8119: {}
   warp_start: {}
   warp_state_8120: {}
-secrets:
-  warp_mdm:
-    environment: WARP_MDM_XML
