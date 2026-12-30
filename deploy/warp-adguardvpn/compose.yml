@@ -3,8 +3,8 @@
 # 两桥各自的 .2 和下方 MAC 需空闲。六实例 DNSCrypt 独立运行，主 ECS 监听两个网关及 127.0.0.153:53，
 # Dallas 监听 127.0.0.154:53。网关须能直达。HTTP 8119/8120/18120 放行回环和 RFC1918，仅在可信网络使用。
 # 首次部署（Bash）。生成器使用内联 Dockerfile，只执行 FROM 和 RUN，不复制构建目录文件。
-#   docker compose -f compose.yml --profile setup build --pull generate
-#   ( set +x; read -rsp 'Accounts JSON: ' accounts && printf '%s' "$accounts" | docker compose -f compose.yml run --rm -T --no-deps generate )
+#   docker compose -f compose.yml --profile setup build --pull adguardvpn_setup
+#   ( set +x; read -rsp 'Accounts JSON: ' accounts && printf '%s' "$accounts" | docker compose -f compose.yml run --rm -T --no-deps --name adguardvpn_setup adguardvpn_setup )
 # 在隐藏提示中粘贴一行 JSON，示例 {"office":{"username":"...","password":"...","totp":"..."}}。
 # 可添加多个账号，totp 为可选 Base32 密钥。沿用 CLI 登录参数，仅在可信主机执行。已初始化的卷不会覆盖。
 # 启动或重建时，在隐藏提示中粘贴单行 tunnelonly MDM XML，或从密码管理器提供 WARP_MDM_XML。
@@ -15,17 +15,14 @@
 # 固定 user/password 仅用于 8119 内部 SOCKS5。14665、14666 在宿主机仅发布到回环。无常驻探测。
 #   curl --fail --noproxy "" --proxy http://127.0.0.1:8119 https://connectivity.cloudflareclient.com/cdn-cgi/trace
 #   curl --fail --noproxy "" --proxy http://127.0.0.1:8120 https://www.cloudflare.com/cdn-cgi/trace
+# 使用 up -d 整组启动。按服务启动入口时需同时指定对应上游。
 name: warp-adguardvpn
-x-dns: &bridge_dns ["${WARP_GATEWAY_V4:-10.53.0.1}", "${WARP_GATEWAY_V6:-fd53::1}"]
 x-mac: &vpn_mac "${MAC_CONTAINER:-02:00:00:00:81:19}"
-
-x-socks:
-  username: &socks_user 'user'
-  password: &socks_pass 'password'
 
 services:
   # 一次性配置生成器。仅本服务派生含 Python 的镜像，日常服务直接使用发布镜像。
-  generate:
+  adguardvpn_setup:
+    container_name: adguardvpn_setup
     profiles: [setup]
     build:
       context: .
@@ -38,12 +35,14 @@ services:
     networks:
       adguardvpn_net:
         mac_address: *vpn_mac
-    dns: *bridge_dns
+    dns:
+      - "10.53.0.1"
+      - "fd53::1"
     cap_drop: [ALL]
     cap_add: [DAC_OVERRIDE]
     security_opt: [no-new-privileges:true]
     stdin_open: true
-    tty: false
+    # tty: false
     tmpfs:
       - /root:mode=0700
       - /tmp:mode=1777
@@ -380,12 +379,15 @@ services:
                 raise SystemExit("logout failed")
 
   # ========== Group 1 / Cloudflare WARP · 共享网络 ==========
-  warp_cli:
+  warp_14665:
+    container_name: warp_14665
     image: grinch27/cloudflare-warp:latest
     platform: linux/amd64
     pull_policy: always
     restart: unless-stopped
-    dns: *bridge_dns
+    dns:
+      - "10.53.0.1"
+      - "fd53::1"
     networks:
       adguardvpn_net:
         mac_address: *vpn_mac
@@ -409,8 +411,8 @@ services:
       - warp_state_8119:/var/lib/cloudflare-warp
       - warp_start:/run/warp-start
     secrets: [warp_mdm]
-    stdin_open: false
-    tty: false
+    # stdin_open: false
+    # tty: false
     entrypoint: []
     command:
       - /bin/sh
@@ -450,15 +452,18 @@ services:
         wait "$$svc"
 
   # ========== Group 2 / AdGuard VPN CLI · SOCKS5 ==========
-  adguardvpn_cli:
+  adguardvpn_14665:
+    container_name: adguardvpn_14665
     image: grinch27/adguardvpn-cli:release
     platform: linux/amd64
     pull_policy: always
-    depends_on:
-      - warp_cli
+    # depends_on:
+    #   - warp_14665
     restart: unless-stopped
-    # Use the DNS settings of the shared WARP network namespace.
-    network_mode: service:warp_cli
+    network_mode: service:warp_14665
+    # dns: 由 warp_14665 设置，共享网络时不能重复声明
+    #   - "10.53.0.1"
+    #   - "fd53::1"
     privileged: false
     cap_drop:
       - ALL
@@ -483,10 +488,8 @@ services:
       ADGUARD_DEBUG: "${ADGUARD_DEBUG:-off}"
       EXPECTED_MAC: *vpn_mac
       SOCKS_HOST: *warp_ip
-      SOCKS_USER: *socks_user
-      SOCKS_PASS: *socks_pass
-    stdin_open: false
-    tty: false
+    # stdin_open: false
+    # tty: false
     entrypoint: []
     command:
       - /bin/sh
@@ -512,8 +515,8 @@ services:
         {
           adguardvpn-cli config set-mode socks
           adguardvpn-cli config set-socks-port 14665
-          adguardvpn-cli config set-socks-username "$$SOCKS_USER"
-          adguardvpn-cli config set-socks-password "$$SOCKS_PASS"
+          adguardvpn-cli config set-socks-username user
+          adguardvpn-cli config set-socks-password password
           adguardvpn-cli config set-socks-host "$$SOCKS_HOST"
 
           # 网络及 DNS
@@ -536,17 +539,14 @@ services:
         exec adguardvpn-cli connect --location "$$ADGUARD_LOCATION" --no-fork "$$@"
 
   # 入口仍按客户端来源 IP 放行，父代理认证由 3proxy 完成。
-  proxy:
-    container_name: 3proxy_adguardvpn_cli_8119
+  3proxy_8119:
+    container_name: 3proxy_8119
     platform: linux/amd64
     pull_policy: always
     image: 3proxy/3proxy:busybox
     restart: unless-stopped
+    # depends_on: [adguardvpn_14665]
     network_mode: host
-    depends_on: [adguardvpn_cli]
-    environment:
-      SOCKS_USER: *socks_user
-      SOCKS_PASS: *socks_pass
     dns:
       - "127.0.0.154"
       - "::ffff:127.0.0.154"
@@ -560,17 +560,16 @@ services:
       options:
         max-size: "256k"
         max-file: "2"
-    stdin_open: false
-    tty: false
-    read_only: true
-    tmpfs: ["/etc/3proxy:mode=0700"]
+    # stdin_open: false
+    # tty: false
     entrypoint: []
     command:
       - /bin/sh
-      - -euc
+      - -euxc
       - |
         umask 077
-        cat > /etc/3proxy/3proxy.cfg <<EOF
+        mkdir -p /etc/3proxy
+        cat > /etc/3proxy/3proxy.cfg <<'EOF_3PROXY'
         log
         logformat "G%t result:%E client:%C requested:%Q port:%q parent:%R hops:%h"
         nserver 127.0.0.154:53
@@ -578,21 +577,24 @@ services:
         nscache6 65536
         auth iponly
         allow * 127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
-        parent 1000 socks5 127.0.0.1 14665 $$SOCKS_USER $$SOCKS_PASS
+        parent 1000 socks5 127.0.0.1 14665 user password
         deny *
         maxconn 256
         backlog 128
         proxy -46 -p8119 -i0.0.0.0
-        EOF
+        EOF_3PROXY
         exec /bin/3proxy /etc/3proxy/3proxy.cfg
 
-  # 8120 · independent WARP tunnel and SOCKS5 shared network namespace.
-  warp_8120:
+  # WARP B 负责建立隧道，向宿主机回环发布 14666。
+  warp_14666:
+    container_name: warp_14666
     image: grinch27/cloudflare-warp:latest
     platform: linux/amd64
     pull_policy: always
     restart: unless-stopped
-    dns: ["${WARP_8120_GATEWAY_V4:-10.54.0.1}", "${WARP_8120_GATEWAY_V6:-fd54::1}"]
+    dns:
+      - "10.54.0.1"
+      - "fd54::1"
     networks:
       warp_net:
         mac_address: "02:00:00:00:81:20"
@@ -614,10 +616,9 @@ services:
       net.ipv6.conf.default.disable_ipv6: "0"
     volumes:
       - warp_state_8120:/var/lib/cloudflare-warp
-      - warp_start_8120:/run/warp-start
     secrets: [warp_mdm]
-    stdin_open: false
-    tty: false
+    # stdin_open: false
+    # tty: false
     entrypoint: []
     command:
       - /bin/sh
@@ -630,13 +631,9 @@ services:
         cp /run/secrets/warp_mdm /var/lib/cloudflare-warp/mdm.xml
         test -s /var/lib/cloudflare-warp/mdm.xml
         chmod 600 /var/lib/cloudflare-warp/mdm.xml
-        # Share one startup signal with the inner proxy in this network namespace.
-        ready="/run/warp-start/$$(readlink /proc/self/ns/net)"
-        rm -f "$$ready"
         /bin/warp-svc &
         svc=$$!
         stop() {
-          rm -f "$$ready"
           kill -TERM "$$svc" 2>/dev/null || :
           wait "$$svc" 2>/dev/null || :
         }
@@ -653,55 +650,61 @@ services:
                 test -d /sys/class/net/CloudflareWARP; do sleep 1; done'
         kill -0 "$$svc"
         echo "WARP state=Connected interface=CloudflareWARP"
-        : > "$$ready"
         wait "$$svc"
 
-  # 共享 B 栈的所有 IPv4 接口。任意可达来源仅允许 SOCKS CONNECT，出口仍绑定 WARP。
-  inner:
+  # 共享 WARP B 的网络，直接启动 SOCKS5。仅允许 CONNECT，出口绑定 CloudflareWARP。
+  3proxy_14666:
+    container_name: 3proxy_14666
     image: 3proxy/3proxy:busybox
-    network_mode: service:warp_8120
-    depends_on: [warp_8120]
+    # depends_on: [warp_14666]
     restart: unless-stopped
-    cap_drop: [ALL]
-    cap_add: [NET_RAW]
-    security_opt: [no-new-privileges:true]
-    read_only: true
-    volumes:
-      - warp_start_8120:/run/warp-start:ro
-    tmpfs:
-      - /etc/3proxy:rw,noexec,nosuid,nodev,size=1m,mode=0700
+    network_mode: service:warp_14666
+    # dns: 由 warp_14666 设置，共享网络时不能重复声明
+    #   - "10.54.0.1"
+    #   - "fd54::1"
+    privileged: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
     logging:
       driver: local
       options:
         max-size: "256k"
         max-file: "2"
+    # stdin_open: false
+    # tty: false
     entrypoint: []
     command:
       - /bin/sh
-      - -euc
+      - -euxc
       - |
         umask 077
-        ready="/run/warp-start/$$(readlink /proc/self/ns/net)"
-        timeout 165 sh -ec 'until test -f "$$1" && test -d /sys/class/net/CloudflareWARP; do sleep 1; done' sh "$$ready"
-        cat > /etc/3proxy/3proxy.cfg <<'EOF'
+        mkdir -p /etc/3proxy
+        cat > /etc/3proxy/3proxy.cfg <<'EOF_3PROXY'
         log
         logformat "G%t result:%E client:%C destination:%R port:%r"
+        nserver 10.54.0.1:53
+        nscache 65536
+        nscache6 65536
         auth iponly
         allow * * * * CONNECT
         deny *
         maxconn 256
         backlog 128
         socks -46 -p14666 -i0.0.0.0 -DeCloudflareWARP
-        EOF
+        EOF_3PROXY
         exec /bin/3proxy /etc/3proxy/3proxy.cfg
 
   # 外层先用主 ECS 解析目标。普通 socks5 传目标 IP，避免 socks5+ 转交域名。
-  proxy_8120:
-    container_name: 3proxy_warp_cli_8120
+  3proxy_8120:
+    container_name: 3proxy_8120
     image: 3proxy/3proxy:busybox
     restart: unless-stopped
+    # depends_on: [3proxy_14666]
     network_mode: host
-    depends_on: [inner]
     dns:
       - "127.0.0.153"
       - "::ffff:127.0.0.153"
@@ -715,17 +718,16 @@ services:
       options:
         max-size: "256k"
         max-file: "2"
-    stdin_open: false
-    tty: false
-    read_only: true
-    tmpfs: ["/etc/3proxy:mode=0700"]
+    # stdin_open: false
+    # tty: false
     entrypoint: []
     command:
       - /bin/sh
-      - -euc
+      - -euxc
       - |
         umask 077
-        cat > /etc/3proxy/3proxy.cfg <<'EOF'
+        mkdir -p /etc/3proxy
+        cat > /etc/3proxy/3proxy.cfg <<'EOF_3PROXY'
         log
         logformat "G%t result:%E client:%C requested:%Q port:%q parent:%R hops:%h"
         nserver 127.0.0.153:53
@@ -738,19 +740,22 @@ services:
         maxconn 256
         backlog 128
         proxy -46 -p8120 -i0.0.0.0
-        EOF
+        EOF_3PROXY
         exec /bin/3proxy /etc/3proxy/3proxy.cfg
 
   # fakeresolve 仅由选定的父代理解析域名。直接传入 IP 默认走 8120。
   # 18120 按客户端提供的目标域名分流。两条 allow 均指定唯一 HTTP 父代理。
-  proxy_18120:
-    container_name: 3proxy_router_18120
+  3proxy_18120:
+    container_name: 3proxy_18120
     image: 3proxy/3proxy:busybox
-    depends_on:
-      - proxy
-      - proxy_8120
+    # depends_on:
+    #   - 3proxy_8119
+    #   - 3proxy_8120
     restart: unless-stopped
     network_mode: host
+    dns:
+      - "127.0.0.153"
+      - "::ffff:127.0.0.153"
     privileged: false
     security_opt:
       - no-new-privileges:true
@@ -761,17 +766,15 @@ services:
       options:
         max-size: "256k"
         max-file: "2"
-    stdin_open: false
-    tty: false
-    read_only: true
-    tmpfs:
-      - /etc/3proxy:mode=0700
+    # stdin_open: false
+    # tty: false
     entrypoint: []
     command:
       - /bin/sh
-      - -euc
+      - -euxc
       - |
         umask 077
+        mkdir -p /etc/3proxy
         cat > /etc/3proxy/3proxy.cfg <<'EOF_3PROXY'
         log
         logformat "G%t result:%E port:%q parent_port:%r hops:%h"
@@ -800,7 +803,6 @@ volumes:
   warp_state_8119: {}
   warp_start: {}
   warp_state_8120: {}
-  warp_start_8120: {}
 secrets:
   warp_mdm:
     environment: WARP_MDM_XML

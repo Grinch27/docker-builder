@@ -10,19 +10,19 @@ def output(*cmd):
 
 
 def snapshot():
-    services = ("warp_cli", "adguardvpn_cli", "proxy", "warp_8120", "inner", "proxy_8120", "proxy_18120")
+    services = ("warp_14665", "adguardvpn_14665", "3proxy_8119", "warp_14666", "3proxy_14666", "3proxy_8120", "3proxy_18120")
     cmd = ["docker", "compose", "-f", sys.argv[1], "ps", "-q"]
     ids = {s: output(*cmd, s) for s in services}
     assert len(set(ids.values())) == 7 and all(ids.values()), "Missing Compose services"
     fmt = "{{.State.Status}} {{.RestartCount}} {{.State.StartedAt}}"
     states = output("docker", "inspect", "-f", fmt, *ids.values()).splitlines()
     assert len(states) == 7 and all(s.startswith("running 0 ") for s in states), "Service stopped or restarted"
-    for name in ("warp_cli", "warp_8120"):
+    for name in ("warp_14665", "warp_14666"):
         status = output("docker", "exec", ids[name], "warp-cli", "--accept-tos", "status")
         assert "Status update: Connected" in status.splitlines(), name
     # Separate management status from actual business success. Never dump the command output.
     try:
-        status = output("docker", "exec", ids["adguardvpn_cli"], "adguardvpn-cli", "status")
+        status = output("docker", "exec", ids["adguardvpn_14665"], "adguardvpn-cli", "status")
         mark = re.search(r"\b(disconnected|connected)\b", status.lower())
         cli = mark[1] if mark else "unknown"
     except subprocess.SubprocessError:
@@ -44,8 +44,8 @@ def queries(name, since, host):
 
 
 def check(ids, host, path, port):
-    service, other = ("proxy", "proxy_8120") if port == 8119 else ("proxy_8120", "proxy")
-    dns, wrong_dns = "vpn-dnscrypt-ecs_dallas", "vpn-dnscrypt-ecs"
+    service, other = ("3proxy_8119", "3proxy_8120") if port == 8119 else ("3proxy_8120", "3proxy_8119")
+    dns, wrong_dns = "dnscrypt_15342", "dnscrypt_15341"
     if port == 8120:
         dns, wrong_dns = wrong_dns, dns
     since = output("date", "-u", "+%FT%T.%NZ")
@@ -61,7 +61,7 @@ def check(ids, host, path, port):
         assert re.search(rb"(?m)^warp=(on|plus)\r?$", body), "Missing WARP trace"
     # Wait for log delivery only. Keep requests separate so a prior hit cannot pass a later test.
     for _ in range(10):
-        routed = [l for l in logs(ids["proxy_18120"], since) if " port:443 " in l]
+        routed = [l for l in logs(ids["3proxy_18120"], since) if " port:443 " in l]
         parent = [l for l in logs(ids[service], since) if " port:443 " in l]
         answered = list(queries(dns, since, host))
         if routed and parent and answered:

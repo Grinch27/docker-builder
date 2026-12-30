@@ -448,16 +448,16 @@ jobs:
               END {print hits+0}'
           }
           test_stage4() {
-            local instance="$1" upstream after attempt observed=0
+            local instance="$1" service="$2" upstream after attempt observed=0
             local -A before=()
-            for upstream in bootstrap_google bootstrap_quad9; do
-              before[$upstream]="$(bootstrap_count "vpn-dnscrypt-$upstream" '^dns[.]google$')"
+            for upstream in dnscrypt_15332 dnscrypt_15331; do
+              before[$upstream]="$(bootstrap_count "$upstream" '^dns[.]google$')"
             done
-            docker compose -f "$compose_file" up -d --pull never "dnscrypt-proxy_$instance"
-            verify_dns_service "$instance" "vpn-dnscrypt-$instance"
+            docker compose -f "$compose_file" up -d --pull never "$service"
+            verify_dns_service "$instance" "$service"
             for attempt in 1 2 3 4 5; do
-              for upstream in bootstrap_google bootstrap_quad9; do
-                after="$(bootstrap_count "vpn-dnscrypt-$upstream" '^dns[.]google$')"
+              for upstream in dnscrypt_15332 dnscrypt_15331; do
+                after="$(bootstrap_count "$upstream" '^dns[.]google$')"
                 if (( after > before[$upstream] )); then
                   echo "$instance: successful bootstrap query observed at $upstream"
                   observed=1
@@ -491,7 +491,7 @@ jobs:
           require_local_query() {
             local name="$1" attempt matches
             for attempt in 1 2 3 4 5; do
-              if matches="$(docker logs vpn-dnscrypt-ecs 2>&1 | awk -F '\t' -v name="$name" '
+              if matches="$(docker logs dnscrypt_15341 2>&1 | awk -F '\t' -v name="$name" '
                 { q = tolower($3); sub(/^message:/, "", q); sub(/\.$/, "", q) }
                 q == tolower(name) && $4 ~ /^type:(A|AAAA)$/ &&
                 $5 ~ /^return:(PASS|NXDOMAIN)$/ && $8 == "server:google-doh" {
@@ -533,16 +533,16 @@ jobs:
                 max-file: "2"
             environment:
               TZ: Etc/UTC
-            stdin_open: false
-            tty: false
+            # stdin_open: false
+            # tty: false
             entrypoint: []
           services:
           COMPOSE
             cat <<'COMPOSE'
             # Stage 1 / Priority 1
-            dnscrypt-proxy_bootstrap_ali:
+            dnscrypt_15311:
               <<: *service
-              container_name: dnscrypt-proxy_bootstrap_ali
+              container_name: dnscrypt_15311
               image: ${DNS_ALI_IMAGE}
               restart: always
               environment:
@@ -562,9 +562,9 @@ jobs:
           COMPOSE
             cat <<'COMPOSE'
             # Stage 2 / Priority 1
-            dnscrypt-proxy_bootstrap_cisco:
+            dnscrypt_15321:
               <<: *service
-              container_name: vpn-dnscrypt-bootstrap_cisco
+              container_name: dnscrypt_15321
               command:
                 - /bin/sh
                 - -euxc
@@ -580,9 +580,9 @@ jobs:
           COMPOSE
             cat <<'COMPOSE'
             # Stage 3 / Priority 1
-            dnscrypt-proxy_bootstrap_quad9:
+            dnscrypt_15331:
               <<: *service
-              container_name: vpn-dnscrypt-bootstrap_quad9
+              container_name: dnscrypt_15331
               command:
                 - /bin/sh
                 - -euxc
@@ -598,9 +598,9 @@ jobs:
           COMPOSE
             cat <<'COMPOSE'
             # Stage 3 / Priority 2
-            dnscrypt-proxy_bootstrap_google:
+            dnscrypt_15332:
               <<: *service
-              container_name: vpn-dnscrypt-bootstrap_google
+              container_name: dnscrypt_15332
               command:
                 - /bin/sh
                 - -euxc
@@ -616,9 +616,9 @@ jobs:
           COMPOSE
             cat <<'COMPOSE'
             # Stage 4 / Priority 1
-            dnscrypt-proxy_ecs:
+            dnscrypt_15341:
               <<: *service
-              container_name: vpn-dnscrypt-ecs
+              container_name: dnscrypt_15341
               command:
                 - /bin/sh
                 - -euxc
@@ -634,9 +634,9 @@ jobs:
           COMPOSE
             cat <<'COMPOSE'
             # Stage 4 / Priority 2
-            dnscrypt-proxy_ecs_dallas:
+            dnscrypt_15342:
               <<: *service
-              container_name: vpn-dnscrypt-ecs_dallas
+              container_name: dnscrypt_15342
               command:
                 - /bin/sh
                 - -euxc
@@ -653,18 +653,18 @@ jobs:
           } > "$compose_file"
           docker compose -f "$compose_file" config --quiet
           # Explicit stage order; ready DNS responses, not just container start, gate the next service.
-          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_ali
-          verify_dns_service bootstrap_ali dnscrypt-proxy_bootstrap_ali
-          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_cisco
-          verify_dns_service bootstrap_cisco vpn-dnscrypt-bootstrap_cisco
-          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_quad9
-          verify_dns_service bootstrap_quad9 vpn-dnscrypt-bootstrap_quad9
+          docker compose -f "$compose_file" up -d --pull never dnscrypt_15311
+          verify_dns_service bootstrap_ali dnscrypt_15311
+          docker compose -f "$compose_file" up -d --pull never dnscrypt_15321
+          verify_dns_service bootstrap_cisco dnscrypt_15321
+          docker compose -f "$compose_file" up -d --pull never dnscrypt_15331
+          verify_dns_service bootstrap_quad9 dnscrypt_15331
           echo 'quad9_ready=true' >> "$GITHUB_OUTPUT"
-          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_google
-          verify_dns_service bootstrap_google vpn-dnscrypt-bootstrap_google
+          docker compose -f "$compose_file" up -d --pull never dnscrypt_15332
+          verify_dns_service bootstrap_google dnscrypt_15332
           echo 'bootstrap_ready=true' >> "$GITHUB_OUTPUT"
-          test_stage4 ecs
-          test_stage4 ecs_dallas
+          test_stage4 ecs dnscrypt_15341
+          test_stage4 ecs_dallas dnscrypt_15342
           # R2: validate cold-start resolution without requesting any resolver failure.
           require_bootstrap() {
             local hits
@@ -675,9 +675,9 @@ jobs:
             fi
             echo "R0 $1: $3 successful bootstrap queries=$hits"
           }
-          require_bootstrap dnscrypt-proxy_bootstrap_ali '^(raw[.]githubusercontent[.]com|download[.]dnscrypt[.]info)$' Cisco
-          require_bootstrap vpn-dnscrypt-bootstrap_cisco '^(raw[.]githubusercontent[.]com|quad9[.]net)$' Quad9
-          require_bootstrap vpn-dnscrypt-bootstrap_cisco '^dns[.]google$' Google
+          require_bootstrap dnscrypt_15311 '^(raw[.]githubusercontent[.]com|download[.]dnscrypt[.]info)$' Cisco
+          require_bootstrap dnscrypt_15321 '^(raw[.]githubusercontent[.]com|quad9[.]net)$' Quad9
+          require_bootstrap dnscrypt_15321 '^dns[.]google$' Google
           echo 'R0 bootstrap chain observed. No failover claim.'
           echo '6 DNSCrypt instances: 21 listeners x UDP/TCP A/AAAA = 84/84 PASS'
           # Probe each external bridge from its own client network namespace.
@@ -908,7 +908,7 @@ jobs:
           root="$(mktemp -d "$RUNNER_TEMP/adguard-accounts.XXXXXXXX")"
           echo "ADGUARD_ACCOUNT_ROOT=$root" >> "$GITHUB_ENV"
           cp deploy/warp-adguardvpn/compose.yml "$root/compose.yml"
-          docker compose -f "$root/compose.yml" --profile setup build --pull generate
+          docker compose -f "$root/compose.yml" --profile setup build --pull adguardvpn_setup
 
           # Run in each consumer against a private copy. Keep the account file immutable.
           cat > "$root/load.sh" <<'LOAD'
@@ -977,13 +977,14 @@ jobs:
 
           # Pass only stdin to the deployment generator. It validates the entire batch before publishing.
           compose = ["docker", "compose", "-f", str(root / "compose.yml")]
-          subprocess.run(compose + ["run", "--rm", "-T", "--no-deps", "generate"],
+          subprocess.run(compose + ["run", "--rm", "-T", "--no-deps", "--name", "adguardvpn_setup", "adguardvpn_setup"],
                          input=raw.encode(), check=True)
           # Only standalone CI experiments still need a private runner copy.
           # Read the selected account from the same volume used by the seven services.
           model = json.loads(subprocess.check_output(compose + ["--profile", "setup", "config", "--format", "json"]))
-          assert set(model["services"]) == {"generate", "warp_cli", "adguardvpn_cli", "proxy",
-                                             "warp_8120", "inner", "proxy_8120", "proxy_18120"}
+          assert set(model["services"]) == {"adguardvpn_setup", "warp_14665", "adguardvpn_14665", "3proxy_8119",
+                                             "warp_14666", "3proxy_14666", "3proxy_8120", "3proxy_18120"}
+          assert all(service['container_name'] == key for key, service in model["services"].items())
           assert all(m["type"] != "bind" for service in model["services"].values() for m in service.get("volumes", []))
           assert model["secrets"]["warp_mdm"]["environment"] == "WARP_MDM_XML"
           volume = model["volumes"]["accounts"]["name"]
@@ -1155,7 +1156,7 @@ jobs:
           probe="r01-warp-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.example.com"
           timeout -k 1s 6s docker exec warp-cli getent ahosts "$probe" || true
           if grep -q '^Status update: Connected' <<< "$warp_status" &&
-            docker logs vpn-dnscrypt-ecs 2>&1 | awk -F '\t' -v q="$probe" '$3 == "message:" q || $3 == "message:" q "." {found=1} END {exit !found}'; then
+            docker logs dnscrypt_15341 2>&1 | awk -F '\t' -v q="$probe" '$3 == "message:" q || $3 == "message:" q "." {found=1} END {exit !found}'; then
             echo 'R0.1 WARP Connected ECS query=PASS'
           else
             echo '::warning::R0.1 WARP Connected ECS query not confirmed'
@@ -1477,9 +1478,9 @@ jobs:
           unset mdm
           [[ "$(compose ps --status running --services | wc -l)" == 7 ]]
           echo 'Single Compose: 8119 + 8120 + 18120 running together=PASS'
-          warp_id="$(compose ps -q warp_cli)"
-          adguard_id="$(compose ps -q adguardvpn_cli)"
-          proxy_id="$(compose ps -q proxy)"
+          warp_id="$(compose ps -q warp_14665)"
+          adguard_id="$(compose ps -q adguardvpn_14665)"
+          proxy_id="$(compose ps -q 3proxy_8119)"
           [[ -n "$warp_id" && -n "$adguard_id" && -n "$proxy_id" ]]
           docker inspect -f 'P5-B running image={{.Config.Image}}' "$warp_id" "$adguard_id" "$proxy_id"
 
@@ -1502,7 +1503,7 @@ jobs:
                   raise SystemExit("14665 did not reject anonymous SOCKS")
           PY
           assert_warp_on() {
-            timeout -k 1s 8s docker compose -f "$compose_file" exec -T warp_cli warp-cli --accept-tos status |
+            timeout -k 1s 8s docker compose -f "$compose_file" exec -T warp_14665 warp-cli --accept-tos status |
               grep -Fx 'Status update: Connected'
             sudo nsenter -t "$warp_pid" -n -- ip link show dev CloudflareWARP >/dev/null
           }
@@ -1510,7 +1511,7 @@ jobs:
           warp_dns="$(docker inspect --format '{{join .HostConfig.Dns " "}}' "$warp_id")"
           echo "R1.5 WARP bridge DNS=$warp_dns"
           [[ "$warp_dns" == "$WARP_GATEWAY_V4 $WARP_GATEWAY_V6" ]]
-          compose exec -T warp_cli cat /var/lib/cloudflare-warp/mdm.xml | sudo cmp -s "$RUNNER_TEMP/mdm.xml" -
+          compose exec -T warp_14665 cat /var/lib/cloudflare-warp/mdm.xml | sudo cmp -s "$RUNNER_TEMP/mdm.xml" -
           echo 'P5-B WARP runtime mdm.xml equality=PASS'
           # Preserve the #174 observation window. It is not a prerequisite for starting 3proxy.
           timeout --kill-after=3s 60s docker compose -f "$compose_file" logs --follow --no-color --timestamps |
@@ -1523,7 +1524,7 @@ jobs:
           }
           probe_time() { date -u +%FT%T.%NZ; }
           count_proxy_queries() {
-            docker logs vpn-dnscrypt-ecs_dallas 2>&1 | awk -F '\t' -v ip="$DNS_LOOPBACK" '
+            docker logs dnscrypt_15342 2>&1 | awk -F '\t' -v ip="$DNS_LOOPBACK" '
               $2 == "host:" ip && ($3 == "message:connectivity.cloudflareclient.com" ||
               $3 == "message:connectivity.cloudflareclient.com.") && $5 == "return:PASS" && $6 == "cached:0" {n++}
               END {print n+0}'
@@ -1535,10 +1536,10 @@ jobs:
             echo "=== $phase WARP ON / QUIC ==="
             assert_warp_on
             running="$(compose ps --status running --services)"
-            for service in warp_cli adguardvpn_cli proxy; do
+            for service in warp_14665 adguardvpn_14665 3proxy_8119; do
               grep -Fx "$service" <<< "$running"
             done
-            if ! timeout -k 1s 8s docker compose -f "$compose_file" exec -T adguardvpn_cli adguardvpn-cli config show 2>&1 |
+            if ! timeout -k 1s 8s docker compose -f "$compose_file" exec -T adguardvpn_14665 adguardvpn-cli config show 2>&1 |
               awk '
                 /^[[:space:]]*Protocol: quic[[:space:]]*$/ {protocol=1}
                 /^[[:space:]]*Outbound interface override: CloudflareWARP[[:space:]]*$/ {bound=1}
@@ -1557,7 +1558,7 @@ jobs:
               https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http || trace_rc=$?
             if (( trace_rc != 0 )); then
               echo "SOCKS5h trace exit=$trace_rc; observe shared-netns routing and AdGuard DNS"
-              timeout -k 1s 3s docker compose -f "$compose_file" exec -T adguardvpn_cli /bin/sh -c 'grep "^nameserver[[:space:]]" /etc/resolv.conf' || true
+              timeout -k 1s 3s docker compose -f "$compose_file" exec -T adguardvpn_14665 /bin/sh -c 'grep "^nameserver[[:space:]]" /etc/resolv.conf' || true
               warp_pid="$(docker inspect --format '{{.State.Pid}}' "$warp_id")" || warp_pid=""
               if [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]]; then
                 timeout -k 1s 5s sudo nsenter -t "$warp_pid" -n -- /bin/sh -c '
@@ -1584,7 +1585,7 @@ jobs:
           value = int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff
           print(f"{value % 1_000_000:06d}")
           ' 59 |
-                docker compose -f "$compose_file" exec -T adguardvpn_cli /bin/sh -ec '
+                docker compose -f "$compose_file" exec -T adguardvpn_14665 /bin/sh -ec '
                   IFS= read -r code
                   test "$code" = 287082
                   printf "R1.5 public TOTP stdin handoff=PASS\n"
@@ -1594,7 +1595,7 @@ jobs:
                 docker run --rm -i --network "$WARP_NETWORK" --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
                   --read-only --cap-drop ALL --security-opt no-new-privileges:true --entrypoint curl curlimages/curl:latest \
                   --disable --config - --fail --silent --show-error \
-                  --proxy socks5h://warp_cli:14665 --noproxy '' \
+                  --proxy socks5h://warp_14665:14665 --noproxy '' \
                   --connect-timeout 5 --max-time 20 \
                   --write-out "\n$phase curl container http=%{http_code} tls=%{ssl_verify_result}\n" \
                   https://connectivity.cloudflareclient.com/cdn-cgi/trace | verify_http || curl_rc=$?
@@ -1661,7 +1662,7 @@ jobs:
           adguard_start="$(docker inspect -f '{{.State.StartedAt}}' "$adguard_id")"
           verify_chain R1.5 "$adguard_start"
           [[ "$(sudo sha256sum -- "$ADGUARD_CONFIG")" == "$config_before" ]]
-          compose exec -T adguardvpn_cli cat /run/adguard-account/adguardvpn-cli.conf | sudo cmp -s "$ADGUARD_CONFIG" -
+          compose exec -T adguardvpn_14665 cat /run/adguard-account/adguardvpn-cli.conf | sudo cmp -s "$ADGUARD_CONFIG" -
           echo 'P5-B generated AdGuard config unchanged=PASS'
           echo 'P5-B result=PASS (cleanup pending)'
           trap - EXIT  # Keep both chains running until the 8120 step.
@@ -1803,15 +1804,15 @@ jobs:
           }
           cp deploy/warp-adguardvpn/compose.yml "$root/compose.yml"
           trap cleanup EXIT
-          if [[ -z "$(compose ps -q warp_8120)" ]]; then
+          if [[ -z "$(compose ps -q warp_14666)" ]]; then
             set +x
             mdm="$(sudo cat "$RUNNER_TEMP/mdm.xml")"
-            WARP_MDM_XML="$mdm"$'\n' docker compose -f "$root/compose.yml" up -d proxy_8120
+            WARP_MDM_XML="$mdm"$'\n' docker compose -f "$root/compose.yml" up -d warp_14666 3proxy_14666 3proxy_8120
             unset mdm
           fi
-          warp_id="$(compose ps -q warp_8120)"
-          inner_id="$(compose ps -q inner)"
-          proxy_id="$(compose ps -q proxy_8120)"
+          warp_id="$(compose ps -q warp_14666)"
+          inner_id="$(compose ps -q 3proxy_14666)"
+          proxy_id="$(compose ps -q 3proxy_8120)"
           [[ -n "$warp_id" && -n "$inner_id" && -n "$proxy_id" ]]
           [[ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$proxy_id")" == host ]]
           [[ "$(docker inspect -f '{{join .HostConfig.Dns " "}}' "$warp_id")" == "$WARP_8120_GATEWAY_V4 $WARP_8120_GATEWAY_V6" ]]
@@ -1823,9 +1824,9 @@ jobs:
           [[ "$netns" == "$(sudo readlink "/proc/$inner_pid/ns/net")" ]]
           timeout 180s sudo nsenter -t "$warp_pid" -n -- sh -ec '
             until ss -H -4 -ltn "sport = :14666" | grep -Eq "[[:space:]]0[.]0[.]0[.]0:14666[[:space:]]"; do sleep 1; done'
-          compose exec -T warp_8120 warp-cli --accept-tos status | grep -Fx 'Status update: Connected'
+          compose exec -T warp_14666 warp-cli --accept-tos status | grep -Fx 'Status update: Connected'
           sudo nsenter -t "$warp_pid" -n -- ip link show dev CloudflareWARP >/dev/null
-          compose exec -T warp_8120 cat /var/lib/cloudflare-warp/mdm.xml | sudo cmp -s "$RUNNER_TEMP/mdm.xml" -
+          compose exec -T warp_14666 cat /var/lib/cloudflare-warp/mdm.xml | sudo cmp -s "$RUNNER_TEMP/mdm.xml" -
           since="$(date -u +%FT%T.%NZ)"
           curl --disable --fail --silent --show-error --noproxy '' \
             --proxy http://127.0.0.1:8120 --connect-timeout 10 --max-time 30 \
@@ -1834,7 +1835,7 @@ jobs:
             awk '/^warp=(on|plus)$/ {warp=1}
                  /^connect=200 http=200 tls=0$/ {ok=1}
                  END {exit !(warp && ok)}'
-          docker logs --since "$since" vpn-dnscrypt-ecs 2>&1 | awk -F '\t' '
+          docker logs --since "$since" dnscrypt_15341 2>&1 | awk -F '\t' '
             $2 == "host:127.0.0.1" && $3 ~ /^message:www[.]cloudflare[.]com[.]?$/ &&
             $4 ~ /^type:(A|AAAA)$/ && $5 == "return:PASS" && $6 == "cached:0" {ok=1}
             END {exit !ok}'
@@ -1895,7 +1896,7 @@ jobs:
           docker logs --since "$since" "$inner_id" 2>&1 | awk '
             /result:[0-9]+ / && !/result:00000 / && /port:443$/ {failed=1}
             END {exit !failed}'
-          compose exec -T warp_8120 warp-cli --accept-tos status | grep -Fx 'Status update: Disconnected'
+          compose exec -T warp_14666 warp-cli --accept-tos status | grep -Fx 'Status update: Disconnected'
           echo '8120 R2-B tunnel down, SOCKS request rejected, no direct IPv4 packets=PASS'
           # Explicit disconnect requires an explicit connect. Neither proxy may restart.
           switch_8120 connect Connected
@@ -3454,7 +3455,7 @@ jobs:
           set -euo pipefail
           # Public Actions: emit only allowlisted public DNS records, never arbitrary domain names.
           # Unknown: all application-private DNS paths; preserve raw LTSV for the permitted records.
-          for name in dnscrypt-proxy_bootstrap_ali vpn-dnscrypt-bootstrap_cisco vpn-dnscrypt-bootstrap_quad9 vpn-dnscrypt-bootstrap_google vpn-dnscrypt-ecs vpn-dnscrypt-ecs_dallas; do
+          for name in dnscrypt_15311 dnscrypt_15321 dnscrypt_15331 dnscrypt_15332 dnscrypt_15341 dnscrypt_15342; do
             if docker container inspect "$name" >/dev/null 2>&1; then
               echo "::group::$name"
               docker logs "$name" 2>&1 | awk -F '\t' '

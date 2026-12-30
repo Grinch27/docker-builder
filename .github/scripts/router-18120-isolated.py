@@ -16,8 +16,9 @@ EXACT = "cdn.openaimerge.com challenges.cloudflare.com workos.imgix.net js.strip
 
 def run_router():
     compose = ["docker", "compose", "-f", "deploy/warp-adguardvpn/compose.yml"]
-    service = json.loads(subprocess.check_output(compose + ["config", "--format", "json"]))["services"]["proxy_18120"]
-    assert service["network_mode"] == "host" and set(service["depends_on"]) == {"proxy", "proxy_8120"}
+    service = json.loads(subprocess.check_output(compose + ["config", "--format", "json"]))["services"]["3proxy_18120"]
+    assert service["network_mode"] == "host" and not service.get("depends_on")
+    assert service["container_name"] == "3proxy_18120"
     cmd = service["command"]
     rules = [line.split() for line in cmd[-1].splitlines() if line.startswith(("auth ", "allow ", "parent ", "deny "))]
     sources = "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
@@ -26,13 +27,13 @@ def run_router():
                      ["allow", "*", sources], ["parent", "1000", "http", "127.0.0.1", "8120"], ["deny", "*"]]
     assert sorted(rules[1][3].split(",")) == sorted(EXACT + SUFFIXES + ["*." + d for d in SUFFIXES])
     assert "fakeresolve" in cmd[-1].splitlines()
-    opts = ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true"]
+    opts = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges:true"]
     router = subprocess.check_output(["docker", "run", "-d", "--network", "none", *opts,
-                                      "--tmpfs", "/etc/3proxy:mode=0700", "--entrypoint", cmd[0],
+                                      "--entrypoint", cmd[0],
                                       service["image"], *cmd[1:]], text=True).strip()
     try:
         subprocess.run(["docker", "run", "--rm", "-i", "--pull", "never", *opts,
-                        "--network", "container:" + router, "python:3-alpine", "python3", "-I", "-", "probe"],
+                        "--read-only", "--network", "container:" + router, "python:3-alpine", "python3", "-I", "-", "probe"],
                        input=Path(__file__).read_bytes(), check=True, timeout=65)
     finally:
         subprocess.run(["docker", "rm", "-f", router], check=True, stdout=subprocess.DEVNULL)

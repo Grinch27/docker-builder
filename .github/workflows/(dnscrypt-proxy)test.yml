@@ -392,7 +392,7 @@ jobs:
           require_local_query() {
             local name="$1" attempt matches
             for attempt in 1 2 3 4 5; do
-              if matches="$(docker logs vpn-dnscrypt-ecs 2>&1 | awk -F '\t' -v name="$name" '
+              if matches="$(docker logs dnscrypt_15341 2>&1 | awk -F '\t' -v name="$name" '
                 { q = tolower($3); sub(/^message:/, "", q); sub(/\.$/, "", q) }
                 q == tolower(name) && $4 ~ /^type:(A|AAAA)$/ &&
                 $5 ~ /^return:(PASS|NXDOMAIN)$/ && $8 == "server:google-doh" {
@@ -707,16 +707,16 @@ jobs:
               END {print hits+0}'
           }
           test_stage4() {
-            local instance="$1" upstream after attempt observed=0
+            local instance="$1" service="$2" upstream after attempt observed=0
             local -A before=()
-            for upstream in bootstrap_google bootstrap_quad9; do
-              before[$upstream]="$(bootstrap_count "vpn-dnscrypt-$upstream" '^dns[.]google$')"
+            for upstream in dnscrypt_15332 dnscrypt_15331; do
+              before[$upstream]="$(bootstrap_count "$upstream" '^dns[.]google$')"
             done
-            docker compose -f "$compose_file" up -d --pull never "dnscrypt-proxy_$instance"
-            verify_dns_service "$instance" "vpn-dnscrypt-$instance"
+            docker compose -f "$compose_file" up -d --pull never "$service"
+            verify_dns_service "$instance" "$service"
             for attempt in 1 2 3 4 5; do
-              for upstream in bootstrap_google bootstrap_quad9; do
-                after="$(bootstrap_count "vpn-dnscrypt-$upstream" '^dns[.]google$')"
+              for upstream in dnscrypt_15332 dnscrypt_15331; do
+                after="$(bootstrap_count "$upstream" '^dns[.]google$')"
                 if (( after > before[$upstream] )); then
                   echo "$instance: successful bootstrap query observed at $upstream"
                   observed=1
@@ -757,16 +757,16 @@ jobs:
                 max-file: "2"
             environment:
               TZ: Etc/UTC
-            stdin_open: false
-            tty: false
+            # stdin_open: false
+            # tty: false
             entrypoint: []
           services:
           COMPOSE
             cat <<'COMPOSE'
             # Stage 1 / Priority 1
-            dnscrypt-proxy_bootstrap_ali:
+            dnscrypt_15311:
               <<: *service
-              container_name: dnscrypt-proxy_bootstrap_ali
+              container_name: dnscrypt_15311
               image: ${DNS_ALI_IMAGE}
               restart: always
               environment:
@@ -786,9 +786,9 @@ jobs:
           COMPOSE
             cat <<'COMPOSE'
             # Stage 2 / Priority 1
-            dnscrypt-proxy_bootstrap_cisco:
+            dnscrypt_15321:
               <<: *service
-              container_name: vpn-dnscrypt-bootstrap_cisco
+              container_name: dnscrypt_15321
               command:
                 - /bin/sh
                 - -euxc
@@ -804,9 +804,9 @@ jobs:
           COMPOSE
             cat <<'COMPOSE'
             # Stage 3 / Priority 1
-            dnscrypt-proxy_bootstrap_quad9:
+            dnscrypt_15331:
               <<: *service
-              container_name: vpn-dnscrypt-bootstrap_quad9
+              container_name: dnscrypt_15331
               command:
                 - /bin/sh
                 - -euxc
@@ -822,9 +822,9 @@ jobs:
           COMPOSE
             cat <<'COMPOSE'
             # Stage 3 / Priority 2
-            dnscrypt-proxy_bootstrap_google:
+            dnscrypt_15332:
               <<: *service
-              container_name: vpn-dnscrypt-bootstrap_google
+              container_name: dnscrypt_15332
               command:
                 - /bin/sh
                 - -euxc
@@ -840,9 +840,9 @@ jobs:
           COMPOSE
             cat <<'COMPOSE'
             # Stage 4 / Priority 1
-            dnscrypt-proxy_ecs:
+            dnscrypt_15341:
               <<: *service
-              container_name: vpn-dnscrypt-ecs
+              container_name: dnscrypt_15341
               command:
                 - /bin/sh
                 - -euxc
@@ -858,9 +858,9 @@ jobs:
           COMPOSE
             cat <<'COMPOSE'
             # Stage 4 / Priority 2
-            dnscrypt-proxy_ecs_dallas:
+            dnscrypt_15342:
               <<: *service
-              container_name: vpn-dnscrypt-ecs_dallas
+              container_name: dnscrypt_15342
               command:
                 - /bin/sh
                 - -euxc
@@ -880,18 +880,18 @@ jobs:
             docker stop --timeout 10 "dnscrypt-r1-$instance"
           done
           # Explicit stage order; ready DNS responses, not just container start, gate the next service.
-          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_ali
-          verify_dns_service bootstrap_ali dnscrypt-proxy_bootstrap_ali
-          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_cisco
-          verify_dns_service bootstrap_cisco vpn-dnscrypt-bootstrap_cisco
-          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_quad9
-          verify_dns_service bootstrap_quad9 vpn-dnscrypt-bootstrap_quad9
+          docker compose -f "$compose_file" up -d --pull never dnscrypt_15311
+          verify_dns_service bootstrap_ali dnscrypt_15311
+          docker compose -f "$compose_file" up -d --pull never dnscrypt_15321
+          verify_dns_service bootstrap_cisco dnscrypt_15321
+          docker compose -f "$compose_file" up -d --pull never dnscrypt_15331
+          verify_dns_service bootstrap_quad9 dnscrypt_15331
           echo 'quad9_ready=true' >> "$GITHUB_OUTPUT"
-          docker compose -f "$compose_file" up -d --pull never dnscrypt-proxy_bootstrap_google
-          verify_dns_service bootstrap_google vpn-dnscrypt-bootstrap_google
+          docker compose -f "$compose_file" up -d --pull never dnscrypt_15332
+          verify_dns_service bootstrap_google dnscrypt_15332
           echo 'bootstrap_ready=true' >> "$GITHUB_OUTPUT"
-          test_stage4 ecs
-          test_stage4 ecs_dallas
+          test_stage4 ecs dnscrypt_15341
+          test_stage4 ecs_dallas dnscrypt_15342
           # R2: validate cold-start resolution without requesting any resolver failure.
           require_bootstrap() {
             local hits
@@ -902,9 +902,9 @@ jobs:
             fi
             echo "R3 $1: $3 successful bootstrap queries=$hits"
           }
-          require_bootstrap dnscrypt-proxy_bootstrap_ali '^(raw[.]githubusercontent[.]com|download[.]dnscrypt[.]info)$' Cisco
-          require_bootstrap vpn-dnscrypt-bootstrap_cisco '^(raw[.]githubusercontent[.]com|quad9[.]net)$' Quad9
-          require_bootstrap vpn-dnscrypt-bootstrap_cisco '^dns[.]google$' Google
+          require_bootstrap dnscrypt_15311 '^(raw[.]githubusercontent[.]com|download[.]dnscrypt[.]info)$' Cisco
+          require_bootstrap dnscrypt_15321 '^(raw[.]githubusercontent[.]com|quad9[.]net)$' Quad9
+          require_bootstrap dnscrypt_15321 '^dns[.]google$' Google
           echo 'R3 bootstrap chain observed. No failover claim.'
           echo '6 DNSCrypt instances: 21 listeners x UDP/TCP A/AAAA = 84/84 PASS'
           # Probe each external bridge from its own client network namespace.
@@ -1145,7 +1145,7 @@ jobs:
             if timeout 85s "$@" > "$log" 2>&1; then
               cat "$log"
               test_id="$(sed -n 's/^Test ID: //p' "$log")"
-              if [[ -n "$test_id" ]] && docker logs vpn-dnscrypt-ecs 2>&1 | grep -Fi -- ".$test_id.bash.ws"; then
+              if [[ -n "$test_id" ]] && docker logs dnscrypt_15341 2>&1 | grep -Fi -- ".$test_id.bash.ws"; then
                 echo 'Local DNSCrypt query observed; external resolver list printed above.'
               else
                 echo "::warning::$context: local query correlation unavailable"
@@ -1192,7 +1192,7 @@ jobs:
             echo "R4.7 network=$1 dns=$2,$3 $result"
             [[ "$result" == 'http=200 tls=0 dns_s='* ]]
             for attempt in 1 2 3 4 5; do
-              if docker logs --since "$since" vpn-dnscrypt-ecs 2>&1 | awk -F '\t' -v name="$DNS_TEST_DOMAIN" '
+              if docker logs --since "$since" dnscrypt_15341 2>&1 | awk -F '\t' -v name="$DNS_TEST_DOMAIN" '
                 { q = tolower($3); sub(/^message:/, "", q); sub(/\.$/, "", q) }
                 q == tolower(name) && $4 ~ /^type:(A|AAAA)$/ &&
                 $5 == "return:PASS" && $8 == "server:google-doh" {
@@ -1940,7 +1940,7 @@ jobs:
           mkdir -p "$r9"
           port=15491
           name=dnscrypt-r9-a-quad9
-          upstream=vpn-dnscrypt-bootstrap_quad9
+          upstream=dnscrypt_15331
           PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts" python3 - "$config_dir/ecs.toml" "$r9/quad9.toml" "$port" <<'PY'
           import os
           import sys
@@ -2048,7 +2048,7 @@ jobs:
             fi
           done
           echo "R9-B precondition: no sockets on ports $port and $unavailable"
-          upstream=vpn-dnscrypt-bootstrap_quad9
+          upstream=dnscrypt_15331
           PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts" python3 - "$config_dir/ecs.toml" "$r9/quad9.toml" "$port" "$unavailable" <<'PY'
           import os
           import sys
@@ -2170,7 +2170,7 @@ jobs:
             fi
           done
           echo "R9-C precondition: no sockets on ports $port and $unavailable"
-          upstream=vpn-dnscrypt-bootstrap_quad9
+          upstream=dnscrypt_15331
           PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts" python3 - "$config_dir/ecs.toml" "$r9/quad9.toml" "$port" "$unavailable" <<'PY'
           import os
           import base64
