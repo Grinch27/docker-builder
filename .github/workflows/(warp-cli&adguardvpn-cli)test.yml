@@ -908,6 +908,11 @@ jobs:
           root="$(mktemp -d "$RUNNER_TEMP/adguard-accounts.XXXXXXXX")"
           echo "ADGUARD_ACCOUNT_ROOT=$root" >> "$GITHUB_ENV"
           cp deploy/warp-adguardvpn/compose.yml "$root/compose.yml"
+          # This directory belongs to this ephemeral job only. Never adopt or remove a pre-existing pool.
+          pool=/home/user/adguardvpn-cli/accounts
+          sudo mkdir -p -- "$(dirname "$pool")"
+          sudo mkdir -m 0700 -- "$pool"
+          sudo stat -c '%d:%i' -- "$pool" > "$root/pool.id"
           # Build from this checkout before Secrets enter the job step. The Compose tag stays local.
           docker buildx build --platform linux/amd64 --pull=false --load \
             --file application/adguardvpn-cli/release-python.Dockerfile \
@@ -964,20 +969,21 @@ jobs:
           from pathlib import Path
           import hashlib, re, stat
 
-          root = Path("/run/adguard-account")
-          aliases = (root / ".enabled").read_text().splitlines()
-          assert len(aliases) == len(set(aliases)) == 2
+          root = Path("/accounts")
+          directories = sorted(root.iterdir())
+          assert len(directories) == 2
           digests = set()
-          for name in aliases:
-              assert re.fullmatch(r"acct_[a-f0-9]{32}", name)
-              directory = root / name
-              file = directory / "adguardvpn-cli.conf"
+          for directory in directories:
+              assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}", directory.name)
               assert not directory.is_symlink() and stat.S_IMODE(directory.stat().st_mode) == 0o700
-              st = file.lstat()
-              assert st.st_uid == 0 and stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600 and st.st_size
-              digest = hashlib.sha256(file.read_bytes()).hexdigest()
-              digests.add(digest)
-              print(name, digest)
+              for filename in ("adguardvpn-cli.conf", ".domain"):
+                  file = directory / filename
+                  st = file.lstat()
+                  assert st.st_uid == 0 and stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600 and st.st_size
+                  digest = hashlib.sha256(file.read_bytes()).hexdigest()
+                  if filename == "adguardvpn-cli.conf":
+                      digests.add(digest)
+                  print(hashlib.sha256(directory.name.encode()).hexdigest(), digest)
           assert len(digests) == 2
           PY
           CHECK
@@ -1019,26 +1025,30 @@ jobs:
           assert set(model["services"]) == {"adguardvpn_setup", "warp_14665", "adguardvpn_14665", "3proxy_8119",
                                              "warp_14666", "3proxy_14666", "3proxy_8120", "3proxy_18120"}
           assert all(service['container_name'] == key for key, service in model["services"].items())
-          assert all(m["type"] != "bind" for service in model["services"].values() for m in service.get("volumes", []))
+          host = "/home/user/adguardvpn-cli/accounts"
+          mounts = [(name, m) for name, service in model["services"].items()
+                    for m in service.get("volumes", []) if m["type"] == "bind"]
+          assert len(mounts) == 2 and {k for k, _ in mounts} == {"adguardvpn_setup", "adguardvpn_14665"}
+          for name, m in mounts:
+              assert m["source"] == host and m["target"] == "/accounts"
+              assert bool(m.get("read_only")) == (name == "adguardvpn_14665")
+          assert set(model["volumes"]) == {"warp_state_8119", "warp_state_8120", "warp_start"}
           assert model["services"]["adguardvpn_setup"]["image"] == "grinch27/adguardvpn-cli:release-python"
           assert not model.get("secrets")
           for name in ("warp_14665", "warp_14666"):
               assert "EOF_MDM" in model["services"][name]["command"][-1]
-          volume = model["volumes"]["accounts"]["name"]
           setup = model["services"]["adguardvpn_setup"]
           assert not (setup.get("environment") or {}).get("APP_ADGUARDVPN_CLI_ACCOUNTS")
           assert setup["command"][:4] == ["python3", "-I", "-u", "-c"]
           for code in setup["command"][4:]:
               compile(code, "<compose setup>", "exec")
-          mount = next(v for v in model["services"]["adguardvpn_14665"]["volumes"] if v["source"] == "accounts")
-          assert mount["read_only"] and mount["volume"]["subpath"] == "adguard"
           # Never print rendered Compose or pass the account list to Docker as an argument.
           assert setup["pull_policy"] == "never" and len(setup["command"]) == 6
           assert not any("APP_ADGUARDVPN_CLI_ACCOUNTS" in (service.get("environment") or {})
                          for name, service in model["services"].items() if name != "adguardvpn_setup")
           subprocess.run(compose + ["run", "--rm", "-T", "--no-deps", "--pull", "never", "--name", "adguardvpn_setup", "adguardvpn_setup"],
                          input=raw.encode(), check=True)
-          pool_mount = f"type=volume,src={volume},dst=/run/adguard-account,volume-subpath=adguard,readonly"
+          pool_mount = f"type=bind,src={host},dst=/accounts,readonly"
           with (root / "pool.before").open("xb") as snapshot:
               subprocess.run(["bash", str(root / "check-pool.sh")], check=True, stdout=snapshot,
                              env=dict(os.environ, ADGUARD_POOL_MOUNT=pool_mount))
@@ -1517,7 +1527,7 @@ jobs:
           }
           trap cleanup EXIT
           compose() { docker compose -f "$compose_file" "$@"; }
-          # Keep the account volume through R1.7 for the standalone consumers that follow.
+          # The read-only host directory remains available to all subsequent containers.
           bash "$deploy_dir/check-pool.sh" | cmp -s "$deploy_dir/pool.before" -
           set +x
           docker compose -f "$compose_file" up -d
@@ -1707,7 +1717,7 @@ jobs:
           adguard_start="$(docker inspect -f '{{.State.StartedAt}}' "$adguard_id")"
           verify_chain R1.5 "$adguard_start"
           docker logs --since "$adguard_start" "$adguard_id" 2>&1 | awk '
-            /^AdGuard account selection [12]\/2$/ {picked++; print}
+            /^AdGuard eligible accounts=2$/ {picked++; print}
             /^AdGuard read-only file copied equality=PASS$/ {verified++}
             END {exit !(picked == 1 && verified == 1)}'
           bash "$deploy_dir/check-pool.sh" | cmp -s "$deploy_dir/pool.before" -
@@ -3544,6 +3554,15 @@ jobs:
             fi
             if [[ -f "$ADGUARD_ACCOUNT_ROOT/compose.yml" ]]; then
               docker compose -f "$ADGUARD_ACCOUNT_ROOT/compose.yml" --profile setup down --volumes || rc=1
+            fi
+            pool=/home/user/adguardvpn-cli/accounts
+            if [[ -s "$ADGUARD_ACCOUNT_ROOT/pool.id" ]]; then
+              if [[ ! -L "$pool" && "$(sudo stat -c '%d:%i' -- "$pool")" == "$(cat "$ADGUARD_ACCOUNT_ROOT/pool.id")" ]]; then
+                sudo rm -rf --one-file-system -- "$pool" || rc=1
+              else
+                echo 'Account directory changed. Refusing cleanup.' >&2
+                rc=1
+              fi
             fi
             sudo rm -rf -- "$ADGUARD_ACCOUNT_ROOT" || rc=1
           fi

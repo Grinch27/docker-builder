@@ -6,18 +6,19 @@
 #   docker pull --platform linux/amd64 3proxy/3proxy:busybox
 # 初始化或更新账号池时，先释放 WARP A 的 MAC。仅 setup 读取 APP_ADGUARDVPN_CLI_ACCOUNTS。
 # 每行 用户名|密码|Base32密钥，未启用 TOTP 时保留末尾 |。可从密码管理器导出此变量。
+#   sudo install -d -m 0700 -o root -g root /home/user/adguardvpn-cli/accounts
 #   docker pull --platform linux/amd64 grinch27/adguardvpn-cli:release-python
 #   docker compose -f compose.yml run --rm -T --no-deps --pull never adguardvpn_setup
 #   unset APP_ADGUARDVPN_CLI_ACCOUNTS
 # 也可不设变量，直接通过 stdin 输入相同的多行文本。勿打印 config 或 inspect。
 # CI 通过标准输入提供两行，使用当前提交构建的本地镜像。日常 down / up 无需再运行 setup。
-# 仅登录新增账号，按用户名复用旧配置。移除的账号退出抽取，原文件保留。旧版卷只读兼容，禁止覆盖。
+# 已有账号按邮箱前缀和域名复用。旧卷用户须先迁移账号，勿清空原卷。
 # 两个 WARP 的 command 直接生成 tunnelonly MDM。首次启动或重建前提供以下环境变量。
 # 从密码管理器导入 APP_WARP_CLI_ORGANIZATION、APP_WARP_CLI_CLIENT_ID、APP_WARP_CLI_CLIENT_SECRET。
 # 容器配置会保存这些值。仅在可信主机使用，勿共享完整 docker inspect 或 compose config 输出。
 #   docker compose -f compose.yml up -d
 # 两个 WARP 设备的注册状态各自独立。AdGuard 每次启动随机加载一份配置，允许连续选中同一账号。
-# 仅 Docker 管理的卷保存账号配置和注册状态。请保护 Docker 管理权限和卷备份。不要将真实凭据写入 YAML。
+# 账号保存在宿主机，WARP 注册状态仍在独立卷内。请同时备份，勿将认证数据提交至 Git。
 # 日常停止和启动用 docker compose stop / start。重建用 down 后重新 up，不要 down -v。旧部署须先停机并保留原配置。
 # 固定 user/password 仅用于 8119 内部 SOCKS5。14665、14666 在宿主机仅发布到回环。无常驻探测。
 #   curl --fail --noproxy "" --proxy http://127.0.0.1:8119 https://connectivity.cloudflareclient.com/cdn-cgi/trace
@@ -27,6 +28,7 @@
 #   curl --fail --noproxy "" --proxy http://127.0.0.1:18120 https://speed.cloudflare.com/cdn-cgi/trace
 # 使用 up -d 整组启动。按服务启动入口时需同时指定对应上游。
 name: warp-adguardvpn
+x-adguard-accounts: &account_dir "/home/user/adguardvpn-cli/accounts"
 x-warp-ip: &warp_ip "10.53.0.2"
 x-mac: &vpn_mac "${MAC_CONTAINER:-02:00:00:00:81:19}"
 
@@ -55,7 +57,13 @@ services:
       - /root:mode=0700
       - /tmp:mode=1777
     volumes:
-      - accounts:/out
+      - type: bind
+        source: *account_dir
+        target: /accounts
+        bind:
+          create_host_path: false
+    # 每个邮箱前缀一个目录，.domain 仅核对同名前缀。删去输入行不会停用已有配置。
+    # 仅从有效目录抽取。停用时把目录移出账号池，或在目录名前加下划线。
     environment:
       - APP_ADGUARDVPN_CLI_ACCOUNTS
     # 由 Compose 提供入口，兼容旧版及仅安装 Python 的 release-python。
@@ -67,33 +75,34 @@ services:
       - -u
       - -c
       - |
-        import base64, fcntl, hashlib, json, os, shutil, stat, subprocess, sys, tempfile
+        import base64, fcntl, json, os, re, shutil, stat, subprocess, sys, tempfile
         from pathlib import Path
 
         os.umask(0o077)
-        root = Path("/out")
-        pool = root / "adguard"
+        pool = Path("/accounts")
         profile = Path("/root/.local/share/adguardvpn-cli")
 
         def parse(rows):
             accounts = {}
+            seen = set()
             for n, line in enumerate(rows.splitlines(), 1):
                 if not line.strip():
                     continue
                 user, left, rest = line.partition("|")
                 password, right, seed = rest.rpartition("|")
                 user = user.strip()
-                if not (left and right and user and password.strip()) or "\0" in line:
-                    raise SystemExit(f"Invalid account line {n}")
-                # Stable directory across reordering. Never put an email address in a path or log.
-                alias = "acct_" + hashlib.sha256(user.casefold().encode()).hexdigest()[:32]
-                if alias in accounts:
-                    raise SystemExit(f"Duplicate account line {n}")
+                name, at, domain = user.partition("@")
+                if not (left and right and at and password.strip() and "\0" not in line
+                        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}", name)
+                        and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", domain)):
+                    raise SystemExit(f"Invalid account or unsafe email prefix on line {n}")
+                if name.casefold() in seen:
+                    raise SystemExit(f"Duplicate email prefix on line {n}")
+                seen.add(name.casefold())
                 account = {"username": user, "password": password}
                 if seed.strip():
                     seed = "".join(seed.split()).upper()
-                    if "=" not in seed:
-                        seed += "=" * (-len(seed) % 8)
+                    seed += "=" * (-len(seed) % 8)
                     try:
                         key = base64.b32decode(seed)
                         if not key or base64.b32encode(key).decode() != seed:
@@ -101,64 +110,68 @@ services:
                     except ValueError:
                         raise SystemExit(f"Invalid TOTP on line {n}") from None
                     account["totp"] = seed
-                accounts[alias] = account
+                accounts[name] = account
             if not accounts:
                 raise SystemExit("Empty account list")
             return accounts
 
-        def validate(path):
-            cfg = (path / "adguardvpn-cli.conf").lstat()
-            if (not stat.S_ISREG(cfg.st_mode) or cfg.st_uid != 0 or not cfg.st_size
-                    or stat.S_IMODE(cfg.st_mode) != 0o600 or path.is_symlink()
-                    or stat.S_IMODE(path.stat().st_mode) != 0o700):
-                raise SystemExit("Invalid account configuration")
+        def validate(path, domain):
+            if path.is_symlink() or not path.is_dir() or stat.S_IMODE(path.stat().st_mode) != 0o700:
+                raise SystemExit("Invalid account directory")
+            for filename in ("adguardvpn-cli.conf", ".domain"):
+                cfg = (path / filename).lstat()
+                if not stat.S_ISREG(cfg.st_mode) or cfg.st_uid != 0 or not cfg.st_size or stat.S_IMODE(cfg.st_mode) != 0o600:
+                    raise SystemExit("Invalid account file")
+            if (path / ".domain").read_text(encoding="ascii") != domain:
+                raise SystemExit("Email prefix belongs to a different domain")
 
         def generate():
-            # One source. Compose can pass the variable, CI sends its two lines via stdin.
+            if sys.argv[2:] not in ([], ["add"]):
+                raise SystemExit("Unexpected setup argument")
             data = os.environ.pop("APP_ADGUARDVPN_CLI_ACCOUNTS", None)
             accounts = parse(data or sys.stdin.read())
-            lock = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            lock = os.open(pool, os.O_RDONLY | os.O_DIRECTORY)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            existing = os.path.lexists(pool)
-            manifest = pool / ".enabled"
-            if existing and (pool.is_symlink() or manifest.is_symlink() or not manifest.is_file()):
-                raise SystemExit("Legacy account pool preserved. Refusing to replace unknown aliases.")
-            stage = Path(tempfile.mkdtemp(prefix=".accounts-", dir=root))
-            added = 0
-            try:
-                for i, (alias, account) in enumerate(accounts.items(), 1):
-                    if os.path.lexists(pool / alias):
-                        validate(pool / alias)
-                        continue
-                    dest = stage / alias
+            current = {p.name.casefold(): p.name for p in pool.iterdir() if not p.name.startswith(".")}
+            if sys.argv[2:] and not current:
+                raise SystemExit("Empty account directory. Migrate existing accounts before add.")
+            pending = {}
+            for name, account in accounts.items():
+                domain = account["username"].split("@")[1].lower()
+                if name.casefold() in current:
+                    if current[name.casefold()] != name:
+                        raise SystemExit("Case-conflicting email prefix")
+                    validate(pool / name, domain)
+                else:
+                    pending[name] = (account, domain)
+            # Stage every login before publishing any directory. Existing profiles remain untouched.
+            with tempfile.TemporaryDirectory(prefix=".setup-", dir=pool) as tmp:
+                stage = Path(tmp)
+                for i, (name, (account, domain)) in enumerate(pending.items(), 1):
+                    dest = stage / name
                     dest.mkdir(mode=0o700)
                     if profile.exists():
                         shutil.rmtree(profile)
-                    print(f"Generating account {i}/{len(accounts)}")
-                    try:
-                        result = subprocess.run(
-                            [sys.executable, "-I", "-u", "-c", sys.argv[1], str(dest)],
-                            input=json.dumps(account).encode(), timeout=180)
-                    except subprocess.TimeoutExpired:
-                        raise SystemExit(f"Timeout on account {i}. No list published.") from None
+                    print(f"Generating account {i}/{len(pending)}")
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-u", "-c", sys.argv[1], str(dest)],
+                        input=json.dumps(account).encode(), timeout=180)
                     if result.returncode:
-                        raise SystemExit(f"Account {i} failed. No list published.")
-                    validate(dest)
-                    added += 1
-                # No new account becomes eligible until the whole batch is verified.
-                enabled = stage / ".enabled"
-                enabled.write_text("".join(name + "\n" for name in accounts), encoding="ascii")
-                if existing:
-                    for name in accounts:
-                        if (stage / name).is_dir():
-                            (stage / name).rename(pool / name)
-                    enabled.replace(manifest)
-                else:
-                    stage.rename(pool)
-                print(f"AdGuard pool ready count={len(accounts)} added={added}")
-            finally:
-                if stage.exists():
-                    shutil.rmtree(stage)
+                        raise SystemExit(f"Account {i} failed. No accounts added.")
+                    (dest / ".domain").write_text(domain, encoding="ascii")
+                    validate(dest, domain)
+                published = []
+                try:
+                    for name in pending:
+                        if os.path.lexists(pool / name):
+                            raise SystemExit("Account directory already exists")
+                        (stage / name).rename(pool / name)
+                        published.append(name)
+                except BaseException:
+                    for name in reversed(published):
+                        (pool / name).rename(stage / name)
+                    raise
+            print(f"AdGuard pool ready requested={len(accounts)} added={len(pending)}")
 
         try:
             generate()
@@ -510,13 +523,12 @@ services:
     devices:
       - /dev/net/tun:/dev/net/tun
     volumes:
-      - type: volume
-        source: accounts
-        target: /run/adguard-account
+      - type: bind
+        source: *account_dir
+        target: /accounts
         read_only: true
-        volume:
-          nocopy: true
-          subpath: "adguard"
+        bind:
+          create_host_path: false
       - type: volume
         source: warp_start
         target: /run/warp-start
@@ -538,27 +550,13 @@ services:
         echo "shared network MAC=PASS"
 
         # BEGIN ADGUARD ACCOUNT SELECTION
-        # 旧卷按目录选择，新卷仅使用已发布的列表。排除 _active 及临时目录。
-        enabled=/run/adguard-account/.enabled
-        # 清单损坏时禁止重新激活已移除的账号。旧版仅含别名目录和 _active。
-        if [ -e "$$enabled" ] || [ -L "$$enabled" ]; then
-          if [ -L "$$enabled" ] || [ ! -f "$$enabled" ] || [ ! -s "$$enabled" ] || [ ! -r "$$enabled" ]; then
-            echo "Invalid AdGuard account list" >&2
-            exit 1
-          fi
-        fi
+        # 仅使用独立账号目录。忽略隐藏目录、临时文件、停用目录及符号链接。
         set --
-        for account in /run/adguard-account/[A-Za-z]*; do
+        for account in /accounts/[A-Za-z0-9]*; do
           [ -d "$$account" ] && [ ! -L "$$account" ] || continue
-          alias_name=$${account##*/}
-          case "$$alias_name" in *[!A-Za-z0-9_]*) continue ;; esac
-          [ "$${#alias_name}" -le 48 ] || continue
-          if [ -f "$$enabled" ]; then
-            grep -Fxq "$$alias_name" "$$enabled" || continue
-          elif printf '%s\n' "$$alias_name" | grep -Eq '^acct_[0-9a-f]{32}$$'; then
-            echo "Missing AdGuard account list" >&2
-            exit 1
-          fi
+          name=$${account##*/}
+          case "$$name" in *[!A-Za-z0-9._+-]*) continue ;; esac
+          [ "$${#name}" -le 64 ] || continue
           conf="$$account/adguardvpn-cli.conf"
           [ -f "$$conf" ] && [ ! -L "$$conf" ] && [ -s "$$conf" ] && [ -r "$$conf" ] || continue
           set -- "$$@" "$$conf"
@@ -581,15 +579,17 @@ services:
         fi
         shift "$$index"
         selected=$$1
-        echo "AdGuard account selection $$((index + 1))/$$count"
+        echo "AdGuard eligible accounts=$$count"
 
         # 只修改容器内副本，设置运行参数前检查复制结果。
         umask 077
         dir=/root/.local/share/adguardvpn-cli
         mkdir -p "$$dir"
-        cp "$$selected" "$$dir/adguardvpn-cli.conf"
+        cp "$$selected" "$$dir/adguardvpn-cli.conf" 2>/dev/null
         chmod 600 "$$dir/adguardvpn-cli.conf"
         cmp -s "$$selected" "$$dir/adguardvpn-cli.conf"
+        set --
+        unset account name conf selected index uuid value
         echo "AdGuard read-only file copied equality=PASS"
         # END ADGUARD ACCOUNT SELECTION
 
@@ -888,7 +888,6 @@ networks:
   warp_net:
     external: true
 volumes:
-  accounts: {}
   warp_state_8119: {}
   warp_start: {}
   warp_state_8120: {}
