@@ -212,13 +212,13 @@ services:
           adguardvpn-cli config set-bound-if-override CloudflareWARP
 
           # 日志与通知
-          adguardvpn-cli config set-debug-logging off
+          adguardvpn-cli config set-debug-logging on
           adguardvpn-cli config set-show-hints off
           adguardvpn-cli config set-show-notifications off
         } </dev/null >/dev/null
 
         echo "AdGuard starting QUIC bound to CloudflareWARP"
-        exec adguardvpn-cli connect --location Dallas --no-fork
+        exec adguardvpn-cli connect --location Dallas --no-fork --verbose
 
   # 入口仍按客户端来源 IP 放行，父代理认证由 3proxy 完成。
   3proxy_8119:

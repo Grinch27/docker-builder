@@ -1477,9 +1477,6 @@ jobs:
           test "$ADGUARD_CONFIG" = "$deploy_dir/adguardvpn-cli.conf"
           config_before="$(sudo sha256sum -- "$ADGUARD_CONFIG")"
           set +x
-          # R1.5 requires H3 trace evidence. Only this disposable runner copy enables verbose output.
-          sed -i -e 's/set-debug-logging off$/set-debug-logging on/' \
-            -e 's/connect --location Dallas --no-fork$/connect --location Dallas --no-fork --verbose/' "$compose_file"
           docker compose -f "$compose_file" up -d
           [[ "$(compose ps --status running --services | wc -l)" == 7 ]]
           echo 'Single Compose: 8119 + 8120 + 18120 running together=PASS'
