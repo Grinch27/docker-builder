@@ -121,7 +121,8 @@ services:
             for filename in ("adguardvpn-cli.conf", ".domain"):
                 cfg = (path / filename).lstat()
                 if not stat.S_ISREG(cfg.st_mode) or cfg.st_uid != 0 or not cfg.st_size or stat.S_IMODE(cfg.st_mode) != 0o600:
-                    raise SystemExit("Invalid account file")
+                    raise SystemExit(f"Invalid {filename} regular={stat.S_ISREG(cfg.st_mode)} uid={cfg.st_uid} "
+                                     f"nonempty={bool(cfg.st_size)} mode={stat.S_IMODE(cfg.st_mode):04o}")
             if (path / ".domain").read_text(encoding="ascii") != domain:
                 raise SystemExit("Email prefix belongs to a different domain")
 
@@ -158,7 +159,12 @@ services:
                         input=json.dumps(account).encode(), timeout=180)
                     if result.returncode:
                         raise SystemExit(f"Account {i} failed. No accounts added.")
-                    (dest / ".domain").write_text(domain, encoding="ascii")
+                    # Bind mounts can inherit a host default ACL. Enforce permissions before writing.
+                    with (dest / ".domain").open("x", encoding="ascii") as metadata:
+                        mode = stat.S_IMODE(os.fstat(metadata.fileno()).st_mode)
+                        os.fchmod(metadata.fileno(), 0o600)
+                        print(f"Domain metadata created mode={mode:04o} required=0600")
+                        metadata.write(domain)
                     validate(dest, domain)
                 published = []
                 try:
@@ -406,6 +412,9 @@ services:
             if not after_login or not config_bytes():
                 raise SystemExit("No config generated")
             with target.open("xb") as output:
+                mode = os.fstat(output.fileno()).st_mode & 0o7777
+                os.fchmod(output.fileno(), 0o600)
+                print(f"CLI config created mode={mode:04o} required=0600")
                 output.write(source.read_bytes())
             print("account verified, config exported")
         finally:

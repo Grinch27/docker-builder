@@ -1884,6 +1884,13 @@ jobs:
           [[ "$netns" == "$(sudo readlink "/proc/$inner_pid/ns/net")" ]]
           timeout 180s sudo nsenter -t "$warp_pid" -n -- sh -ec '
             until ss -H -4 -ltn "sport = :14666" | grep -Eq "[[:space:]]0[.]0[.]0[.]0:14666[[:space:]]"; do sleep 1; done'
+          # An independent cold start may expose the SOCKS listener before the WARP tunnel is up.
+          # Wait only in CI. Keep the independent namespace, MDM, DNS and business checks below.
+          timeout -k 2s 165s docker exec "$warp_id" sh -ec '
+            until test -d /sys/class/net/CloudflareWARP &&
+                  warp-cli --accept-tos status 2>/dev/null | grep -Fxq "Status update: Connected"; do
+              sleep 1
+            done' || { echo "8120 WARP did not become ready" >&2; exit 1; }
           compose exec -T warp_14666 warp-cli --accept-tos status | grep -Fx 'Status update: Connected'
           sudo nsenter -t "$warp_pid" -n -- ip link show dev CloudflareWARP >/dev/null
           compose exec -T warp_14666 cat /var/lib/cloudflare-warp/mdm.xml | sudo cmp -s "$RUNNER_TEMP/mdm.xml" -
