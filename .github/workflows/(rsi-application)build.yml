@@ -23,6 +23,10 @@ name: Docker RSI - Applications
         required: true
         type: string
         default: &initial_targets 'adguardvpn-cli:release,cloudflare-warp:latest'
+      mirror_generator:
+        description: Also publish the accepted adguardvpn-cli:release-python index to GHCR
+        type: boolean
+        default: false
       publish:
         description: Publish accepted targets to Docker Hub after diagnostics
         type: boolean
@@ -393,6 +397,19 @@ jobs:
               | grep -Fx "install ok installed $version"
             docker exec image-test test -x /bin/warp-svc
           fi
+          if [[ "$app_branch:$tag_repo" == adguardvpn-cli:release-python ]]; then
+            docker exec -i image-test python3 -I - <<'PYTHON'
+        import hmac
+        import pathlib
+        import pty
+        import termios
+
+        assert hasattr(termios, "tcsetwinsize")
+        for name in ("generate.py", "login.py"):
+            path = pathlib.Path("/opt/adguard-setup") / name
+            compile(path.read_bytes(), str(path), "exec")
+        PYTHON
+          fi
           docker cp "$PATH_app/test" image-test:/tmp/test
           docker exec --user 0 --workdir /tmp/test image-test /bin/sh /tmp/test/test.sh | tee "$evidence/test.log"
           cleanup
@@ -514,6 +531,8 @@ jobs:
     - plan
     - container-build
     - diagnostic-validate
+    outputs:
+      generator_digest: ${{ steps.publish.outputs.generator_digest }}
     # A failed sibling does not veto an accepted target. Never fall back to another attempt.
     if: >-
       ${{ !cancelled() && inputs.publish && github.event_name == 'workflow_dispatch' &&
@@ -548,7 +567,7 @@ jobs:
         name: container-acceptance-${{ matrix.app_branch }}-${{ matrix.tag_repo }}-a${{ github.run_attempt }}
         path: ${{ runner.temp }}/image-acceptance
     - name: Install regctl
-      run: |
+      run: &install_regctl |
         set -euo pipefail
         case "$RUNNER_ARCH" in
           X64) arch=amd64 ;;
@@ -560,9 +579,47 @@ jobs:
           "https://github.com/regclient/regclient/releases/download/v0.11.7/regctl-linux-$arch"
         chmod 0700 "$RUNNER_TEMP/regctl"
     - name: Publish and verify release index
+      id: publish
       env:
         DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
         DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
       run: |
         set -euo pipefail
         bash scripts/ci/publish-accepted-image.sh "$RUNNER_TEMP/image-acceptance"
+
+  publish-generator-ghcr:
+    name: Mirror the accepted release-python index to GHCR
+    needs: [runner-image, publish-image]
+    if: >-
+      github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && inputs.publish && inputs.mirror_generator &&
+      inputs.targets == 'adguardvpn-cli:release-python'
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: ghcr-adguardvpn-cli-release-python
+      cancel-in-progress: false
+    steps:
+    - name: Install regctl
+      run: *install_regctl
+    - name: Copy the verified Docker Hub index by digest and read it back
+      env:
+        PACKAGE_TOKEN: ${{ github.token }}
+        DIGEST: ${{ needs.publish-image.outputs.generator_digest }}
+      run: |
+        set -euo pipefail
+        [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+        ref=grinch27/adguardvpn-cli:release-python
+        regctl="$RUNNER_TEMP/regctl"
+        [[ "$("$regctl" manifest head "docker.io/$ref" --require-list)" == "$DIGEST" ]]
+        [[ "$(git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)" == "$GITHUB_SHA" ]]
+        umask 077
+        export REGCTL_CONFIG="$RUNNER_TEMP/ghcr-config.json"
+        trap 'rm -f "$REGCTL_CONFIG"' EXIT
+        printf '%s\n' "$PACKAGE_TOKEN" | "$regctl" registry login ghcr.io --user "$GITHUB_ACTOR" --pass-stdin
+        unset PACKAGE_TOKEN
+        "$regctl" image copy "docker.io/${ref%:*}@$DIGEST" "ghcr.io/$ref"
+        [[ "$("$regctl" manifest head "ghcr.io/$ref" --require-list)" == "$DIGEST" ]]
+        echo "Published ghcr.io/$ref $DIGEST" | tee -a "$GITHUB_STEP_SUMMARY"

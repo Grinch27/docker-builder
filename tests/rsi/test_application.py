@@ -37,7 +37,7 @@ class ApplicationTests(unittest.TestCase):
             path = Path(directory) / "out"
             for request, count, platforms in [(default, 2, 4), ("cloudflare-warp", 1, 2),
                                               ("samba:alpine,curl", 2, 4), ("daily", 24, 42),
-                                              ("all", 30, 52)]:
+                                              ("adguardvpn-cli:release-python", 1, 2), ("all", 31, 54)]:
                 path.write_text("")
                 result = shell(script, TARGETS=request, GITHUB_EVENT_NAME="workflow_dispatch",
                                GITHUB_OUTPUT=str(path))

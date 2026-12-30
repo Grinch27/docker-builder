@@ -122,6 +122,9 @@ for delay in 0 2 4 8 16; do
      verify_versions "$published_ref"; then
     printf 'Published %s version=%s platforms=%s %s\n' \
       "$target" "$version" "$arch_branch" "$digest" | tee -a "$GITHUB_STEP_SUMMARY"
+    if [[ "$target" == docker.io/grinch27/adguardvpn-cli:release-python ]]; then
+      echo "generator_digest=$digest" >> "$GITHUB_OUTPUT"
+    fi
     exit 0
   fi
   printf 'Waiting for Docker Hub read-back of %s index %s (tag returned %s)\n' \

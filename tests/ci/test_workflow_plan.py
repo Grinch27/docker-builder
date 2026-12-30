@@ -76,14 +76,14 @@ class WorkflowPlanTests(unittest.TestCase):
                          [('samba', 'alpine'), ('aria2', 'latest')])
         self.assertEqual([r['arch_branch'] for r in rows], ['linux/amd64,linux/arm64'] * 2)
 
-    def test_all_covers_30_targets_and_52_platform_combinations_exactly_once(self):
+    def test_all_covers_31_targets_and_54_platform_combinations_exactly_once(self):
         rows = self.make(targets='all')['build_targets']['include']
         actual = [(r['app_branch'], r['build_tag'], p) for r in rows for p in r['arch_branch'].split(',')]
         expected = {(app, catalog.target_tag(t), p) for app, meta in self.config['apps'].items()
                     for t in meta['targets'] for p in meta['platforms']}
         self.assertEqual(set(actual), expected)
         self.assertEqual(len(actual), len(set(actual)))
-        self.assertEqual((len(rows), len(actual), len({r['app_branch'] for r in rows})), (30, 52, 24))
+        self.assertEqual((len(rows), len(actual), len({r['app_branch'] for r in rows})), (31, 54, 24))
 
     def test_representative_subset_needs_no_second_builder(self):
         rows = self.make(targets='aria2,samba:alpine,vlmcsd,runner:actions-slim')['build_targets']['include']
@@ -95,7 +95,7 @@ class WorkflowPlanTests(unittest.TestCase):
         del config['apps']['vlmcsd']
         with self.assertRaises(ValueError):
             workflow_plan.plan(config, 'workflow_dispatch', {})
-        self.assertEqual(len(workflow_plan.plan(config, 'workflow_dispatch', {'targets':'all'})['build_targets']['include']), 29)
+        self.assertEqual(len(workflow_plan.plan(config, 'workflow_dispatch', {'targets':'all'})['build_targets']['include']), 30)
 
     def test_duplicate_catalog_targets_fail_before_outputs(self):
         config = copy.deepcopy(self.config)
@@ -200,7 +200,7 @@ class WorkflowPlanTests(unittest.TestCase):
             with mock.patch.dict(os.environ,env), mock.patch('builtins.print'):
                 workflow_plan.main()
             values = dict(line.split('=',1) for line in output.read_text().splitlines())
-            self.assertEqual(len(json.loads(values['build_targets'])['include']),30)
+            self.assertEqual(len(json.loads(values['build_targets'])['include']),31)
             self.assertEqual(set(values), {'build', 'monitor',
                                            'version_matrix', 'build_targets', 'images', 'image_platforms'})
             output.unlink()

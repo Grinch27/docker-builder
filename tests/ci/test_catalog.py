@@ -117,7 +117,7 @@ class CatalogTests(unittest.TestCase):
     def test_catalog_covers_exactly_all_app_directories(self):
         stats = catalog.validate(self.config, ROOT)
         self.assertEqual(stats["apps"], 24)
-        self.assertEqual(stats["targets"], 30)
+        self.assertEqual(stats["targets"], 31)
         dirs = {x.name for x in (ROOT / "application").iterdir()
                 if x.is_dir() and not x.name.startswith(".")}
         self.assertEqual(dirs, set(self.config["apps"]))
@@ -144,8 +144,8 @@ class CatalogTests(unittest.TestCase):
                 path = catalog.resolve_dockerfile(ROOT, name, target['tag'])
                 self.assertEqual(path.parent, ROOT / 'application' / name)
                 files.append(path)
-        self.assertEqual(len(files), 30)
-        self.assertEqual(len({(p.stat().st_dev, p.stat().st_ino) for p in files}), 30)
+        self.assertEqual(len(files), 31)
+        self.assertEqual(len({(p.stat().st_dev, p.stat().st_ino) for p in files}), 31)
         altered = copy.deepcopy(self.config)
         altered['apps']['aria2']['targets'][0]['dockerfile'] = 'latest.Dockerfile'
         with self.assertRaisesRegex(ValueError, 'unknown target fields'):
@@ -155,9 +155,9 @@ class CatalogTests(unittest.TestCase):
         vs = catalog.matrix(self.config, "version")["include"]
         bs = catalog.matrix(self.config, "build")["include"]
         self.assertEqual(len(vs), 24)
-        self.assertEqual(len(bs), 30)
+        self.assertEqual(len(bs), 31)
         self.assertEqual({i["app_branch"] for i in vs}, set(self.config["apps"]))
-        self.assertEqual(len({(i["app_branch"], i["tag_repo"]) for i in bs}), 30)
+        self.assertEqual(len({(i["app_branch"], i["tag_repo"]) for i in bs}), 31)
         self.assertTrue(all(set(i) == {"app_branch", "tag_repo"} for i in vs + bs))
 
     def test_target_overrides(self):
@@ -505,7 +505,7 @@ class CatalogTests(unittest.TestCase):
                             updated.split(catalog.SUMMARY_START,1)[1].split(catalog.SUMMARY_END,1)[0])
         self.assertEqual(len(monitor_state.parse_readme_versions(updated)),24)
 
-    def test_build_commands_cover_all_30_targets_without_publish(self):
+    def test_build_commands_cover_all_31_targets_without_publish(self):
         text=(ROOT/'README.md').read_text(encoding='utf-8')
         self.assertEqual(text.count('<details><summary>Build</summary>'),24)
         for name, app in self.config['apps'].items():
