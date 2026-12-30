@@ -399,15 +399,14 @@ jobs:
           fi
           if [[ "$app_branch:$tag_repo" == adguardvpn-cli:release-python ]]; then
             docker exec -i image-test python3 -I - <<'PYTHON'
-        import hmac
-        import pathlib
-        import pty
-        import termios
+        import base64, fcntl, hashlib, hmac, json, os, pty, re, select
+        import shutil, signal, stat, subprocess, sys, tempfile, termios, time
+        from pathlib import Path
 
         assert hasattr(termios, "tcsetwinsize")
-        for name in ("generate.py", "login.py"):
-            path = pathlib.Path("/opt/adguard-setup") / name
-            compile(path.read_bytes(), str(path), "exec")
+        assert shutil.which("adguardvpn-cli")
+        assert not Path("/opt/adguard-setup/generate.py").exists()
+        assert not Path("/opt/adguard-setup/login.py").exists()
         PYTHON
           fi
           docker cp "$PATH_app/test" image-test:/tmp/test

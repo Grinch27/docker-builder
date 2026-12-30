@@ -896,7 +896,7 @@ jobs:
             --tag local/adguardvpn-cli:release \
             application/adguardvpn-cli
 
-      - name: (R0) Pull the published AdGuard release-python generator
+      - name: (R0) Prepare the AdGuard Python runtime and shared account selector
         id: adguard_generator
         if: ${{ !cancelled() && steps.adguardvpn-cli_build.outcome == 'success' }}
         timeout-minutes: 10
@@ -909,17 +909,22 @@ jobs:
           cp deploy/warp-adguardvpn/compose.yml "$root/compose.yml"
           docker pull --platform linux/amd64 grinch27/adguardvpn-cli:release-python
 
-          # Run in each consumer against a private copy. Keep the account file immutable.
-          cat > "$root/load.sh" <<'LOAD'
-          set -eu
-          umask 077
+          # Keep a single selector in Compose. Standalone experiments use it before their own protocol settings.
+          python3 -I - "$root" <<'PY'
+          import sys, textwrap
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          source = (root / "compose.yml").read_text()
+          section = source.split("# BEGIN ADGUARD ACCOUNT SELECTION\n", 1)[1]
+          body, end, _ = section.partition("# END ADGUARD ACCOUNT SELECTION")
+          if not end or not body.strip():
+              raise SystemExit("Missing Compose account selector")
+          (root / "load.sh").write_text("set -eu\n" + textwrap.dedent(body).replace("$$", "$").strip() + "\n")
+          PY
+          cat >> "$root/load.sh" <<'LOAD'
+          test "$count" -eq 2
           : "${SOCKS_PASSWORD:?Missing deployment SOCKS password}"
-          dir=/root/.local/share/adguardvpn-cli
-          mkdir -p "$dir"
-          test -s /tmp/adguardvpn-cli.conf
-          cp /tmp/adguardvpn-cli.conf "$dir/adguardvpn-cli.conf"
-          chmod 600 "$dir/adguardvpn-cli.conf"
-          cmp -s /tmp/adguardvpn-cli.conf "$dir/adguardvpn-cli.conf"
           {
             adguardvpn-cli config set-mode socks
             adguardvpn-cli config set-socks-port 14665
@@ -938,48 +943,65 @@ jobs:
           } </dev/null >/dev/null
           LOAD
 
+          # Only digests enter a private comparison file, never the CLI configuration or credentials.
+          cat > "$root/check-pool.sh" <<'CHECK'
+          set -eu
+          docker run --rm -i --network none --read-only --cap-drop ALL \
+            --mount "$ADGUARD_POOL_MOUNT" --entrypoint python3 grinch27/adguardvpn-cli:release-python -I - <<'PY'
+          from pathlib import Path
+          import hashlib, re, stat
+
+          root = Path("/run/adguard-account")
+          aliases = (root / ".enabled").read_text().splitlines()
+          assert len(aliases) == len(set(aliases)) == 2
+          digests = set()
+          for name in aliases:
+              assert re.fullmatch(r"acct_[a-f0-9]{32}", name)
+              directory = root / name
+              file = directory / "adguardvpn-cli.conf"
+              assert not directory.is_symlink() and stat.S_IMODE(directory.stat().st_mode) == 0o700
+              st = file.lstat()
+              assert st.st_uid == 0 and stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600 and st.st_size
+              digest = hashlib.sha256(file.read_bytes()).hexdigest()
+              digests.add(digest)
+              print(name, digest)
+          assert len(digests) == 2
+          PY
+          CHECK
 
       - name: (R0.2) Generate AdGuard VPN account configs via Compose
         id: adguard_accounts
         if: ${{ !cancelled() && steps.adguard_generator.outcome == 'success' }}
         env:
-          # Default: keep the existing TOTP account. For a batch, replace these three mappings
-          # with ADGUARD_ACCOUNTS_JSON: ${{ secrets.APP_ADGUARDVPN_CLI_ACCOUNTS }}
-          # Account fields: username, password, and optional Base32 totp.
-          ACCOUNT_secret_USERNAME: ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}
-          ACCOUNT_secret_PASSWORD: ${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}
-          ACCOUNT_secret_TOTP: ${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
-          ADGUARD_ACTIVE_ACCOUNT: ""  # Empty selects the first alias.
+          # Six individually masked fields, visible only during setup. Neither the list nor the fields enter GITHUB_ENV.
+          APP_ADGUARDVPN_CLI_ACCOUNTS: |-
+            ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME }}|${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD }}|${{ secrets.APP_ADGUARDVPN_CLI_TOTP }}
+            ${{ secrets.APP_ADGUARDVPN_CLI_USERNAME_2 }}|${{ secrets.APP_ADGUARDVPN_CLI_PASSWORD_2 }}|${{ secrets.APP_ADGUARDVPN_CLI_TOTP_2 }}
+        timeout-minutes: 9
         run: |
           set -euo pipefail
           set +x
           umask 077
           python3 -I -u - "$ADGUARD_ACCOUNT_ROOT" <<'PY'
-          import json, os, re, subprocess, sys
+          import json, os, subprocess, sys
           from pathlib import Path
 
           root = Path(sys.argv[1])
-          baseline = {field: os.environ.pop("ACCOUNT_secret_" + field.upper(), "")
-                      for field in ("username", "password", "totp")}
-          raw = os.environ.pop("ADGUARD_ACCOUNTS_JSON", None)
-          if raw is None:
-              raw = json.dumps({"secret": baseline})
-          try:
-              accounts = json.loads(raw)
-          except (ValueError, RecursionError):
-              raise SystemExit("Invalid account JSON") from None
-          if not isinstance(accounts, dict) or not accounts:
-              raise SystemExit("Expected a non-empty account object")
-          active = os.environ.get("ADGUARD_ACTIVE_ACCOUNT") or next(iter(accounts))
-          if active not in accounts or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,47}", active):
-              raise SystemExit("Invalid active account")
+          raw = os.environ.pop("APP_ADGUARDVPN_CLI_ACCOUNTS")
+          rows = raw.splitlines()
+          if len(rows) != 2:
+              raise SystemExit("Exactly two single-line AdGuard accounts required")
+          seen = set()
+          for n, row in enumerate(rows, 1):
+              user, left, rest = row.partition("|")
+              password, right, seed = rest.rpartition("|")
+              if not (left and right and user.strip() and password.strip() and seed.strip()):
+                  raise SystemExit(f"Missing AdGuard username, password or TOTP for account {n}")
+              seen.add(user.strip().casefold())
+          if len(seen) != 2:
+              raise SystemExit("Two distinct AdGuard usernames required")
 
-          # Pass only stdin to the deployment generator. It validates the entire batch before publishing.
           compose = ["docker", "compose", "-f", str(root / "compose.yml")]
-          subprocess.run(compose + ["run", "--rm", "-T", "--no-deps", "--name", "adguardvpn_setup", "adguardvpn_setup"],
-                         input=raw.encode(), check=True)
-          # Only standalone CI experiments still need a private runner copy.
-          # Read the selected account from the same volume used by the seven services.
           model = json.loads(subprocess.check_output(compose + ["--profile", "setup", "config", "--format", "json"]))
           assert set(model["services"]) == {"adguardvpn_setup", "warp_14665", "adguardvpn_14665", "3proxy_8119",
                                              "warp_14666", "3proxy_14666", "3proxy_8120", "3proxy_18120"}
@@ -990,22 +1012,24 @@ jobs:
           for name in ("warp_14665", "warp_14666"):
               assert "EOF_MDM" in model["services"][name]["command"][-1]
           volume = model["volumes"]["accounts"]["name"]
-          config = root / "adguardvpn-cli.conf"
-          with config.open("xb") as output:
-              subprocess.run(["docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
-                              "--mount", f"type=volume,src={volume},dst=/out,readonly",
-                              "python:3-alpine", "cat", f"/out/adguard/{active}/adguardvpn-cli.conf"],
-                             stdout=output, check=True)
-          # Consumers drop all capabilities and run as UID 0. Keep the copy root-only.
-          subprocess.run(["sudo", "chown", "0:0", str(config)], check=True)
-          print("Single Compose: no host binds, account volume and inline WARP MDM=PASS")
-          if not config.is_file() or not config.stat().st_size:
-              raise SystemExit("Missing generated account config")
+          setup = model["services"]["adguardvpn_setup"]
+          assert not (setup.get("environment") or {}).get("APP_ADGUARDVPN_CLI_ACCOUNTS")
+          assert setup["command"][:4] == ["python3", "-I", "-u", "-c"]
+          for code in setup["command"][4:]:
+              compile(code, "<compose setup>", "exec")
+          mount = next(v for v in model["services"]["adguardvpn_14665"]["volumes"] if v["source"] == "accounts")
+          assert mount["read_only"] and mount["volume"]["subpath"] == "adguard"
+          # The old and new release-python images both run the embedded logic. Send the list only via stdin.
+          subprocess.run(compose + ["run", "--rm", "-T", "--no-deps", "--name", "adguardvpn_setup", "adguardvpn_setup"],
+                         input=raw.encode(), check=True)
+          pool_mount = f"type=volume,src={volume},dst=/run/adguard-account,volume-subpath=adguard,readonly"
+          with (root / "pool.before").open("xb") as snapshot:
+              subprocess.run(["bash", str(root / "check-pool.sh")], check=True, stdout=snapshot,
+                             env=dict(os.environ, ADGUARD_POOL_MOUNT=pool_mount))
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
-              print(f"ADGUARD_CONFIG={config}", file=out)
+              print(f"ADGUARD_POOL_MOUNT={pool_mount}", file=out)
               print(f"ADGUARD_INIT={root / 'load.sh'}", file=out)
-              print(f"ADGUARD_ACTIVE_ACCOUNT={active}", file=out)
-          print(f"R0.2 generated={len(accounts)} active={active}")
+          print("R0.2 verified=2 distinct configurations, read-only pool=PASS")
           PY
 
       - name: (R0) Test AdGuard VPN standalone (60s)
@@ -1026,7 +1050,8 @@ jobs:
             fi
             exit "$(( rc != 0 ? rc : cleanup_rc ))"
           }
-          test -s "$ADGUARD_CONFIG"
+          test -s "$ADGUARD_INIT"
+          test -n "$ADGUARD_POOL_MOUNT"
           docker run --detach \
             --name adguardvpn-cli \
             --platform linux/amd64 \
@@ -1037,7 +1062,7 @@ jobs:
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
-            --volume "$ADGUARD_CONFIG:/tmp/adguardvpn-cli.conf:ro" \
+            --mount "$ADGUARD_POOL_MOUNT" \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:release -euxc 'exec sleep infinity'
           trap cleanup EXIT
@@ -1050,7 +1075,7 @@ jobs:
           docker exec --detach adguardvpn-cli /bin/sh -euxc '
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
             '
-          timeout --kill-after 3s 60s docker logs --follow --timestamps adguardvpn-cli || [[ $? == 124 ]]
+          timeout --kill-after 3s 60s docker logs --follow --timestamps adguardvpn-cli >/dev/null 2>&1 || [[ $? == 124 ]]
           curl --disable --fail --silent --show-error \
             --proxy socks5h://127.0.0.1:14665 --noproxy '' \
             --proxy-user "$SOCKS_USERNAME:$SOCKS_PASSWORD" \
@@ -1318,7 +1343,8 @@ jobs:
           # Risk: registration or authentication reuse may fail; do not repeat login automatically.
           # Verify: use the same 60-second observation and SOCKS trace in R1 and R1.5.
           test -s "$RUNNER_TEMP/mdm.xml"
-          test -s "$ADGUARD_CONFIG"
+          test -s "$ADGUARD_INIT"
+          test -n "$ADGUARD_POOL_MOUNT"
           trap 'rc=$?; if (( rc != 0 )); then docker logs --timestamps warp-cli-r1 || true; timeout -k 1s 15s docker rm --force --volumes warp-cli-r1 || true; fi' EXIT
           docker run --detach \
             --name warp-cli-r1 \
@@ -1382,7 +1408,7 @@ jobs:
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
             --device /dev/net/tun:/dev/net/tun \
-            --volume "$ADGUARD_CONFIG:/tmp/adguardvpn-cli.conf:ro" \
+            --mount "$ADGUARD_POOL_MOUNT" \
             --entrypoint /bin/sh \
             local/adguardvpn-cli:release -euc 'exec sleep infinity'
           warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli-r1)"
@@ -1453,7 +1479,8 @@ jobs:
           set -euo pipefail
           test -n "${SOCKS_PASSWORD:?Missing job-local SOCKS password}"
           test -s "$RUNNER_TEMP/mdm.xml"
-          test -s "$ADGUARD_CONFIG"
+          test -s "$ADGUARD_INIT"
+          test -n "$ADGUARD_POOL_MOUNT"
           docker compose version
           umask 077
           deploy_dir="$ADGUARD_ACCOUNT_ROOT"
@@ -1465,17 +1492,17 @@ jobs:
             if (( rc != 0 )); then
               docker compose -f "$compose_file" ps -a || true
               timeout -k 1s 10s docker compose -f "$compose_file" logs --tail 80 --no-color 2>&1 |
-                grep -Ei 'WARP state=Connected|shared network MAC=PASS|file copied equality=PASS|[Pp]ermission denied|[Nn]ot found' || true
+                grep -Eo 'WARP state=Connected|shared network MAC=PASS|file copied equality=PASS|[Pp]ermission denied|[Nn]ot found' || true
             fi
-            timeout -k 1s 25s docker compose -f "$compose_file" down --volumes || down_rc=$?
+            timeout -k 1s 25s docker compose -f "$compose_file" down || down_rc=$?
             if (( down_rc == 0 )); then echo 'R1.5 cleanup=PASS'; fi
             if (( rc == 0 )); then rc=$down_rc; fi
             exit "$rc"
           }
           trap cleanup EXIT
           compose() { docker compose -f "$compose_file" "$@"; }
-          test "$ADGUARD_CONFIG" = "$deploy_dir/adguardvpn-cli.conf"
-          config_before="$(sudo sha256sum -- "$ADGUARD_CONFIG")"
+          # Keep the account volume through R1.7 for the standalone consumers that follow.
+          bash "$deploy_dir/check-pool.sh" | cmp -s "$deploy_dir/pool.before" -
           set +x
           docker compose -f "$compose_file" up -d
           [[ "$(compose ps --status running --services | wc -l)" == 7 ]]
@@ -1663,9 +1690,12 @@ jobs:
           echo 'P5-B shared network namespace=PASS'
           adguard_start="$(docker inspect -f '{{.State.StartedAt}}' "$adguard_id")"
           verify_chain R1.5 "$adguard_start"
-          [[ "$(sudo sha256sum -- "$ADGUARD_CONFIG")" == "$config_before" ]]
-          compose exec -T adguardvpn_14665 cat /run/adguard-account/adguardvpn-cli.conf | sudo cmp -s "$ADGUARD_CONFIG" -
-          echo 'P5-B generated AdGuard config unchanged=PASS'
+          docker logs --since "$adguard_start" "$adguard_id" 2>&1 | awk '
+            /^AdGuard account selection [12]\/2$/ {picked++; print}
+            /^AdGuard read-only file copied equality=PASS$/ {verified++}
+            END {exit !(picked == 1 && verified == 1)}'
+          bash "$deploy_dir/check-pool.sh" | cmp -s "$deploy_dir/pool.before" -
+          echo 'P5-B selected configuration copied and both originals unchanged=PASS'
           echo 'P5-B result=PASS (cleanup pending)'
           trap - EXIT  # Keep both chains running until the 8120 step.
 
@@ -1803,7 +1833,7 @@ jobs:
             trap - EXIT
             set +e
             if (( rc != 0 )); then compose ps -a; fi
-            timeout -k 2s 30s docker compose -f "$root/compose.yml" down --volumes || down_rc=$?
+            timeout -k 2s 30s docker compose -f "$root/compose.yml" down || down_rc=$?
             sudo rm -rf -- "$root" || down_rc=$?
             if (( rc == 0 )); then rc=$down_rc; fi
             exit "$rc"
@@ -1916,7 +1946,8 @@ jobs:
         run: |
           set -euo pipefail
           test -s "$RUNNER_TEMP/mdm.xml"
-          test -s "$ADGUARD_CONFIG"
+          test -s "$ADGUARD_INIT"
+          test -n "$ADGUARD_POOL_MOUNT"
           docker run --detach \
             --name warp-cli \
             --platform linux/amd64 \
@@ -1998,11 +2029,11 @@ jobs:
               --cap-drop ALL \
               --security-opt no-new-privileges:true \
               --device /dev/net/tun:/dev/net/tun \
-              --volume "$ADGUARD_CONFIG:/tmp/adguardvpn-cli.conf:ro" \
+              --mount "$ADGUARD_POOL_MOUNT" \
               --entrypoint /bin/sh \
               local/adguardvpn-cli:release -euxc 'exec sleep infinity'
             adguard_active=1
-            timeout --foreground -k 1s 180s docker logs --follow --timestamps adguardvpn-cli &
+            timeout --foreground -k 1s 180s docker logs --follow --timestamps adguardvpn-cli >/dev/null 2>&1 &
             adguard_logs=$!
             docker exec -i --env SOCKS_USERNAME --env SOCKS_PASSWORD adguardvpn-cli /bin/sh -eu < "$ADGUARD_INIT"
             timeout -k 1s 10s docker exec adguardvpn-cli adguardvpn-cli config set-protocol "$protocol"
@@ -2536,7 +2567,8 @@ jobs:
           : "${MAC_CONTAINER:?Missing fixed MAC}"
           : "${SOCKS_PASSWORD:?Missing existing SOCKS password}"
           sudo test -s "$RUNNER_TEMP/mdm.xml"
-          test -s "$ADGUARD_CONFIG"
+          test -s "$ADGUARD_INIT"
+          test -n "$ADGUARD_POOL_MOUNT"
           docker image inspect local/cloudflare-warp:latest local/adguardvpn-cli:release >/dev/null
           # R2/N6 or previous B1 may own resources. Do not adopt or remove them.
           for name in warp-cli adguardvpn-cli warp-cli-n6 warp-gateway "$warp_name" "$adguard_name"; do
@@ -2617,7 +2649,7 @@ jobs:
               --name "$adguard_name" --platform linux/amd64 --network "container:$warp_id" \
               --cap-drop ALL --security-opt no-new-privileges:true \
               --device /dev/net/tun:/dev/net/tun \
-              --volume "$ADGUARD_CONFIG:/tmp/adguardvpn-cli.conf:ro" \
+              --mount "$ADGUARD_POOL_MOUNT" \
               --entrypoint /bin/sh local/adguardvpn-cli:release -euc 'exec sleep infinity')"
             docker start "$adguard_id" >/dev/null
             docker exec -i --env SOCKS_USERNAME --env SOCKS_PASSWORD "$adguard_id" /bin/sh -eu < "$ADGUARD_INIT"
@@ -3223,7 +3255,7 @@ jobs:
               --cap-drop ALL \
               --security-opt no-new-privileges:true \
               --device /dev/net/tun:/dev/net/tun \
-              --volume "$ADGUARD_CONFIG:/tmp/adguardvpn-cli.conf:ro" \
+              --mount "$ADGUARD_POOL_MOUNT" \
               --entrypoint /bin/sh \
               local/adguardvpn-cli:release -euc 'exec sleep infinity'
             adguard_active=1
@@ -3251,7 +3283,7 @@ jobs:
               adguard_ns ip -6 rule add priority 1000 oif warp0 lookup 100
             fi
             docker exec -i --env SOCKS_USERNAME --env SOCKS_PASSWORD adguard-gateway /bin/sh -eu < "$ADGUARD_INIT"
-            timeout --foreground -k 1s 360s docker logs --follow --timestamps adguard-gateway &
+            timeout --foreground -k 1s 360s docker logs --follow --timestamps adguard-gateway >/dev/null 2>&1 &
             adguard_logs=$!
           }
 
@@ -3489,12 +3521,17 @@ jobs:
         if: ${{ always() }}
         run: |
           set -euo pipefail
+          rc=0
           if [[ "${ADGUARD_ACCOUNT_ROOT:-}" == "$RUNNER_TEMP"/adguard-accounts.???????? ]]; then
-            if [[ -f "$ADGUARD_ACCOUNT_ROOT/compose.yml" ]]; then
-              docker compose -f "$ADGUARD_ACCOUNT_ROOT/compose.yml" --profile setup down --volumes
+            if [[ -n "${ADGUARD_POOL_MOUNT:-}" ]]; then
+              bash "$ADGUARD_ACCOUNT_ROOT/check-pool.sh" | cmp -s "$ADGUARD_ACCOUNT_ROOT/pool.before" - || rc=1
             fi
-            sudo rm -rf -- "$ADGUARD_ACCOUNT_ROOT"
+            if [[ -f "$ADGUARD_ACCOUNT_ROOT/compose.yml" ]]; then
+              docker compose -f "$ADGUARD_ACCOUNT_ROOT/compose.yml" --profile setup down --volumes || rc=1
+            fi
+            sudo rm -rf -- "$ADGUARD_ACCOUNT_ROOT" || rc=1
           fi
+          exit "$rc"
 
       - name: (R0) Release both VPN bridges
         if: ${{ always() }}
