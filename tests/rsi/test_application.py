@@ -58,7 +58,7 @@ class ApplicationTests(unittest.TestCase):
                                GITHUB_OUTPUT=str(path))
                 self.assertNotEqual(result.returncode, 0)
 
-    def test_push_builds_only_initial_pair_and_cannot_publish(self):
+    def test_push_builds_initial_pair_and_setup_when_needed_without_publish(self):
         trigger = FLOW.split("'on':", 1)[1].split("  workflow_dispatch:", 1)[0]
         self.assertIn("  push:\n    branches: [main]", trigger)
         self.assertIn("'.github/workflows/(rsi-application)build.yml'", trigger)
@@ -69,15 +69,32 @@ class ApplicationTests(unittest.TestCase):
         default = re.search(r"default: &initial_targets '([^']+)'", FLOW)[1]
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "out"
-            result = shell(step("Plan the full platform list for each target"),
-                           GITHUB_EVENT_NAME="push", GITHUB_OUTPUT=str(output),
-                           PUSH_TARGETS=default, TARGETS="all")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-            rows = json.loads(values["build_targets"])["include"]
-            self.assertEqual([(r["app_branch"], r["build_tag"]) for r in rows],
-                             [("adguardvpn-cli", "release"), ("cloudflare-warp", "latest")])
-            self.assertTrue(all(r["arch_branch"] == "linux/amd64,linux/arm64" for r in rows))
+            self.assertIn("'application/adguardvpn-cli/release-python.Dockerfile'", trigger)
+            self.assertIn("'deploy/warp-adguardvpn/compose.yml'", trigger)
+            initial = [("adguardvpn-cli", "release"), ("cloudflare-warp", "latest")]
+            for changed in ("", "deploy/warp-adguardvpn/compose.yml",
+                            "application/adguardvpn-cli/release-python.Dockerfile", "unknown"):
+                output.write_text("")
+                # Exercise the actual planner without depending on the checkout's commit history.
+                fixture = Path(directory) / "git"
+                fixture.write_text("""#!/bin/sh
+case "$1" in
+  cat-file) test "$CHANGED" != unknown ;;
+  diff) for path do if [ "$path" = "$CHANGED" ]; then echo "$path"; fi; done ;;
+  *) exit 1 ;;
+esac
+""")
+                fixture.chmod(0o700)
+                result = shell(step("Plan the full platform list for each target"),
+                               GITHUB_EVENT_NAME="push", GITHUB_OUTPUT=str(output),
+                               PUSH_BASE="before", PUSH_TARGETS=default, TARGETS="all",
+                               CHANGED=changed, PATH=directory + os.pathsep + os.environ["PATH"])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                rows = json.loads(values["build_targets"])["include"]
+                expected = initial + ([("adguardvpn-cli", "release-python")] if changed else [])
+                self.assertEqual([(r["app_branch"], r["build_tag"]) for r in rows], expected)
+                self.assertTrue(all(r["arch_branch"] == "linux/amd64,linux/arm64" for r in rows))
 
     def test_mesh_probe_checks_both_platforms(self):
         probe = catalog.embedded_meta_from_text((ROOT / "README.md").read_text())["cloudflare-warp"]

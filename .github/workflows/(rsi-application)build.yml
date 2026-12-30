@@ -1,4 +1,4 @@
-# Push validates the initial pair. Manual builds can select any README targets.
+# Push validates the initial pair plus release-python when its Dockerfile or Compose changes.
 # Each target exports only to the runner registry. Only the publishing job sees Docker Hub credentials.
 # The initial pair needs live amd64/arm64 acceptance. Never promote a partial platform set.
 name: Docker RSI - Applications
@@ -14,6 +14,8 @@ name: Docker RSI - Applications
       - 'scripts/ci/**'
       - 'README.md'
       - 'application/adguardvpn-cli/release.Dockerfile'
+      - 'application/adguardvpn-cli/release-python.Dockerfile'
+      - 'deploy/warp-adguardvpn/compose.yml'
       - 'application/adguardvpn-cli/.dockerignore'
       - 'application/cloudflare-warp/**'
   workflow_dispatch:
@@ -72,6 +74,7 @@ jobs:
     - uses: actions/checkout@main
       with:
         persist-credentials: false
+        fetch-depth: 2
     - name: Validate application inputs and archive contracts
       run: |
         set -euo pipefail
@@ -86,11 +89,13 @@ jobs:
       env:
         TARGETS: ${{ inputs.targets }}
         PUSH_TARGETS: *initial_targets
+        PUSH_BASE: ${{ github.event.before }}
       run: |
         # Use the shared selector without the retired workflow's push-to-daily rules.
         PYTHONPATH=scripts/ci python3 - <<'PY'
         import json
         import os
+        import subprocess
         from pathlib import Path
         import catalog
         import workflow_plan
@@ -101,6 +106,18 @@ jobs:
         targets = os.environ["PUSH_TARGETS" if event == "push" else "TARGETS"]
         if not targets.strip():
             raise SystemExit("Specify at least one target")
+        if event == "push":
+            # A shallow checkout might lack the parent of a multi-commit push. Include setup if uncertain.
+            before = os.environ.get("PUSH_BASE", "")
+            setup_inputs = ["application/adguardvpn-cli/release-python.Dockerfile", "deploy/warp-adguardvpn/compose.yml"]
+            if not before or subprocess.run(["git", "cat-file", "-e", before + "^{commit}"],
+                                            stderr=subprocess.DEVNULL).returncode:
+                include_setup = True
+            else:
+                changed = subprocess.check_output(["git", "diff", "--name-only", before, "HEAD", "--", *setup_inputs])
+                include_setup = bool(changed)
+            if include_setup:
+                targets += ",adguardvpn-cli:release-python"
         config = catalog.catalog_from_readme(Path("README.md"))
         plan = workflow_plan.plan(config, event, {"targets": targets}, push_targets=targets)
         rows = plan["build_targets"]["include"]

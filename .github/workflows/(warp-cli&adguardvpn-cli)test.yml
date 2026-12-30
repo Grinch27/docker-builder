@@ -19,6 +19,7 @@ name: "(warp-cli&adguardvpn-cli)test"
       - 'deploy/warp-adguardvpn/compose.yml'
       - 'application/cloudflare-warp/latest.Dockerfile'
       - 'application/adguardvpn-cli/release.Dockerfile'
+      - 'application/adguardvpn-cli/release-python.Dockerfile'
 
 run-name: >-
   WARP & AdGuard VPN -
@@ -907,7 +908,19 @@ jobs:
           root="$(mktemp -d "$RUNNER_TEMP/adguard-accounts.XXXXXXXX")"
           echo "ADGUARD_ACCOUNT_ROOT=$root" >> "$GITHUB_ENV"
           cp deploy/warp-adguardvpn/compose.yml "$root/compose.yml"
-          docker pull --platform linux/amd64 grinch27/adguardvpn-cli:release-python
+          # Build from this checkout before Secrets enter the job step. The Compose tag stays local.
+          docker buildx build --platform linux/amd64 --pull=false --load \
+            --file application/adguardvpn-cli/release-python.Dockerfile \
+            --build-arg base_image=local/adguardvpn-cli:release \
+            --tag grinch27/adguardvpn-cli:release-python application/adguardvpn-cli
+          docker run --rm -i --pull never --network none --read-only --cap-drop ALL \
+            --entrypoint python3 grinch27/adguardvpn-cli:release-python -I - <<'CHECK_RUNTIME'
+          import fcntl, hmac, pty, shutil, termios
+          from pathlib import Path
+          assert hasattr(termios, "tcsetwinsize") and shutil.which("adguardvpn-cli")
+          assert not any((Path("/opt/adguard-setup") / f).exists() for f in ("generate.py", "login.py"))
+          print("release-python local build and CLI runtime=PASS")
+          CHECK_RUNTIME
 
           # Keep a single selector in Compose. Standalone experiments use it before their own protocol settings.
           python3 -I - "$root" <<'PY'
@@ -946,7 +959,7 @@ jobs:
           # Only digests enter a private comparison file, never the CLI configuration or credentials.
           cat > "$root/check-pool.sh" <<'CHECK'
           set -eu
-          docker run --rm -i --network none --read-only --cap-drop ALL \
+          docker run --rm -i --pull never --network none --read-only --cap-drop ALL \
             --mount "$ADGUARD_POOL_MOUNT" --entrypoint python3 grinch27/adguardvpn-cli:release-python -I - <<'PY'
           from pathlib import Path
           import hashlib, re, stat
@@ -1019,8 +1032,11 @@ jobs:
               compile(code, "<compose setup>", "exec")
           mount = next(v for v in model["services"]["adguardvpn_14665"]["volumes"] if v["source"] == "accounts")
           assert mount["read_only"] and mount["volume"]["subpath"] == "adguard"
-          # The old and new release-python images both run the embedded logic. Send the list only via stdin.
-          subprocess.run(compose + ["run", "--rm", "-T", "--no-deps", "--name", "adguardvpn_setup", "adguardvpn_setup"],
+          # Never print rendered Compose or pass the account list to Docker as an argument.
+          assert setup["pull_policy"] == "never" and len(setup["command"]) == 6
+          assert not any("APP_ADGUARDVPN_CLI_ACCOUNTS" in (service.get("environment") or {})
+                         for name, service in model["services"].items() if name != "adguardvpn_setup")
+          subprocess.run(compose + ["run", "--rm", "-T", "--no-deps", "--pull", "never", "--name", "adguardvpn_setup", "adguardvpn_setup"],
                          input=raw.encode(), check=True)
           pool_mount = f"type=volume,src={volume},dst=/run/adguard-account,volume-subpath=adguard,readonly"
           with (root / "pool.before").open("xb") as snapshot:

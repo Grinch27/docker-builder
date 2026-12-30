@@ -7,9 +7,10 @@
 # 初始化或更新账号池时，先释放 WARP A 的 MAC。仅 setup 读取 APP_ADGUARDVPN_CLI_ACCOUNTS。
 # 每行 用户名|密码|Base32密钥，未启用 TOTP 时保留末尾 |。可从密码管理器导出此变量。
 #   docker pull --platform linux/amd64 grinch27/adguardvpn-cli:release-python
-#   docker compose -f compose.yml run --rm -T --no-deps adguardvpn_setup
+#   docker compose -f compose.yml run --rm -T --no-deps --pull never adguardvpn_setup
 #   unset APP_ADGUARDVPN_CLI_ACCOUNTS
 # 也可不设变量，直接通过 stdin 输入相同的多行文本。勿打印 config 或 inspect。
+# CI 通过标准输入提供两行，使用当前提交构建的本地镜像。日常 down / up 无需再运行 setup。
 # 仅登录新增账号，按用户名复用旧配置。移除的账号退出抽取，原文件保留。旧版卷只读兼容，禁止覆盖。
 # 两个 WARP 的 command 直接生成 tunnelonly MDM。首次启动或重建前提供以下环境变量。
 # 从密码管理器导入 APP_WARP_CLI_ORGANIZATION、APP_WARP_CLI_CLIENT_ID、APP_WARP_CLI_CLIENT_SECRET。
@@ -119,7 +120,8 @@ services:
             lock = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             existing = os.path.lexists(pool)
-            if existing and (pool.is_symlink() or not (pool / ".enabled").is_file()):
+            manifest = pool / ".enabled"
+            if existing and (pool.is_symlink() or manifest.is_symlink() or not manifest.is_file()):
                 raise SystemExit("Legacy account pool preserved. Refusing to replace unknown aliases.")
             stage = Path(tempfile.mkdtemp(prefix=".accounts-", dir=root))
             added = 0
@@ -150,7 +152,7 @@ services:
                     for name in accounts:
                         if (stage / name).is_dir():
                             (stage / name).rename(pool / name)
-                    enabled.replace(pool / ".enabled")
+                    enabled.replace(manifest)
                 else:
                     stage.rename(pool)
                 print(f"AdGuard pool ready count={len(accounts)} added={added}")
@@ -538,6 +540,13 @@ services:
         # BEGIN ADGUARD ACCOUNT SELECTION
         # 旧卷按目录选择，新卷仅使用已发布的列表。排除 _active 及临时目录。
         enabled=/run/adguard-account/.enabled
+        # 清单损坏时禁止重新激活已移除的账号。旧版仅含别名目录和 _active。
+        if [ -e "$$enabled" ] || [ -L "$$enabled" ]; then
+          if [ -L "$$enabled" ] || [ ! -f "$$enabled" ] || [ ! -s "$$enabled" ] || [ ! -r "$$enabled" ]; then
+            echo "Invalid AdGuard account list" >&2
+            exit 1
+          fi
+        fi
         set --
         for account in /run/adguard-account/[A-Za-z]*; do
           [ -d "$$account" ] && [ ! -L "$$account" ] || continue
@@ -546,6 +555,9 @@ services:
           [ "$${#alias_name}" -le 48 ] || continue
           if [ -f "$$enabled" ]; then
             grep -Fxq "$$alias_name" "$$enabled" || continue
+          elif printf '%s\n' "$$alias_name" | grep -Eq '^acct_[0-9a-f]{32}$$'; then
+            echo "Missing AdGuard account list" >&2
+            exit 1
           fi
           conf="$$account/adguardvpn-cli.conf"
           [ -f "$$conf" ] && [ ! -L "$$conf" ] && [ -s "$$conf" ] && [ -r "$$conf" ] || continue

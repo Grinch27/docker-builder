@@ -1,3 +1,4 @@
+# Compose supplies both setup scripts at run time. No account data or login logic in this layer.
 ARG base_image=grinch27/adguardvpn-cli:release
 FROM ${base_image}
 LABEL org.opencontainers.image.source="https://github.com/Grinch27/docker-builder"
