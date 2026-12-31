@@ -1,7 +1,7 @@
 # 8119 AdGuard VPN + 8120 WARP + 18120 域名分流 · Linux amd64 · rootful Docker + Compose v5 + BuildKit + /dev/net/tun
 # 单文件部署。已有双栈外部桥 adguardvpn_net (10.53.0.1/24, fd53::1/64) 和 warp_net (10.54.0.1/24, fd54::1/64)。
-# 两桥各自的 .2 和下方 MAC 需空闲。六实例 DNSCrypt 独立运行，主 ECS 监听两个网关及 127.0.0.153:53，
-# Dallas 监听 127.0.0.154:53。网关须能直达。HTTP 8119/8120/18120 放行回环和 RFC1918，仅在可信网络使用。
+# 两桥各自的 .2 和下方 MAC 需空闲。六实例 DNSCrypt 独立运行，主 ECS 监听两个网关及 127.0.0.154:53，
+# Dallas 监听 127.0.0.155:53。网关须能直达。HTTP 8119/8120/18120 放行回环和 RFC1918，仅在可信网络使用。
 # 四个 3proxy 和一次性生成器只使用本地镜像。已有镜像时可跳过对应拉取步骤。
 #   docker pull --platform linux/amd64 3proxy/3proxy:busybox
 # 初始化或更新账号池时，先释放 WARP A 的 MAC。仅 setup 读取 APP_ADGUARDVPN_CLI_ACCOUNTS。
@@ -637,8 +637,8 @@ services:
     # depends_on: [adguardvpn_14665]
     network_mode: host
     dns:
-      - "127.0.0.154"
-      - "::ffff:127.0.0.154"
+      - "127.0.0.155"
+      - "::ffff:127.0.0.155"
     privileged: false
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
@@ -659,7 +659,7 @@ services:
         cat > /etc/3proxy/3proxy.cfg <<'EOF_3PROXY'
         log
         logformat "G%t result:%E client:%C requested:%Q port:%q parent:%R hops:%h"
-        nserver 127.0.0.154:53
+        nserver 127.0.0.155:53
         nscache 65536
         nscache6 65536
         auth iponly
@@ -808,8 +808,8 @@ services:
     # depends_on: [3proxy_14666]
     network_mode: host
     dns:
-      - "127.0.0.153"
-      - "::ffff:127.0.0.153"
+      - "127.0.0.154"
+      - "::ffff:127.0.0.154"
     privileged: false
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
@@ -830,7 +830,7 @@ services:
         cat > /etc/3proxy/3proxy.cfg <<'EOF_3PROXY'
         log
         logformat "G%t result:%E client:%C requested:%Q port:%q parent:%R hops:%h"
-        nserver 127.0.0.153:53
+        nserver 127.0.0.154:53
         nscache 65536
         nscache6 65536
         auth iponly
@@ -856,8 +856,8 @@ services:
     restart: unless-stopped
     network_mode: host
     dns:
-      - "127.0.0.153"
-      - "::ffff:127.0.0.153"
+      - "127.0.0.154"
+      - "::ffff:127.0.0.154"
     privileged: false
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]

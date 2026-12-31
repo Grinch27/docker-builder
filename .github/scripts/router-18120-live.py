@@ -62,8 +62,10 @@ def check(ids, host, path, port):
     assert len(routed) == 1 and f"result:00000 port:443 parent_port:{port} hops:1" in routed[0], "Wrong router hop"
     assert len(parent) == 1 and "result:00000 " in parent[0] and "parent:127.0.0.1 hops:1" in parent[0], service
     assert not any(" port:443 " in l for l in logs(ids[other], since)), "Other parent used"
-    assert any(q.get("host") == "127.0.0.1" and q.get("return") == "PASS" and q.get("cached") == "0"
-               for q in answered), "Fresh DNS answer missing from " + dns
+    assert any(q.get("host") == "127.0.0.1" and q.get("return") == "PASS" and (
+                   (q.get("cached") == "0" and q.get("server") == "google-doh")
+                   or (q.get("cached") == "1" and q.get("server") == "-"))
+               for q in answered), "DNS answer in request window missing from " + dns
     assert not list(queries(wrong_dns, since, host)), "Unexpected resolver also queried"
     print(f"18120 -> {port} -> {dns}: parent hop, DNS attribution and HTTPS PASS", flush=True)
 

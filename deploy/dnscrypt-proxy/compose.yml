@@ -1,0 +1,417 @@
+# Actions R0 / R3. Preload the release image and build the local test image first.
+# Both dual-stack bridge gateways must exist before starting dnscrypt_15341.
+# Host network. Only one stack per host. Check DNS readiness between stages.
+name: vpn-dnscrypt
+x-service: &service
+  image: local/dnscrypt-proxy:latest
+  platform: linux/amd64
+  pull_policy: never
+  restart: always
+  network_mode: host
+  privileged: false
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  cap_add: [NET_BIND_SERVICE]
+  logging:
+    driver: local
+    options:
+      max-size: "256k"
+      max-file: "2"
+  environment:
+    TZ: Asia/Shanghai
+  entrypoint: []
+
+services:
+  dnscrypt_15311:
+    <<: *service
+    container_name: dnscrypt_15311
+    image: grinch27/dnscrypt-proxy:latest
+    command:
+      - /bin/sh
+      - -euc
+      - |
+        umask 077
+        mkdir -p /etc/dnscrypt-proxy
+        cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+        server_names = ['google-doh']
+        listen_addresses = ['127.53.1.1:53', '[::1]:15311', '127.0.0.151:53']
+        max_clients = 1024
+        ipv4_servers = true
+        ipv6_servers = true
+        dnscrypt_servers = false
+        doh_servers = true
+        odoh_servers = false
+        require_dnssec = false
+        require_nolog = false
+        require_nofilter = false
+        disabled_server_names = []
+        force_tcp = false
+        http3 = false
+        http3_probe = false
+        timeout = 10000
+        keepalive = 30
+        edns_client_subnet = ['14.120.113.0/24', '240e:3b4:d030:7500::/56']
+        tls_disable_session_tickets = true
+        dnscrypt_ephemeral_keys = false
+        bootstrap_resolvers = [
+          '8.8.8.8:53',
+          '[2001:4860:4860::8888]:53',
+          '8.8.4.4:53',
+          '[2001:4860:4860::8844]:53',
+        ]
+        ignore_system_dns = true
+        netprobe_timeout = -1
+        netprobe_address = '8.8.8.8:53'
+        block_ipv6 = false
+        block_unqualified = false
+        block_undelegated = true
+        reject_ttl = 600
+        cache = true
+        cache_size = 8192
+        cache_min_ttl = 10800
+        cache_max_ttl = 86400
+        cache_neg_min_ttl = 10800
+        cache_neg_max_ttl = 86400
+        log_level = 2
+        use_syslog = false
+
+        [monitoring_ui]
+        enabled = false
+
+        [query_log]
+        file = '/dev/stdout'
+        format = 'ltsv'
+
+        [static.'google-doh']
+        stamp = 'sdns://AgAAAAAAAAAAAAAKZG5zLmdvb2dsZQovZG5zLXF1ZXJ5'
+        EOF
+        exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+
+  dnscrypt_15321:
+    <<: *service
+    container_name: dnscrypt_15321
+    command:
+      - /bin/sh
+      - -euc
+      - |
+        umask 077
+        mkdir -p /etc/dnscrypt-proxy
+        cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+        server_names = ['cisco', 'cisco-ipv6']
+        listen_addresses = ['127.53.2.1:53', '[::1]:15321', '127.0.0.152:53']
+        max_clients = 1024
+        ipv4_servers = true
+        ipv6_servers = true
+        dnscrypt_servers = true
+        doh_servers = false
+        odoh_servers = false
+        require_dnssec = true
+        require_nolog = false
+        require_nofilter = false
+        disabled_server_names = []
+        force_tcp = false
+        http3 = false
+        http3_probe = false
+        timeout = 10000
+        keepalive = 30
+        tls_disable_session_tickets = true
+        dnscrypt_ephemeral_keys = false
+        bootstrap_resolvers = ['127.53.1.1:53', '[::1]:15311']
+        ignore_system_dns = true
+        netprobe_timeout = -1
+        netprobe_address = '1.1.1.1:443'
+        block_ipv6 = false
+        block_unqualified = false
+        block_undelegated = true
+        reject_ttl = 600
+        cache = true
+        cache_size = 8192
+        cache_min_ttl = 60
+        cache_max_ttl = 86400
+        cache_neg_min_ttl = 60
+        cache_neg_max_ttl = 86400
+        log_level = 2
+        use_syslog = false
+
+        [monitoring_ui]
+        enabled = false
+
+        [query_log]
+        file = '/dev/stdout'
+        format = 'ltsv'
+
+        [sources.public-resolvers]
+        urls = [
+          'https://raw.githubusercontent.com/DNSCrypt/dnscrypt-resolvers/master/v3/public-resolvers.md',
+          'https://download.dnscrypt.info/dnscrypt-resolvers/v3/public-resolvers.md',
+        ]
+        cache_file = '/tmp/public-resolvers.md'
+        minisign_key = 'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3'
+        refresh_delay = 72
+        prefix = ''
+        EOF
+        exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+
+  dnscrypt_15331:
+    <<: *service
+    container_name: dnscrypt_15331
+    command:
+      - /bin/sh
+      - -euc
+      - |
+        umask 077
+        mkdir -p /etc/dnscrypt-proxy
+        cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+        server_names = [
+          'quad9-doh-ip4-port443-nofilter-ecs-pri',
+          'quad9-doh-ip4-port443-nofilter-ecs-alt',
+          'quad9-doh-ip6-port443-nofilter-ecs-pri',
+          'quad9-doh-ip6-port443-nofilter-ecs-alt',
+        ]
+        listen_addresses = ['127.53.3.1:53', '[::1]:15331']
+        max_clients = 1024
+        ipv4_servers = true
+        ipv6_servers = true
+        dnscrypt_servers = false
+        doh_servers = true
+        odoh_servers = false
+        require_dnssec = true
+        require_nolog = false
+        require_nofilter = false
+        disabled_server_names = []
+        force_tcp = false
+        http3 = false
+        http3_probe = false
+        timeout = 10000
+        keepalive = 30
+        tls_disable_session_tickets = true
+        dnscrypt_ephemeral_keys = false
+        bootstrap_resolvers = ['127.53.2.1:53', '[::1]:15321']
+        ignore_system_dns = true
+        netprobe_timeout = -1
+        netprobe_address = '1.1.1.1:443'
+        block_ipv6 = false
+        block_unqualified = false
+        block_undelegated = true
+        reject_ttl = 600
+        cache = true
+        cache_size = 8192
+        cache_min_ttl = 60
+        cache_max_ttl = 86400
+        cache_neg_min_ttl = 60
+        cache_neg_max_ttl = 86400
+        log_level = 2
+        use_syslog = false
+
+        [monitoring_ui]
+        enabled = false
+
+        [query_log]
+        file = '/dev/stdout'
+        format = 'ltsv'
+
+        [sources.quad9-resolvers]
+        urls = [
+          'https://raw.githubusercontent.com/Quad9DNS/dnscrypt-settings/main/dnscrypt/quad9-resolvers.md',
+          'https://quad9.net/dnscrypt/quad9-resolvers.md',
+        ]
+        cache_file = '/tmp/quad9-resolvers.md'
+        minisign_key = 'RWTp2E4t64BrL651lEiDLNon+DqzPG4jhZ97pfdNkcq1VDdocLKvl5FW'
+        refresh_delay = 72
+        prefix = 'quad9-'
+        EOF
+        exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+
+  dnscrypt_15332:
+    <<: *service
+    container_name: dnscrypt_15332
+    command:
+      - /bin/sh
+      - -euc
+      - |
+        umask 077
+        mkdir -p /etc/dnscrypt-proxy
+        cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+        server_names = ['google-doh']
+        listen_addresses = ['127.53.3.2:53', '[::1]:15332', '127.0.0.153:53']
+        max_clients = 1024
+        ipv4_servers = true
+        ipv6_servers = true
+        dnscrypt_servers = false
+        doh_servers = true
+        odoh_servers = false
+        require_dnssec = false
+        require_nolog = false
+        require_nofilter = false
+        disabled_server_names = []
+        force_tcp = false
+        http3 = false
+        http3_probe = false
+        timeout = 10000
+        keepalive = 30
+        tls_disable_session_tickets = true
+        dnscrypt_ephemeral_keys = false
+        bootstrap_resolvers = ['127.53.2.1:53', '[::1]:15321']
+        ignore_system_dns = true
+        netprobe_timeout = -1
+        netprobe_address = '1.1.1.1:443'
+        block_ipv6 = false
+        block_unqualified = false
+        block_undelegated = true
+        reject_ttl = 600
+        cache = true
+        cache_size = 8192
+        cache_min_ttl = 300
+        cache_max_ttl = 86400
+        cache_neg_min_ttl = 600
+        cache_neg_max_ttl = 86400
+        log_level = 2
+        use_syslog = false
+
+        [monitoring_ui]
+        enabled = false
+
+        [query_log]
+        file = '/dev/stdout'
+        format = 'ltsv'
+
+        [static.'google-doh']
+        stamp = 'sdns://AgAAAAAAAAAAAAAKZG5zLmdvb2dsZQovZG5zLXF1ZXJ5'
+        EOF
+        exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+
+  dnscrypt_15341:
+    <<: *service
+    container_name: dnscrypt_15341
+    command:
+      - /bin/sh
+      - -euc
+      - |
+        umask 077
+        mkdir -p /etc/dnscrypt-proxy
+        cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+        server_names = ['google-doh']
+        listen_addresses = [
+          '127.0.0.1:53',
+          '[::1]:53',
+          '127.53.4.1:53',
+          '[::1]:15341',
+          '127.0.0.154:53',
+          '10.53.0.1:53',
+          '[fd53::1]:53',
+          '10.54.0.1:53',
+          '[fd54::1]:53',
+        ]
+        max_clients = 1024
+        ipv4_servers = true
+        ipv6_servers = true
+        dnscrypt_servers = false
+        doh_servers = true
+        odoh_servers = false
+        require_dnssec = false
+        require_nolog = false
+        require_nofilter = false
+        disabled_server_names = []
+        force_tcp = false
+        http3 = false
+        http3_probe = false
+        timeout = 10000
+        keepalive = 30
+        tls_disable_session_tickets = true
+        dnscrypt_ephemeral_keys = false
+        bootstrap_resolvers = [
+          '127.53.3.2:53',
+          '[::1]:15332',
+          '127.53.3.1:53',
+          '[::1]:15331',
+        ]
+        ignore_system_dns = true
+        netprobe_timeout = -1
+        netprobe_address = '1.1.1.1:443'
+        block_ipv6 = false
+        block_unqualified = false
+        block_undelegated = true
+        reject_ttl = 600
+        cache = true
+        cache_size = 8192
+        cache_min_ttl = 10800
+        cache_max_ttl = 86400
+        cache_neg_min_ttl = 10800
+        cache_neg_max_ttl = 86400
+        log_level = 2
+        use_syslog = false
+
+        [monitoring_ui]
+        enabled = false
+
+        [query_log]
+        file = '/dev/stdout'
+        format = 'ltsv'
+
+        [static.'google-doh']
+        stamp = 'sdns://AgAAAAAAAAAAAAAKZG5zLmdvb2dsZQovZG5zLXF1ZXJ5'
+        EOF
+        exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
+
+  dnscrypt_15342:
+    <<: *service
+    container_name: dnscrypt_15342
+    command:
+      - /bin/sh
+      - -euc
+      - |
+        umask 077
+        mkdir -p /etc/dnscrypt-proxy
+        cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
+        server_names = ['google-doh']
+        listen_addresses = ['127.53.4.2:53', '[::1]:15342', '127.0.0.155:53']
+        max_clients = 1024
+        ipv4_servers = true
+        ipv6_servers = true
+        dnscrypt_servers = false
+        doh_servers = true
+        odoh_servers = false
+        require_dnssec = false
+        require_nolog = false
+        require_nofilter = false
+        disabled_server_names = []
+        force_tcp = false
+        http3 = false
+        http3_probe = false
+        timeout = 10000
+        keepalive = 30
+        tls_disable_session_tickets = true
+        dnscrypt_ephemeral_keys = false
+        bootstrap_resolvers = [
+          '127.53.3.2:53',
+          '[::1]:15332',
+          '127.53.3.1:53',
+          '[::1]:15331',
+        ]
+        ignore_system_dns = true
+        netprobe_timeout = -1
+        netprobe_address = '1.1.1.1:443'
+        block_ipv6 = false
+        block_unqualified = false
+        block_undelegated = true
+        reject_ttl = 600
+        cache = true
+        cache_size = 8192
+        cache_min_ttl = 10800
+        cache_max_ttl = 86400
+        cache_neg_min_ttl = 10800
+        cache_neg_max_ttl = 86400
+        log_level = 2
+        use_syslog = false
+
+        [monitoring_ui]
+        enabled = false
+
+        [query_log]
+        file = '/dev/stdout'
+        format = 'ltsv'
+
+        [static.'google-doh']
+        stamp = 'sdns://AgAAAAAAAAAAAAAKZG5zLmdvb2dsZQovZG5zLXF1ZXJ5'
+        EOF
+        exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml

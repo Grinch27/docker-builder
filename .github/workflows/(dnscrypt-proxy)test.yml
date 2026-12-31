@@ -17,6 +17,7 @@ name: "(dnscrypt-proxy)test"
       - '.github/workflows/(dnscrypt-proxy)test.yml'
       - '.github/scripts/dns-acceptance.sh'
       - '.github/scripts/dns_endpoints.py'
+      - 'deploy/dnscrypt-proxy/compose.yml'
 
 run-name: >-
   DNSCrypt Proxy -
@@ -33,14 +34,14 @@ defaults:
 env:
   DNS_TEST_DOMAIN: connectivity.cloudflareclient.com
   DNS_LOOPBACK: "127.0.0.1"
-  DNS_ECS_IP: "127.0.0.153"
-  DNS_DALLAS_IP: "127.0.0.154"
+  DNS_ECS_IP: "127.0.0.154"
+  DNS_DALLAS_IP: "127.0.0.155"
   DNS_PORT_SYSTEM: "53"
   # DNS_BOOTSTRAP_ALI_PRIMARY: "223.5.5.5:53"
   # DNS_BOOTSTRAP_ALI_SECONDARY: "223.6.6.6:53"
   DNS_BOOTSTRAP_GOOGLE_PRIMARY: "8.8.8.8:53"
   DNS_BOOTSTRAP_GOOGLE_SECONDARY: "8.8.4.4:53"
-  DNS_ALI_IMAGE: grinch27/dnscrypt-proxy:latest
+  DNS_SEED_IMAGE: grinch27/dnscrypt-proxy:latest
   DNS_PORT_R9_UNAVAILABLE: "15499"
   DEBIAN_FRONTEND: noninteractive
   DEBCONF_NONINTERACTIVE_SEEN: "true"
@@ -258,8 +259,13 @@ jobs:
             local port="$1" type="$2" transport="$3"
             query_dns "$type" "$transport" @"$DNS_LOOPBACK" -p "$port"
           }
+          declare -A r1_names=(
+            [bootstrap_ali]=dnscrypt_r1_15311 [bootstrap_cisco]=dnscrypt_r1_15321
+            [bootstrap_quad9]=dnscrypt_r1_15331 [bootstrap_google]=dnscrypt_r1_15332
+            [ecs]=dnscrypt_r1_15341 [ecs_dallas]=dnscrypt_r1_15342
+          )
           test_instance() {
-            local instance="$1" name="dnscrypt-r1-$1"
+            local instance="$1" name="${r1_names[$1]}"
             docker run --detach \
               --name "$name" \
               --platform linux/amd64 \
@@ -345,12 +351,12 @@ jobs:
           test_stage4() {
             local instance="$1" upstream before after observed=0
             for upstream in bootstrap_google bootstrap_quad9; do
-              docker exec "dnscrypt-r1-$upstream" cat /tmp/query.log > "$config_dir/$upstream.before"
+              docker exec "${r1_names[$upstream]}" cat /tmp/query.log > "$config_dir/$upstream.before"
             done
             test_instance "$instance"
             for upstream in bootstrap_google bootstrap_quad9; do
               before="$(wc -l < "$config_dir/$upstream.before")"
-              docker exec "dnscrypt-r1-$upstream" cat /tmp/query.log > "$config_dir/$upstream.after"
+              docker exec "${r1_names[$upstream]}" cat /tmp/query.log > "$config_dir/$upstream.after"
               after="$config_dir/$instance-$upstream.log"
               tail -n "+$((before + 1))" "$config_dir/$upstream.after" > "$after"
               if bootstrap_pass '^dns[.]google$' "$after"; then
@@ -364,12 +370,12 @@ jobs:
             fi
           }
           # R9 reads upstream query evidence in its original TSV schema.
-          # Preserve the eight fields and convert only the Compose Quad9 LTSV stream.
+          # Append the cache flag to the eight original fields for the Compose Quad9 stream.
           quad9_log() {
             docker logs "$1" 2>&1 | awk -F '\t' '
               NF == 9 && $1 ~ /^time:/ && $3 ~ /^message:/ && $4 ~ /^type:/ && $8 ~ /^server:/ {
                 for (i=1; i<=9; i++) sub(/^[^:]+:/, "", $i)
-                printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $1,$2,$3,$4,$5,$7,$8,$9
+                printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $1,$2,$3,$4,$5,$7,$8,$9,$6
               }'
           }
           BASH
@@ -396,7 +402,7 @@ jobs:
                 { q = tolower($3); sub(/^message:/, "", q); sub(/\.$/, "", q) }
                 q == tolower(name) && $4 ~ /^type:(A|AAAA)$/ &&
                 $5 ~ /^return:(PASS|NXDOMAIN)$/ && $8 == "server:google-doh" {
-                  print q, $4, $5, $8; found=1
+                  print q, $4, $5, $6, $8; found=1
                 }
                 END {exit !found}')"; then
                 printf '%s\n' "$matches"
@@ -469,13 +475,13 @@ jobs:
         timeout-minutes: 2
         run: |
           set -euo pipefail
+          source "$config_dir/test-functions.sh"
           for instance in bootstrap_ali bootstrap_cisco bootstrap_quad9 bootstrap_google; do
             echo "::group::Bootstrap query log: $instance"
-            docker exec "dnscrypt-r1-$instance" cat /tmp/query.log | tee "$config_dir/$instance.log"
+            docker exec "${r1_names[$instance]}" cat /tmp/query.log | tee "$config_dir/$instance.log"
             echo "::endgroup::"
           done
           # Cold-start source resolution and DoH hostname resolution, not business forwarding.
-          source "$config_dir/test-functions.sh"
           bootstrap_pass '^(raw[.]githubusercontent[.]com|download[.]dnscrypt[.]info)$' "$config_dir/bootstrap_ali.log"
           bootstrap_pass '^(raw[.]githubusercontent[.]com|quad9[.]net)$' "$config_dir/bootstrap_cisco.log"
           bootstrap_pass '^dns[.]google$' "$config_dir/bootstrap_cisco.log"
@@ -490,150 +496,12 @@ jobs:
           set -euo pipefail
           # R1/R2 and R5-R9 keep their standalone TSV fixtures. R3 uses the VPN R0 stack.
           test "$RUNNER_ENVIRONMENT" = github-hosted
+          source "$config_dir/test-functions.sh"
           config_dir="$config_dir/compose"
           mkdir -p "$config_dir"
-          docker pull --platform linux/amd64 "$DNS_ALI_IMAGE"
+          docker pull --platform linux/amd64 "$DNS_SEED_IMAGE"
           warp_network_id="$WARP_NETWORK_ID"
           warp_8120_id="$WARP_8120_ID"
-          PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts" python3 - "$config_dir" <<'PY'
-          import os
-          import base64
-          import sys
-          from pathlib import Path
-
-          import dns_endpoints as dns
-
-          def doh_stamp(host):
-              # DoH protocol, no property claims, no fixed IP, no certificate pin.
-              host_bytes = host.encode('ascii')
-              path = b'/dns-query'
-              data = (b'\x02' + bytes(8) + b'\x00\x00' + bytes([len(host_bytes)])
-                      + host_bytes + bytes([len(path)]) + path)
-              return 'sdns://' + base64.urlsafe_b64encode(data).decode().rstrip('=')
-
-          stages = [
-              # ('bootstrap_ali', [os.environ['DNS_BOOTSTRAP_ALI_PRIMARY'], '[2400:3200::1]:53', os.environ['DNS_BOOTSTRAP_ALI_SECONDARY'], '[2400:3200:baba::1]:53'], 'ali'),
-              ('bootstrap_ali', [os.environ['DNS_BOOTSTRAP_GOOGLE_PRIMARY'], '[2001:4860:4860::8888]:53', os.environ['DNS_BOOTSTRAP_GOOGLE_SECONDARY'], '[2001:4860:4860::8844]:53'], 'google'),
-              ('bootstrap_cisco', dns.ali, 'cisco'),
-              ('bootstrap_quad9', dns.cisco, 'quad9'),
-              ('bootstrap_google', dns.cisco, 'google'),
-              ('ecs', dns.ecs_bootstrap, 'google'),
-              ('ecs_dallas', dns.ecs_bootstrap, 'google'),
-          ]
-          sources = {
-              'cisco': (['cisco'], 'public-resolvers',
-                        ['https://raw.githubusercontent.com/DNSCrypt/dnscrypt-resolvers/master/v3/public-resolvers.md',
-                         'https://download.dnscrypt.info/dnscrypt-resolvers/v3/public-resolvers.md'],
-                        'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3', ''),
-              'quad9': (['quad9-dnscrypt-ip4-nofilter-ecs-pri', 'quad9-dnscrypt-ip4-nofilter-ecs-alt'],
-                        'quad9-resolvers',
-                        ['https://raw.githubusercontent.com/Quad9DNS/dnscrypt-settings/main/dnscrypt/quad9-resolvers.md',
-                         'https://quad9.net/dnscrypt/quad9-resolvers.md'],
-                        'RWTp2E4t64BrL651lEiDLNon+DqzPG4jhZ97pfdNkcq1VDdocLKvl5FW', 'quad9-'),
-          }
-          for instance, bootstrap, provider in stages:
-              listeners = dns.listeners[instance]
-              if instance == 'bootstrap_ali':
-                  # server_names = ['alidns-number', 'alidns']
-                  # [static.'alidns']
-                  # stamp = '{doh_stamp('dns.alidns.com')}'
-                  # [static.'alidns-number']
-                  # stamp = '{doh_stamp('223.5.5.5')}'
-                  config = f'''server_names = ['google-doh']
-          listen_addresses = {listeners!r}
-          max_clients = 1024
-          ipv4_servers = true
-          ipv6_servers = true
-          dnscrypt_servers = true
-          doh_servers = true
-          odoh_servers = true
-          require_dnssec = false
-          require_nolog = false
-          require_nofilter = false
-          disabled_server_names = []
-          force_tcp = false
-          http3 = false
-          http3_probe = false
-          timeout = 10000
-          keepalive = 30
-          edns_client_subnet = ['14.120.113.0/24', '240e:3b4:d030:7500::/56']
-          tls_disable_session_tickets = true
-          dnscrypt_ephemeral_keys = false
-          bootstrap_resolvers = {bootstrap!r}
-          ignore_system_dns = true
-          netprobe_timeout = -1
-          netprobe_address = '{bootstrap[0]}'
-          block_ipv6 = false
-          block_unqualified = false
-          block_undelegated = true
-          reject_ttl = 600
-          cache = true
-          cache_size = 8192
-          cache_min_ttl = 10800
-          cache_max_ttl = 86400
-          cache_neg_min_ttl = 10800
-          cache_neg_max_ttl = 86400
-          log_level = 2
-          log_file = ""
-          use_syslog = false
-          [monitoring_ui]
-          enabled = false
-          [query_log]
-          file = '/dev/stdout'
-          format = 'ltsv'
-          [sources]
-          [static]
-            [static.'google-doh']
-            stamp = '{doh_stamp('dns.google')}'
-          '''
-                  (Path(sys.argv[1]) / f'{instance}.toml').write_text(config, encoding='utf-8')
-                  continue
-              is_dnscrypt = provider in sources
-              if is_dnscrypt:
-                  names, source, urls, key, prefix = sources[provider]
-              else:
-                  names = ['google-doh']
-              config = f'''server_names = {names!r}
-          listen_addresses = {listeners!r}
-          max_clients = 128
-          ipv4_servers = true
-          ipv6_servers = false
-          dnscrypt_servers = {str(is_dnscrypt).lower()}
-          doh_servers = {str(not is_dnscrypt).lower()}
-          odoh_servers = false
-          require_dnssec = false
-          require_nolog = false
-          require_nofilter = false
-          force_tcp = false
-          http3 = false
-          http3_probe = false
-          timeout = 10000
-          bootstrap_resolvers = {bootstrap!r}
-          ignore_system_dns = true
-          netprobe_timeout = -1
-          cache = false
-          block_ipv6 = false
-          log_level = 2
-          use_syslog = false
-          [monitoring_ui]
-          enabled = false
-          [query_log]
-          file = '/dev/stdout'
-          format = 'ltsv'
-          '''
-              if is_dnscrypt:
-                  config += f'''[sources.{source}]
-          urls = {urls!r}
-          cache_file = '/tmp/{source}.md'
-          minisign_key = '{key}'
-          refresh_delay = 72
-          prefix = '{prefix}'
-          '''
-              else:
-                  host = 'dns.google'
-                  config += f"[static.'{names[0]}']\nstamp = '{doh_stamp(host)}'\n"
-              (Path(sys.argv[1]) / f'{instance}.toml').write_text(config, encoding='utf-8')
-          PY
           cat > "$config_dir/test-functions.sh" <<'BASH'
           source "$GITHUB_WORKSPACE/.github/scripts/dns-acceptance.sh"
           show_quad9_queries() {
@@ -734,150 +602,11 @@ jobs:
           docker compose version
           source "$config_dir/test-functions.sh"
           compose_file="$config_dir/docker-compose.yml"
-          # Embed the public six-instance configuration directly in Compose.
-          {
-            cat <<'COMPOSE'
-          name: vpn-dnscrypt
-          x-service: &service
-            image: local/dnscrypt-proxy:latest
-            platform: linux/amd64
-            pull_policy: never
-            restart: "no"
-            network_mode: host
-            privileged: false
-            security_opt:
-              - no-new-privileges:true
-            cap_drop:
-              - ALL
-            cap_add: [NET_BIND_SERVICE]
-            logging:
-              driver: local
-              options:
-                max-size: "256k"
-                max-file: "2"
-            environment:
-              TZ: Etc/UTC
-            # stdin_open: false
-            # tty: false
-            entrypoint: []
-          services:
-          COMPOSE
-            cat <<'COMPOSE'
-            # Stage 1 / Priority 1
-            dnscrypt_15311:
-              <<: *service
-              container_name: dnscrypt_15311
-              image: ${DNS_ALI_IMAGE}
-              restart: always
-              environment:
-                TZ: Asia/Shanghai
-              command:
-                - /bin/sh
-                - -euxc
-                - |
-                  uname -a
-                  mkdir -p /etc/dnscrypt-proxy
-                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
-          COMPOSE
-            sed 's/^/        /' "$config_dir/bootstrap_ali.toml"
-            cat <<'COMPOSE'
-                  EOF
-                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml --loglevel 0
-          COMPOSE
-            cat <<'COMPOSE'
-            # Stage 2 / Priority 1
-            dnscrypt_15321:
-              <<: *service
-              container_name: dnscrypt_15321
-              command:
-                - /bin/sh
-                - -euxc
-                - |
-                  uname -a
-                  mkdir -p /etc/dnscrypt-proxy
-                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
-          COMPOSE
-            sed 's/^/        /' "$config_dir/bootstrap_cisco.toml"
-            cat <<'COMPOSE'
-                  EOF
-                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
-          COMPOSE
-            cat <<'COMPOSE'
-            # Stage 3 / Priority 1
-            dnscrypt_15331:
-              <<: *service
-              container_name: dnscrypt_15331
-              command:
-                - /bin/sh
-                - -euxc
-                - |
-                  uname -a
-                  mkdir -p /etc/dnscrypt-proxy
-                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
-          COMPOSE
-            sed 's/^/        /' "$config_dir/bootstrap_quad9.toml"
-            cat <<'COMPOSE'
-                  EOF
-                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
-          COMPOSE
-            cat <<'COMPOSE'
-            # Stage 3 / Priority 2
-            dnscrypt_15332:
-              <<: *service
-              container_name: dnscrypt_15332
-              command:
-                - /bin/sh
-                - -euxc
-                - |
-                  uname -a
-                  mkdir -p /etc/dnscrypt-proxy
-                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
-          COMPOSE
-            sed 's/^/        /' "$config_dir/bootstrap_google.toml"
-            cat <<'COMPOSE'
-                  EOF
-                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
-          COMPOSE
-            cat <<'COMPOSE'
-            # Stage 4 / Priority 1
-            dnscrypt_15341:
-              <<: *service
-              container_name: dnscrypt_15341
-              command:
-                - /bin/sh
-                - -euxc
-                - |
-                  uname -a
-                  mkdir -p /etc/dnscrypt-proxy
-                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
-          COMPOSE
-            sed 's/^/        /' "$config_dir/ecs.toml"
-            cat <<'COMPOSE'
-                  EOF
-                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
-          COMPOSE
-            cat <<'COMPOSE'
-            # Stage 4 / Priority 2
-            dnscrypt_15342:
-              <<: *service
-              container_name: dnscrypt_15342
-              command:
-                - /bin/sh
-                - -euxc
-                - |
-                  uname -a
-                  mkdir -p /etc/dnscrypt-proxy
-                  cat > /etc/dnscrypt-proxy/dnscrypt-proxy.toml <<'EOF'
-          COMPOSE
-            sed 's/^/        /' "$config_dir/ecs_dallas.toml"
-            cat <<'COMPOSE'
-                  EOF
-                  exec dnscrypt-proxy --config /etc/dnscrypt-proxy/dnscrypt-proxy.toml
-          COMPOSE
-          } > "$compose_file"
-          docker compose -f "$compose_file" config --quiet
+          cp "$GITHUB_WORKSPACE/deploy/dnscrypt-proxy/compose.yml" "$compose_file"
+          docker compose -f "$compose_file" config --format json > "$config_dir/dns-compose.json"
+          python3 -I "$GITHUB_WORKSPACE/.github/scripts/dns_endpoints.py" --public < "$config_dir/dns-compose.json"
           for instance in ecs_dallas ecs bootstrap_google bootstrap_quad9 bootstrap_cisco bootstrap_ali; do
-            docker stop --timeout 10 "dnscrypt-r1-$instance"
+            docker stop --timeout 10 "${r1_names[$instance]}"
           done
           # Explicit stage order; ready DNS responses, not just container start, gate the next service.
           docker compose -f "$compose_file" up -d --pull never dnscrypt_15311
@@ -906,7 +635,7 @@ jobs:
           require_bootstrap dnscrypt_15321 '^(raw[.]githubusercontent[.]com|quad9[.]net)$' Quad9
           require_bootstrap dnscrypt_15321 '^dns[.]google$' Google
           echo 'R3 bootstrap chain observed. No failover claim.'
-          echo '6 DNSCrypt instances: 21 listeners x UDP/TCP A/AAAA = 84/84 PASS'
+          echo '6 DNSCrypt instances: 23 listeners x UDP/TCP A/AAAA = 92/92 PASS'
           # Probe each external bridge from its own client network namespace.
           probe_bridge() (
             local network_id="$1" v4="$2" v6="$3" probe_id probe_pid address family transport type
@@ -1195,8 +924,8 @@ jobs:
               if docker logs --since "$since" dnscrypt_15341 2>&1 | awk -F '\t' -v name="$DNS_TEST_DOMAIN" '
                 { q = tolower($3); sub(/^message:/, "", q); sub(/\.$/, "", q) }
                 q == tolower(name) && $4 ~ /^type:(A|AAAA)$/ &&
-                $5 == "return:PASS" && $8 == "server:google-doh" {
-                  print q, $4, $5, $8; found=1
+                $5 == "return:PASS" && (($6 == "cached:0" && $8 == "server:google-doh") || ($6 == "cached:1" && $8 == "server:-")) {
+                  print q, $4, $5, $6, $8; found=1
                 }
                 END {exit !found}'; then
                 echo 'R4.7 curl DNS and HTTPS=PASS'
@@ -2002,12 +1731,12 @@ jobs:
           def entries(log):
               for line in log.splitlines():
                   fields = line.split('\t')
-                  if len(fields) == 8:
+                  if len(fields) in (8, 9):
                       yield [field.strip('"') for field in fields]
 
           observed = [e for e in entries(delta)
                       if e[2].rstrip('.').lower() == 'dns.google' and e[3] == 'A'
-                      and e[4] == 'PASS' and e[6].startswith('quad9-')]
+                      and e[4] == 'PASS' and (e[6].startswith('quad9-') or (len(e) == 9 and e[6] == '-' and e[8] == '1'))]
           assert observed, 'No new successful Quad9 A query for dns.google'
           native = (root / 'native.log').read_text()
           bootstrap = re.search(r'Resolving server host \[dns\.google\] using bootstrap resolvers over (udp|tcp)', native)
@@ -2116,12 +1845,12 @@ jobs:
           def entries(log):
               for line in log.splitlines():
                   fields = line.split('\t')
-                  if len(fields) == 8:
+                  if len(fields) in (8, 9):
                       yield [field.strip('"') for field in fields]
 
           observed = [e for e in entries(delta)
                       if e[2].rstrip('.').lower() == 'dns.google' and e[3] == 'A'
-                      and e[4] == 'PASS' and e[6].startswith('quad9-')]
+                      and e[4] == 'PASS' and (e[6].startswith('quad9-') or (len(e) == 9 and e[6] == '-' and e[8] == '1'))]
           assert observed, 'No new successful Quad9 A query for dns.google'
           native = (root / 'native.log').read_text()
           primary = re.escape(f'{dns_loopback}:{int(sys.argv[2])}')
@@ -2254,7 +1983,7 @@ jobs:
           def entries(log):
               for line in log.splitlines():
                   fields = line.split('\t')
-                  if len(fields) == 8:
+                  if len(fields) in (8, 9):
                       yield [field.strip('"') for field in fields]
 
           hosts = ('raw.githubusercontent.com', 'dns.google')
@@ -2264,7 +1993,7 @@ jobs:
           observed = []
           for e in entries(delta):
               host = e[2].rstrip('.').lower()
-              if not (host in hosts and e[3:5] == ['A', 'PASS'] and e[6].startswith('quad9-')):
+              if not (host in hosts and e[3:5] == ['A', 'PASS'] and (e[6].startswith('quad9-') or (len(e) == 9 and e[6] == '-' and e[8] == '1'))):
                   continue
               assert e[0].isdigit() and e[5].isdigit(), 'Invalid Quad9 timing fields'
               latest_start_ms = (int(e[0]) + 1) * 1000 - int(e[5])
