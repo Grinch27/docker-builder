@@ -3,6 +3,11 @@ name: "(warp-cli&adguardvpn-cli)test"
 'on':
   workflow_dispatch:
     inputs:
+      run_lifecycle_lab:
+        description: 'Run only E1 on main (seven mock WARP exits and stale grants, overrides E0 and R3)'
+        type: boolean
+        required: false
+        default: false
       run_exec_lab:
         description: 'Run only the isolated curl Exec test on main (skips VPN integration and R3)'
         type: boolean
@@ -66,13 +71,15 @@ env:
 jobs:
   # Only the marked rollout push skips integration. Later runs can select E0 manually.
   curl-exec-lab:
-    name: E0 - Official curl / Docker Exec
-    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.run_exec_lab) || (github.event_name == 'push' && github.event.before == '95620a9f9091badb8201abe33343e90f1caead5e' && contains(github.event.head_commit.message, '[e0-only]')))
+    name: ${{ ((github.event_name == 'workflow_dispatch' && inputs.run_lifecycle_lab) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]'))) && 'E1 - curl network lifecycle' || 'E0 - Official curl / Docker Exec' }}
+    env:
+      LIFECYCLE: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_lifecycle_lab) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]')) }}
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && (inputs.run_exec_lab || inputs.run_lifecycle_lab)) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]')))
     permissions: {}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
-      - name: E0.1 · Check hosted runner and pull official curl
+      - name: Lab · Check hosted runner and pull official curl
         run: |
           set -euo pipefail
           [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
@@ -100,7 +107,7 @@ jobs:
             for x in jq python python3 docker; do
               if command -v "$x" >/dev/null; then echo "Unexpected executable $x"; exit 1; fi
             done'
-      - name: E0.2 · Check the bounded Exec response parser without a socket
+      - name: Lab · Check the bounded Exec response parser without a socket
         run: |
           set -euo pipefail
           cat > "$LAB/code/state.awk" <<'AWK'
@@ -199,6 +206,18 @@ jobs:
           }
           # No API accepts a command from workflow inputs.
           case "$test_case" in
+              allow|old_business|old_warp|duplicate)
+                  for value in "$3" "$4"; do
+                      case "$value" in ''|*[!a-f0-9-]*) exit 78;; esac
+                      [ "${#value}" = 36 ] || exit 78
+                  done
+                  action="/lab/permit $3 $4"
+                  case "$test_case" in
+                      allow) expected=EXIT=0;;
+                      old_business) expected=EXIT=41;;
+                      old_warp) expected=EXIT=43;;
+                      duplicate) expected=EXIT=42;;
+                  esac;;
               success)     action='exit 0'; expected=EXIT=0;;
               nonzero)     action='exit 17'; expected=EXIT=17;;
               delayed)     action='sleep 2 && exit 0'; expected=EXIT=0;;
@@ -280,9 +299,10 @@ jobs:
             --security-opt=no-new-privileges --mount "type=bind,src=$LAB/code,dst=/lab,readonly" \
             --entrypoint /bin/sh "$IMAGE_ID" /lab/fixtures.sh
       - name: E0.3 · Start a network holder and a disposable waiting target
+        if: env.LIFECYCLE != 'true'
         run: |
           set -euo pipefail
-          common=(--pull=never --label "lab.e0=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          common=(--pull=never --label "lab.curl=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
             --read-only --cap-drop ALL --security-opt=no-new-privileges --user 0:0
             --pids-limit 48 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=2m,mode=1777 --entrypoint /bin/sh)
           ctl=$(docker run -d "${common[@]}" --cidfile "$LAB/ctl" --network none \
@@ -317,22 +337,25 @@ jobs:
           [[ "$CTL" =~ ^[0-9a-f]{64}$ && "$TARGET" =~ ^[0-9a-f]{64}$ && "$TARGET" != "$CTL" ]]
           [[ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$TARGET")" == "container:$CTL" ]]
           for id in "$CTL" "$TARGET"; do
-            [[ "$(docker inspect -f '{{index .Config.Labels "lab.e0"}}' "$id")" == "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]
+            [[ "$(docker inspect -f '{{index .Config.Labels "lab.curl"}}' "$id")" == "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]
           done
           timeout 30 docker exec "$CTL" /bin/sh /lab/client.sh "$TARGET" "$1"
           BASH
       - name: E0.4 · Create, inspect before Start, detach and verify exit 0 or 17
+        if: env.LIFECYCLE != 'true'
         run: |
           set -euo pipefail
           bash "$LAB/check" success
           bash "$LAB/check" nonzero
       - name: E0.5 · Observe Running and recover after discarding Start acknowledgement
+        if: env.LIFECYCLE != 'true'
         run: |
           set -euo pipefail
           bash "$LAB/check" delayed
           bash "$LAB/check" lost_ack
           docker exec "$TARGET" /bin/sh -ec 'test -d /tmp/once; test ! -d /tmp/allow'
       - name: E0.6 · Verify one local grant, reject a duplicate and preserve PID 1
+        if: env.LIFECYCLE != 'true'
         run: |
           set -euo pipefail
           # Only a local one-shot gate. No WARP generation or tunnel validation at this layer.
@@ -346,25 +369,271 @@ jobs:
           docker inspect --format '{{.Id}} {{.State.Pid}} {{.State.StartedAt}} {{.RestartCount}}' "$CTL" "$TARGET" > "$LAB/after"
           cmp "$LAB/before" "$LAB/after"
           echo 'PASS one grant, duplicate exit 42, PID 1 replaced with sleep, stable container identities'
-      - name: E0.7 · Clean up only this job’s labelled test containers
+      - name: E1.1 · Prepare shared network, mock WARP and gated PID 1
+        if: env.LIFECYCLE == 'true'
+        run: |
+          cat > "$LAB/code/read-epoch" <<'END_FILE'
+          #!/bin/sh
+          exec curl -q -fs --noproxy '*' --max-time 1 "http://127.0.0.1:$1/"
+          END_FILE
+          cat > "$LAB/code/reply" <<'END_FILE'
+          #!/bin/sh
+          # Fixed response only. No request fields are executed or logged.
+          cr=$(printf '\r')
+          while IFS= read -r line && [ "$line" != "$cr" ]; do :; done
+          read -r generation < /tmp/epoch || exit 1
+          printf 'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %s\r\n\r\n%s' "${#generation}" "$generation"
+          END_FILE
+          cat > "$LAB/code/warp" <<'END_FILE'
+          #!/bin/sh
+          set -eu
+          # This is the mock owner of the tunnel, not the owner of the netns.
+          read -r epoch < /proc/sys/kernel/random/uuid
+          echo "$epoch" > /tmp/epoch
+          sleep 0.5
+          nc -lk -s 127.0.0.1 -p 19665 -e /lab/reply &
+          listener=$!
+          while [ ! -f /tmp/crash ]; do kill -0 "$listener"; sleep 0.1; done
+          # An exit from PID 1, never docker stop/kill/restart.
+          exit 42
+          END_FILE
+          cat > "$LAB/code/business" <<'END_FILE'
+          #!/bin/sh
+          set -eu
+          trap 'exit 0' TERM INT
+          read -r epoch < /proc/sys/kernel/random/uuid
+          echo "$epoch" > /tmp/next
+          mv /tmp/next /tmp/epoch
+          until [ -s /tmp/grant ]; do sleep 0.1; done
+          read -r consumer upstream < /tmp/grant
+          [ "$consumer" = "$epoch" ] && [ "$(/lab/read-epoch 19665)" = "$upstream" ] || exit 45
+          exec nc -lk -s 127.0.0.1 -p 19666 -e /lab/reply
+          END_FILE
+          cat > "$LAB/code/permit" <<'END_FILE'
+          #!/bin/sh
+          set -eu
+          read -r epoch < /tmp/epoch
+          [ "$1" = "$epoch" ] || exit 41
+          actual=$(/lab/read-epoch 19665) || exit 44
+          [ "$2" = "$actual" ] || exit 43
+          # An atomic no-replace publication, private to this boot's tmpfs.
+          tmp=$(mktemp /tmp/pending.XXXXXX)
+          trap 'rm -f "$tmp"' EXIT
+          printf '%s %s\n' "$1" "$2" > "$tmp"
+          ln "$tmp" /tmp/grant 2>/dev/null || { [ -s /tmp/grant ] && exit 42; exit 46; }
+          END_FILE
+          cat > "$LAB/code/runner" <<'END_FILE'
+          set -euo pipefail
+          trap 'echo "::error::E1 failed at line $LINENO in ${BASH_SOURCE[0]##*/}"' ERR
+          label="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          for role in ctl warp target; do
+            id=$(cat "$LAB/$role")
+            [[ "$id" =~ ^[0-9a-f]{64}$ && "$(docker inspect -f '{{index .Config.Labels "lab.curl"}}' "$id")" == "$label" ]]
+            printf -v "$role" '%s' "$id"
+          done
+          [[ "$ctl" != "$target" && "$warp" != "$target" && "$ctl" != "$warp" ]]
+          for id in "$warp" "$target"; do
+            [[ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$id")" == "container:$ctl" ]]
+          done
+          identity() {
+            docker inspect --format '{{.Id}} {{.State.Status}} {{.State.Pid}} {{.State.StartedAt}} {{.RestartCount}}' "$@"
+          }
+          ns() { docker exec "$1" readlink /proc/self/ns/net; }
+          check_net() {
+            local expected id actual
+            expected=$(cat "$LAB/netns")
+            [[ "$expected" =~ ^net:\[[0-9]+\]$ ]]
+            for id in "$ctl" "$warp" "$target"; do
+              actual=$(ns "$id")
+              [[ "$actual" == "$expected" ]]
+            done
+            [[ "$(docker exec "$ctl" cat /sys/class/net/eth0/ifindex)" == "$(cat "$LAB/eth")" ]]
+          }
+          # Only the isolated controller executes short permission operations over the socket.
+          permit() { timeout 30 docker exec "$ctl" /bin/sh /lab/client.sh "$target" "$@"; }
+          read_epoch() {
+            local deadline=$((SECONDS+45)) value
+            while ((SECONDS < deadline)); do
+              if value=$(docker exec "$ctl" /lab/read-epoch "$1" 2>/dev/null) &&
+                  [[ "$value" =~ $uuid && "$value" != "${2:-}" ]]; then
+                echo "$value"; return 0
+              fi
+              sleep 0.15
+            done
+            echo "No fresh HTTP epoch on $1" >&2; return 1
+          }
+          waiting() {
+            local value
+            for _ in {1..50}; do
+              if value=$(docker exec "$target" cat /tmp/epoch 2>/dev/null) && [[ "$value" =~ $uuid ]]; then
+                echo "$value"; return 0
+              fi
+              sleep 0.1
+            done
+            return 1
+          }
+          closed_gate() {
+            docker exec "$target" /bin/sh -ec 'test ! -e /tmp/grant; test ! -S /var/run/docker.sock'
+            docker exec "$ctl" /bin/sh -ec 'if /lab/read-epoch 19666 >/dev/null; then exit 1; fi'
+          }
+          verify_live() {
+            local b="$1" w="$2"
+            [[ "$(docker exec "$warp" /lab/read-epoch 19666)" == "$b" ]]
+            [[ "$(docker exec "$target" /lab/read-epoch 19665)" == "$w" ]]
+            docker exec "$target" /bin/sh -ec 'tr "\000" " " < /proc/1/cmdline | grep -q "^nc "'
+            check_net
+          }
+          verify_baseline() {
+            identity "$ctl" "$target" > "$LAB/current"
+            cmp "$LAB/stable" "$LAB/current"
+            [[ "$(docker inspect -f '{{.RestartCount}}' "$warp")" == "$1" ]]
+          }
+          END_FILE
+          chmod 755 "$LAB/code/"*
+          set -euo pipefail
+          label="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          net=$(docker network create --internal --label "lab.curl=$label" "curl-e1-$label")
+          [[ "$net" =~ ^[0-9a-f]{64}$ ]]
+          echo "$net" > "$LAB/network"
+          common=(--pull=never --label "lab.curl=$label" --user 0:0 --read-only --security-opt=no-new-privileges
+            --cap-drop ALL --pids-limit 64 --restart unless-stopped --tmpfs /tmp:rw,noexec,nosuid,nodev,size=2m,mode=1777
+            --mount "type=bind,src=$LAB/code,dst=/lab,readonly" --entrypoint /bin/sh)
+          holder=$(docker run -d "${common[@]}" --cidfile "$LAB/ctl" --network "$net" \
+            --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+            "$IMAGE_ID" -c 'exec sleep 660')
+          [[ "$holder" =~ ^[0-9a-f]{64}$ ]]
+          docker exec "$holder" /bin/sh -ec '
+            for c in nc ln mv; do command -v "$c" >/dev/null; done
+            test "$(curl -q -fsS --max-time 4 --unix-socket /var/run/docker.sock --noproxy "*" http://localhost/_ping)" = OK'
+          for role in warp target; do
+            app=warp
+            if [[ "$role" == target ]]; then app=business; fi
+            docker run -d "${common[@]}" --cidfile "$LAB/$role" --network "container:$holder" \
+              "$IMAGE_ID" "/lab/$app" >/dev/null
+          done
+          source "$LAB/code/runner"
+          ns "$ctl" > "$LAB/netns"
+          docker exec "$ctl" cat /sys/class/net/eth0/ifindex > "$LAB/eth"
+          business=$(waiting)
+          upstream=$(read_epoch 19665)
+          closed_gate
+          check_net
+          docker exec "$warp" /bin/sh -ec 'test ! -S /var/run/docker.sock'
+          identity "$ctl" "$target" > "$LAB/stable"
+          [[ "$(docker inspect -f '{{.RestartCount}}' "$ctl" "$warp" "$target" | paste -sd, -)" == '0,0,0' ]]
+          permit allow "$business" "$upstream"
+          [[ "$(read_epoch 19666)" == "$business" ]]
+          permit duplicate "$business" "$upstream"
+          verify_live "$business" "$upstream"
+          echo "$business" > "$LAB/business"
+          echo "$upstream" > "$LAB/generations"
+          sleep 11
+          verify_baseline 0
+          echo 'E1 baseline PASS: holder and both joiners share netns, first grant consumed once, bidirectional HTTP'
+      - name: E1.2 · Require seven separate automatic restarts with stable peer and network
+        if: env.LIFECYCLE == 'true'
+        run: |
+          source "$LAB/code/runner"
+          business=$(cat "$LAB/business")
+          previous=$(cat "$LAB/generations")
+          for round in {1..7}; do
+            echo "E1 injecting round=$round"
+            before=$(docker inspect -f '{{.State.StartedAt}}' "$warp")
+            since=$(date -u +%s.%N)
+            start=$(date +%s%3N)
+            docker exec "$warp" /bin/sh -ec 'test ! -e /tmp/crash; : > /tmp/crash'
+            current=$(read_epoch 19665 "$previous")
+            ready=$(date +%s%3N)
+            if grep -Fxq "$current" "$LAB/generations"; then echo 'Repeated upstream epoch'; exit 1; fi
+            [[ "$(docker inspect -f '{{.State.StartedAt}}' "$warp")" != "$before" ]]
+            verify_baseline "$round"
+            verify_live "$business" "$current"
+            verified=$(date +%s%3N)
+            death=$(timeout 8 docker events --since "$since" --until "$(date -u +%s.%N)" \
+              --filter type=container --filter "container=$warp" --filter event=die \
+              --format '{{index .Actor.Attributes "exitCode"}}')
+            [[ "$death" == 42 ]]
+            # Check old upstream first, even though this business has already used its grant.
+            permit old_warp "$business" "$previous"
+            verify_baseline "$round"
+            printf 'E1 round=%d die=42 auto=%d netns=stable business=stable old_warp=43 ready_ms=%d verified_ms=%d\n' \
+              "$round" "$round" "$((ready-start))" "$((verified-start))" | tee -a "$LAB/rounds"
+            echo "$current" >> "$LAB/generations"
+            previous=$current
+          done
+          [[ "$(wc -l < "$LAB/rounds")" -eq 7 ]]
+          sleep 5
+          verify_baseline 7
+          verify_live "$business" "$previous"
+          echo 'E1 seven crashes PASS: one holder, eight distinct upstream epochs, one business boot, no collateral restarts'
+      - name: E1.3 · Rotate business once and challenge both generations independently
+        if: env.LIFECYCLE == 'true'
+        run: |
+          source "$LAB/code/runner"
+          old=$(cat "$LAB/business")
+          first=$(head -1 "$LAB/generations")
+          latest=$(tail -1 "$LAB/generations")
+          verify_baseline 7
+          identity "$ctl" "$warp" > "$LAB/fixed"
+          # This single deliberate business restart is outside the seven-crash measurement.
+          before=$(docker inspect -f '{{.State.StartedAt}}' "$target")
+          docker restart --timeout 2 "$target" >/dev/null
+          fresh=$(waiting)
+          [[ "$old" != "$fresh" && "$(docker inspect -f '{{.State.StartedAt}}' "$target")" != "$before" ]]
+          identity "$target" > "$LAB/waiter"
+          closed_gate
+          check_net
+          permit old_business "$old" "$latest"
+          closed_gate
+          permit old_warp "$fresh" "$first"
+          closed_gate
+          permit allow "$fresh" "$latest"
+          [[ "$(read_epoch 19666)" == "$fresh" ]]
+          permit duplicate "$fresh" "$latest"
+          sleep 2
+          verify_live "$fresh" "$latest"
+          identity "$target" > "$LAB/final-target"
+          identity "$ctl" "$warp" > "$LAB/final-fixed"
+          cmp "$LAB/waiter" "$LAB/final-target"
+          cmp "$LAB/fixed" "$LAB/final-fixed"
+          echo 'E1 gate PASS: planned_business_restart=1 stale_business=41 stale_warp=43 valid=0 duplicate=42 pid1=nc'
+          {
+            echo '### E1 — isolated lifecycle'
+            echo 'Seven automatic mock WARP restarts. Holder and business unchanged during the crash series.'
+            echo 'Separate business rollover rejected both stale generations and accepted the current pair once.'
+            echo 'Times include Docker CLI and HTTP polling. No real VPN or external egress tested.'
+            echo '~~~'
+            cat "$LAB/rounds"
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Lab · Clean up only this job’s labelled test containers
         if: always()
         run: |
           set -euo pipefail
           [[ "${LAB:-}" == "$RUNNER_TEMP"/curl-exec.* && -d "$LAB" ]] || exit 0
           rc=0
-          for role in target ctl; do
+          for role in target warp ctl; do
             [[ -s "$LAB/$role" ]] || continue
             id=$(cat "$LAB/$role")
-            if [[ "$id" =~ ^[0-9a-f]{64}$ && "$(docker inspect -f '{{index .Config.Labels "lab.e0"}}' "$id")" == "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]; then
+            if [[ "$id" =~ ^[0-9a-f]{64}$ && "$(docker inspect -f '{{index .Config.Labels "lab.curl"}}' "$id")" == "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]; then
               timeout 20 docker rm -f "$id" >/dev/null || rc=1
             else
               echo "Refusing unverified cleanup: $role"; rc=1
             fi
           done
+          if [[ -s "$LAB/network" ]]; then
+            net=$(cat "$LAB/network")
+            if [[ "$net" =~ ^[0-9a-f]{64}$ && "$(docker network inspect -f '{{index .Labels "lab.curl"}}' "$net")" == "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]; then
+              timeout 20 docker network rm "$net" >/dev/null || rc=1
+            else
+              echo "Refusing unverified network cleanup"; rc=1
+            fi
+          fi
           exit "$rc"
 
   runner-image:
-    if: ((github.event_name == 'workflow_dispatch' && inputs.run_exec_lab) || (github.event_name == 'push' && github.event.before == '95620a9f9091badb8201abe33343e90f1caead5e' && contains(github.event.head_commit.message, '[e0-only]'))) == false
+    if: ((github.event_name == 'workflow_dispatch' && (inputs.run_exec_lab || inputs.run_lifecycle_lab)) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]'))) == false
     name: ubuntu-latest - runner-image
     runs-on: ubuntu-latest
     outputs:
@@ -379,7 +648,7 @@ jobs:
       ${{ needs.runner-image.outputs.RUNNER_IMAGE }} -
       Integration Test
     needs: runner-image
-    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && (((github.event_name == 'workflow_dispatch' && inputs.run_exec_lab) || (github.event_name == 'push' && github.event.before == '95620a9f9091badb8201abe33343e90f1caead5e' && contains(github.event.head_commit.message, '[e0-only]'))) == false)
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && (((github.event_name == 'workflow_dispatch' && (inputs.run_exec_lab || inputs.run_lifecycle_lab)) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]'))) == false)
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     timeout-minutes: 45
     env:
