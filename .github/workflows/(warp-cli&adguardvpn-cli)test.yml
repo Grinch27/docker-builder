@@ -3,6 +3,11 @@ name: "(warp-cli&adguardvpn-cli)test"
 'on':
   workflow_dispatch:
     inputs:
+      measure_a_recovery:
+        description: 'After integration, measure idle and active WARP A transitions on the disposable runner'
+        type: boolean
+        required: false
+        default: false
       run_e6_recovery:
         description: 'Only E6 container recovery with Docker Socket, on a hosted runner'
         type: boolean
@@ -49,6 +54,7 @@ name: "(warp-cli&adguardvpn-cli)test"
       - '.github/fixtures/warp-e6.yml'
       - '.github/scripts/warp-e6.py'
       - '.github/scripts/warp-a-egress.py'
+      - '.github/scripts/warp-recovery.py'
       - 'application/cloudflare-warp/latest.Dockerfile'
       - 'application/adguardvpn-cli/release.Dockerfile'
       - 'application/adguardvpn-cli/release-python.Dockerfile'
@@ -2136,6 +2142,15 @@ jobs:
             /result:00000 / && /port:443$/ {ok=1}
             END {exit !ok}'
           echo '8120 ECS, parent, inner SOCKS, HTTP 200 and no explicit warp=off PASS'
+
+      - name: Measure WARP A idle and active handover (250 ms target, 3 s objective)
+        if: >-
+          success() && steps.up.outcome == 'success' &&
+          steps.warp-cli_and_adguardvpn-cli_compose_test.outcome == 'success' &&
+          steps.warp_8120_compose.outcome == 'success' &&
+          (inputs.measure_a_recovery || (github.event_name == 'push' && contains(github.event.head_commit.message, '[measure-warp-a]')))
+        timeout-minutes: 7
+        run: python3 -I -u .github/scripts/warp-recovery.py
 
       - &e6_down
         name: E6 · Report only recovery events and remove this test project
