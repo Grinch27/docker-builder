@@ -13,7 +13,7 @@ model = json.loads(subprocess.check_output(
 model["name"] = "route-e-" + os.environ["GITHUB_RUN_ID"]
 services = model["services"]
 assert len(services) == 7
-del model["volumes"]["warp_start"]
+model["volumes"].pop("warp_start", None)
 for volume in model["volumes"].values():
     volume.pop("name", None)
 
@@ -58,6 +58,14 @@ for port, target in (("14665", "adguardvpn_14665"), ("14666", "3proxy_14666")):
         service["network_mode"] = "service:" + ctl
         service["pull_policy"] = "never"
         service["volumes"] = [m for m in service.get("volumes", []) if m["source"] != "warp_start"]
+    if port == "14665":
+        warp.pop("build", None)
+        assert warp["image"] == "local/warp-adguard-a:latest"
+        host = warp["environment"].pop("A_HOST")
+        warp["environment"] = list(warp["environment"]) + ["A_HOST=" + host]
+        peer["image"] = "local/adguardvpn-cli:release"
+        # The A command performs the direct SOCKS test before starting warp-svc.
+        continue
     warp["image"] = "local/cloudflare-warp:latest"
     assert not any(warp["environment"].values())
     warp["environment"] = list(warp["environment"])
@@ -65,10 +73,6 @@ for port, target in (("14665", "adguardvpn_14665"), ("14666", "3proxy_14666")):
     assert len(mdm) == 2 and "tunnelonly" in mdm[0]
     warp["command"][-1] = mdm[0] + "chmod 600 /var/lib/cloudflare-warp/mdm.xml\nexec /bin/warp-svc\n"
     body = peer["command"][-1]
-    if port == "14665":
-        peer["image"] = "local/adguardvpn-cli:release"
-        lines = body.splitlines(keepends=True)
-        body = "".join(lines[next(i for i, line in enumerate(lines) if "EXPECTED_MAC" in line):])
     peer["tmpfs"] = ["/gate"]
     peer["volumes"].append(mount)
     peer["command"] = ["/bin/sh", "-euc", r'''umask 077

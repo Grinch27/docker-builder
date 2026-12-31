@@ -66,8 +66,11 @@ def ready(port):
 
 def connect(port):
     warp = "warp_" + port
-    wait_for(port + " PID1", lambda: out("docker", "exec", warp, "cat", "/proc/1/comm") == "warp-svc", 15)
+    wait_for(port + " PID1", lambda: out("docker", "exec", warp, "cat", "/proc/1/comm") == "warp-svc", 145 if port == A else 15)
     wait_for(port + " IPC", lambda: out("docker", "exec", warp, "warp-cli", "--accept-tos", "status"), 40)
+    if port == A:
+        wait_for("A automatic WARP after direct HTTP 200", lambda: ready(port), 100)
+        return
     control(port, warp, "disconnect")
     wait_for(port + " disconnected", lambda: status(port, "Disconnected"), 35)
     control(port, warp, "connect")
@@ -103,16 +106,21 @@ def start_peer(port):
     assert ready(port)
     subprocess.run(DC + ["up", "-d", "--no-deps", peer, HTTP[port]], check=True)
     network(port)
-    epoch = wait_for(peer + " gate", lambda: out("docker", "exec", peer, "cat", "/gate/epoch"), 15)
-    index = ready(port)
-    assert index and state(warp) == before
-    control(port, peer, "permit", epoch, index)
+    if port == B:
+        release_inner(port, peer, warp, before)
     wait_for(peer + " + " + HTTP[port] + " HTTP 200", lambda: proxy(port), 100)
     assert state(warp) == before and state(peer)[-1] == "0"
     if port == A:
         config = out("docker", "exec", peer, "adguardvpn-cli", "config", "show")
-        assert "Protocol: quic" in config and "Outbound interface override: CloudflareWARP" in config
-        print("AdGuard configured QUIC + CloudflareWARP, authenticated SOCKS and 8119 PASS")
+        assert "Protocol: quic" in config and "Outbound interface override: not set" in config
+        print("AdGuard QUIC automatic routing, authenticated SOCKS and 8119 PASS")
+
+
+def release_inner(port, peer, warp, before):
+    epoch = wait_for(peer + " gate", lambda: out("docker", "exec", peer, "cat", "/gate/epoch"), 15)
+    index = ready(port)
+    assert index and state(warp) == before
+    control(port, peer, "permit", epoch, index)
 
 
 def snapshot():
@@ -169,7 +177,7 @@ def main():
     assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     assert os.environ["GITHUB_REPOSITORY"] == "Grinch27/docker-builder"
     if phase == "tunnels":
-        subprocess.run(DC + ["up", "-d", "warp_14665", "warp_14666"], check=True)
+        subprocess.run(DC + ["up", "-d", "adguardvpn_14665", "warp_14665", "warp_14666"], check=True)
         for port in (B, A):
             network(port, False)
             connect(port)

@@ -59,17 +59,21 @@ def report_events(stream, failed):
 # Only emit fixed categories. Never print the original messages, labels or config.
 def report_stages(snapshot, since):
     markers = {
-        "warp_14665": {"startup connect requested": "connect-request", "WARP state=Connected": "connected"},
+        "warp_14665": {"startup connect requested": "connect-request", "WARP state=Connected": "connected",
+                       "WARP-A direct HTTP=200": "direct-http-200", "WARP-A stable>=3s": "stable-before-warp",
+                       "WARP-A blocked": "direct-not-stable"},
         "adguardvpn_14665": {
             "shared network MAC=PASS": "interface-mac-ok",
             "No usable AdGuard account configuration": "no-config",
             "AdGuard read-only file copied equality=PASS": "copy-ok",
-            "AdGuard starting QUIC bound to CloudflareWARP": "config-ok-before-exec",
+            "AdGuard starting QUIC with automatic routing": "config-ok-before-exec",
             "Successfully connected to": "connected", "Failed to connect": "connect-failed",
             "Connection failed": "connection-failed", "Failed to start": "startup-failed",
             "Connection lost": "connection-lost", "Reconnecting": "reconnecting",
             "Connection refused": "refused", "Connection reset by peer": "reset",
             "Network is unreachable": "unreachable", "timed out": "timeout",
+            "VPN_SS_CONNECTED": "vpn-connected", "VPN_SS_DISCONNECTED": "vpn-disconnected",
+            "VPN_SS_WAITING_RECOVERY": "waiting-recovery", "VPN_SS_RECOVERING": "recovering",
             "Authentication failed": "auth-failed", "Permission denied": "permission-denied",
         },
     }

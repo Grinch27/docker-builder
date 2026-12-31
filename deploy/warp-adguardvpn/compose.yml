@@ -1,3 +1,7 @@
+# A 路仅在同一 AdGuard 监听连续四次认证 HTTPS 200（跨度至少 3 秒）后启动 warp-svc。
+# 启动期间及 WARP 失联时可能直连。此方案不提供断网阻断。B 路独立。
+# 首次部署或更新 WARP 基础镜像后先构建 A 路本地镜像（只加 curl 和 CA 证书）。
+# docker compose -f compose.yml build warp_14665
 # 8119 AdGuard VPN + 8120 WARP + 18120 域名分流 · Linux amd64 · rootful Docker + Compose v5 + BuildKit + /dev/net/tun
 # 单文件部署。已有双栈外部桥 adguardvpn_net (10.53.0.1/24, fd53::1/64) 和 warp_net (10.54.0.1/24, fd54::1/64)。
 # 两桥各自的 .2 和下方 MAC 需空闲。六实例 DNSCrypt 独立运行，主 ECS 监听两个网关及 127.0.0.154:53，
@@ -430,9 +434,14 @@ services:
   # ========== Group 1 / Cloudflare WARP · 共享网络 ==========
   warp_14665:
     container_name: warp_14665
-    image: grinch27/cloudflare-warp:latest
+    image: local/warp-adguard-a:latest
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM grinch27/cloudflare-warp:latest
+        RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates mawk && rm -rf /var/lib/apt/lists/*
     platform: linux/amd64
-    pull_policy: always
+    pull_policy: build
     restart: unless-stopped
     dns:
       - "10.53.0.1"
@@ -454,11 +463,11 @@ services:
       net.ipv6.conf.default.disable_ipv6: "0"
     volumes:
       - warp_state_8119:/var/lib/cloudflare-warp
-      - warp_start:/run/warp-start
     environment:
-      - APP_WARP_CLI_ORGANIZATION
-      - APP_WARP_CLI_CLIENT_ID
-      - APP_WARP_CLI_CLIENT_SECRET
+      A_HOST: *warp_ip
+      APP_WARP_CLI_ORGANIZATION:
+      APP_WARP_CLI_CLIENT_ID:
+      APP_WARP_CLI_CLIENT_SECRET:
     # stdin_open: false
     # tty: false
     entrypoint: []
@@ -487,31 +496,56 @@ services:
         unset APP_WARP_CLI_ORGANIZATION APP_WARP_CLI_CLIENT_ID APP_WARP_CLI_CLIENT_SECRET
         test -s /var/lib/cloudflare-warp/mdm.xml
         chmod 600 /var/lib/cloudflare-warp/mdm.xml
-        # Share one startup signal with AdGuard in this network namespace.
-        ready="/run/warp-start/$$(readlink /proc/self/ns/net)"
-        rm -f "$$ready"
-        /bin/warp-svc &
-        svc=$$!
-        stop() {
-          rm -f "$$ready"
-          kill -TERM "$$svc" 2>/dev/null || :
-          wait "$$svc" 2>/dev/null || :
+        # A 路先验证直连。必须在 warp-svc 之前执行，避免旧注册自动连接。
+        # 同一 LISTEN socket 的 inode 连续不变。任何探测失败或重启都重置计数。
+        listener() {
+          awk '$$2 ~ /:3949$$/ && $$4 == "0A" {print $$10}' /proc/net/tcp /proc/net/tcp6
         }
-        trap stop EXIT
-        trap 'exit 0' INT TERM
-        timeout -k 2s 30s sh -ec '
-          until warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done'
-        timeout -k 2s 10s warp-cli --accept-tos disconnect
-        timeout -k 2s 30s sh -ec '
-          until warp-cli --accept-tos status | grep -Fxq "Status update: Disconnected"; do sleep 1; done'
-        timeout -k 2s 10s warp-cli --accept-tos connect
-        timeout -k 2s 60s sh -ec '
-          until warp-cli --accept-tos status | grep -Fxq "Status update: Connected" &&
-                test -d /sys/class/net/CloudflareWARP; do sleep 1; done'
-        kill -0 "$$svc"
-        echo "WARP state=Connected interface=CloudflareWARP"
-        : > "$$ready"
-        wait "$$svc"
+        probe() {
+          curl -q -fs --noproxy '' --proxy "socks5h://$$A_HOST:14665" --config - \
+            --connect-timeout 3 --max-time 6 -o /dev/null -w '%{http_code}' \
+            https://connectivity.cloudflareclient.com/cdn-cgi/trace <<'SOCKS'
+        proxy-user = "user:password"
+        SOCKS
+        }
+        stable=0
+        last=
+        read -r begin _ < /proc/uptime
+        while :; do
+          read -r now _ < /proc/uptime
+          test "$$(($${now%.*} - $${begin%.*}))" -lt 120 || break
+          inode=$$(listener)
+          if test -n "$$inode" && test "$$inode" != 0 && code=$$(probe) && test "$$code" = 200 && test "$$inode" = "$$(listener)"; then
+            if test "$$inode" != "$$last"; then stable=0; fi
+            last=$$inode
+            stable=$$((stable + 1))
+            echo "WARP-A direct HTTP=200 consecutive=$$stable"
+            if test "$$stable" -eq 4; then break; fi
+          else
+            stable=0
+          fi
+          sleep 1
+        done
+        test "$$stable" -eq 4 || { echo 'WARP-A blocked: AdGuard not stable' >&2; exit 75; }
+        echo "WARP-A stable>=3s listener=$$last starting warp-svc"
+        # 保留 PID 1。先允许已注册实例自行连接，冷启动时才补发连接。
+        (
+          sleep 1
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            status=$$(timeout 4 warp-cli --accept-tos status 2>/dev/null || :)
+            case "$$status" in
+              *"Status update: Connected"*) exit 0 ;;
+              *"Status update: Disconnected"*)
+                if timeout 10 warp-cli --accept-tos connect >/dev/null 2>&1; then
+                  echo "startup connect requested"
+                  exit 0
+                fi ;;
+            esac
+            sleep 3
+          done
+          echo "startup connect unresolved" >&2
+        ) &
+        exec /bin/warp-svc
 
   # ========== Group 2 / AdGuard VPN CLI · SOCKS5 ==========
   adguardvpn_14665:
@@ -538,10 +572,6 @@ services:
         read_only: true
         bind:
           create_host_path: false
-      - type: volume
-        source: warp_start
-        target: /run/warp-start
-        read_only: true
     environment:
       EXPECTED_MAC: *vpn_mac
       SOCKS_HOST: *warp_ip
@@ -552,9 +582,6 @@ services:
       - /bin/sh
       - -euc
       - |
-        ready="/run/warp-start/$$(readlink /proc/self/ns/net)"
-        # Allow for all five WARP startup timeouts (140s) and process shutdown grace.
-        timeout 165 sh -ec 'until test -f "$$1"; do sleep 1; done' sh "$$ready"
         test "$$(cat /sys/class/net/eth0/address)" = "$$EXPECTED_MAC"
         echo "shared network MAC=PASS"
 
@@ -602,7 +629,7 @@ services:
         echo "AdGuard read-only file copied equality=PASS"
         # END ADGUARD ACCOUNT SELECTION
 
-        # 先设置认证，再监听共享网栈的指定桥地址。保留 QUIC 出口绑定。
+        # 先设置认证，再监听共享网栈的指定桥地址。先直连，WARP A 稳定后由系统路由接管。
         {
           adguardvpn-cli config set-mode socks
           adguardvpn-cli config set-socks-port 14665
@@ -616,7 +643,7 @@ services:
           adguardvpn-cli config set-crash-reporting off
           adguardvpn-cli config set-telemetry off
           adguardvpn-cli config set-protocol quic
-          adguardvpn-cli config set-bound-if-override CloudflareWARP
+          adguardvpn-cli config set-bound-if-override ""
 
           # 日志与通知
           adguardvpn-cli config set-debug-logging on
@@ -624,7 +651,7 @@ services:
           adguardvpn-cli config set-show-notifications off
         } </dev/null >/dev/null
 
-        echo "AdGuard starting QUIC bound to CloudflareWARP"
+        echo "AdGuard starting QUIC with automatic routing"
         exec adguardvpn-cli connect --location Dallas --no-fork --verbose
 
   # 入口仍按客户端来源 IP 放行，父代理认证由 3proxy 完成。
@@ -898,5 +925,4 @@ networks:
     external: true
 volumes:
   warp_state_8119: {}
-  warp_start: {}
   warp_state_8120: {}

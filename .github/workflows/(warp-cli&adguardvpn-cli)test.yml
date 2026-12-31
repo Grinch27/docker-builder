@@ -48,6 +48,7 @@ name: "(warp-cli&adguardvpn-cli)test"
       - '.github/scripts/router-18120*.py'
       - '.github/fixtures/warp-e6.yml'
       - '.github/scripts/warp-e6.py'
+      - '.github/scripts/warp-a-egress.py'
       - 'application/cloudflare-warp/latest.Dockerfile'
       - 'application/adguardvpn-cli/release.Dockerfile'
       - 'application/adguardvpn-cli/release-python.Dockerfile'
@@ -1395,7 +1396,8 @@ jobs:
           print("R0.2 verified=2 distinct configurations, read-only pool=PASS")
           PY
 
-      - name: (R0) Test AdGuard VPN standalone (60s)
+      - &adguard_standalone
+        name: (R0) Test AdGuard VPN standalone (60s)
         id: adguardvpn-cli_test
         if: ${{ !cancelled() && steps.adguard_accounts.outcome == 'success' }}
         timeout-minutes: 3
@@ -1439,12 +1441,30 @@ jobs:
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
             '
           timeout --kill-after 3s 60s docker logs --follow --timestamps adguardvpn-cli >/dev/null 2>&1 || [[ $? == 124 ]]
-          curl --disable --fail --silent --show-error \
-            --proxy socks5h://127.0.0.1:14665 --noproxy '' \
-            --proxy-user "$SOCKS_USERNAME:$SOCKS_PASSWORD" \
-            --connect-timeout 5 --max-time 20 \
-            --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
-            https://connectivity.cloudflareclient.com/cdn-cgi/trace
+          cat > "$RUNNER_TEMP/adguard-stable.sh" <<'STABLE'
+          set -euo pipefail
+          service=$1
+          pid="$(docker inspect -f '{{.State.Pid}}' "$service")"
+          [[ "$pid" =~ ^[1-9][0-9]*$ ]]
+          socket_id() {
+            sudo nsenter -t "$pid" -n -- awk '$2 ~ /:3949$/ && $4 == "0A" {print $10}' /proc/net/tcp /proc/net/tcp6
+          }
+          for attempt in {1..20}; do
+            original=$(socket_id)
+            [[ "$original" =~ ^[1-9][0-9]*$ ]] && break
+            sleep 1
+          done
+          [[ "$original" =~ ^[1-9][0-9]*$ ]]
+          for i in 1 2 3 4; do
+            if (( i > 1 )); then sleep 1; fi
+            code="$(curl --disable --fail --silent --show-error --output /dev/null --write-out '%{http_code}' \
+              --proxy socks5h://127.0.0.1:14665 --noproxy '' --proxy-user "$SOCKS_USERNAME:$SOCKS_PASSWORD" \
+              --connect-timeout 5 --max-time 20 https://connectivity.cloudflareclient.com/cdn-cgi/trace)"
+            [[ "$code" == 200 && "$(socket_id)" == "$original" && "$(docker inspect -f '{{.State.Pid}}' "$service")" == "$pid" ]]
+            echo "AdGuard direct trace_http=$code consecutive=$i"
+          done
+          STABLE
+          bash "$RUNNER_TEMP/adguard-stable.sh" adguardvpn-cli
 
       - &build_warp
         name: (R0) Build Cloudflare WARP image
@@ -1737,8 +1757,7 @@ jobs:
           timeout 30s bash -c 'until docker exec warp-cli-r1 warp-cli --accept-tos status >/dev/null 2>&1; do sleep 1; done'
           timeout -k 1s 10s docker exec warp-cli-r1 warp-cli --accept-tos disconnect
           timeout 30s bash -c 'until docker exec warp-cli-r1 warp-cli --accept-tos status | grep -q "^Status update: Disconnected"; do sleep 1; done'
-          timeout -k 1s 10s docker exec warp-cli-r1 warp-cli --accept-tos connect
-          timeout 60s bash -c 'until docker exec warp-cli-r1 warp-cli --accept-tos status | grep -q "^Status update: Connected"; do sleep 1; done'
+          # Keep WARP disconnected until the same AdGuard passes the stability check.
           docker exec warp-cli-r1 warp-cli --accept-tos status
 
       - name: (R1) Test AdGuard VPN with WARP (60s)
@@ -1776,18 +1795,21 @@ jobs:
             --entrypoint /bin/sh \
             local/adguardvpn-cli:release -euc 'exec sleep infinity'
           warp_pid="$(docker inspect --format '{{.State.Pid}}' warp-cli-r1)"
-          sudo nsenter -t "$warp_pid" -n -- ip link show dev CloudflareWARP >/dev/null
           docker exec -i --env SOCKS_USERNAME --env SOCKS_PASSWORD adguardvpn-cli-r1 /bin/sh -eu < "$ADGUARD_INIT"
           docker exec adguardvpn-cli-r1 /bin/sh -euc '
               adguardvpn-cli config set-protocol http2 >/dev/null
-              adguardvpn-cli config set-bound-if-override CloudflareWARP
+              adguardvpn-cli config set-bound-if-override ""
             ' | awk '
               /^[[:space:]]*Protocol: http2[[:space:]]*$/ {print; protocol=1}
-              /^[[:space:]]*Outbound interface override: CloudflareWARP[[:space:]]*$/ {print; bound=1}
+              /^[[:space:]]*Outbound interface override: not set[[:space:]]*$/ {print; bound=1}
               END {exit !(protocol && bound)}'
           docker exec --detach adguardvpn-cli-r1 /bin/sh -euc '
               exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
             '
+          bash "$RUNNER_TEMP/adguard-stable.sh" adguardvpn-cli-r1
+          timeout -k 1s 10s docker exec warp-cli-r1 warp-cli --accept-tos connect
+          timeout 60s bash -c 'until docker exec warp-cli-r1 warp-cli --accept-tos status | grep -q "^Status update: Connected"; do sleep 1; done'
+          sudo nsenter -t "$warp_pid" -n -- ip link show dev CloudflareWARP >/dev/null
           timeout --kill-after=3s 60s docker logs --follow --timestamps warp-cli-r1 &
           warp_logs=$!
           # Keep discovery names and backend responses out of public logs.
@@ -1831,10 +1853,18 @@ jobs:
           fi
           exit "$trace_rc"
 
+      - &build_warp_a
+        name: Build local WARP A with authenticated startup probe
+        id: warp_a_image
+        if: "!cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_build.outcome == 'success'"
+        run: |
+          docker compose -p "route-e-$GITHUB_RUN_ID" -f .github/fixtures/warp-e6.yml build warp_14665
+          docker run --rm --network none --entrypoint curl local/warp-adguard-a:latest --version
+
       - &e6_up
         name: E6-B · Single Compose up and local readiness
         id: up
-        if: "!cancelled() && steps.adguard_accounts.outcome == 'success' && steps.warp-cli_build.outcome == 'success'"
+        if: "!cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp_a_image.outcome == 'success'"
         timeout-minutes: 5
         env: &e6_warp_env
           APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
@@ -1845,6 +1875,7 @@ jobs:
           docker tag local/cloudflare-warp:latest grinch27/cloudflare-warp:latest
           docker tag local/adguardvpn-cli:release grinch27/adguardvpn-cli:release
           python3 -I -u .github/scripts/warp-e6.py up
+          python3 -I -u .github/scripts/warp-a-egress.py
 
       - name: (R1.5 / E6) AdGuard QUIC, authenticated SOCKS5 14665 and HTTP 8119
         id: warp-cli_and_adguardvpn-cli_compose_test
@@ -1896,7 +1927,7 @@ jobs:
           echo 'E6 WARP runtime mdm.xml equality=PASS'
           # Protocol observations never override the monitoring URL's HTTP result.
           timeout --kill-after=3s 60s docker compose -f "$compose_file" logs --follow --no-color --timestamps |
-            awk '/WARP state=Connected|shared network MAC=PASS|AdGuard read-only file copied equality=PASS|AdGuard starting QUIC bound to CloudflareWARP/ { print; fflush() }' || [[ ${PIPESTATUS[0]} == 124 && ${PIPESTATUS[1]} == 0 ]]
+            awk '/WARP state=Connected|shared network MAC=PASS|AdGuard read-only file copied equality=PASS|AdGuard starting QUIC with automatic routing/ { print; fflush() }' || [[ ${PIPESTATUS[0]} == 124 && ${PIPESTATUS[1]} == 0 ]]
           verify_http() {
             awk '{code=$0} END {print "monitor http=" code; exit (code != "200")}'
           }
@@ -1920,12 +1951,12 @@ jobs:
             if ! timeout -k 1s 8s docker compose -f "$compose_file" exec -T adguardvpn_14665 adguardvpn-cli config show 2>&1 |
               awk '
                 /^[[:space:]]*Protocol: quic[[:space:]]*$/ {protocol=1}
-                /^[[:space:]]*Outbound interface override: CloudflareWARP[[:space:]]*$/ {bound=1}
+                /^[[:space:]]*Outbound interface override: not set[[:space:]]*$/ {bound=1}
                 END {exit !(protocol && bound)}'; then
-              echo "::error::$phase could not verify QUIC and CloudflareWARP binding"
+              echo "::error::$phase could not verify QUIC and automatic routing"
               exit 1
             fi
-            echo "$phase AdGuard QUIC binding=CloudflareWARP PASS"
+            echo "$phase AdGuard QUIC automatic routing configured"
             trace_rc=0
             host_start="$(probe_time)"
             curl --disable --fail --silent --show-error \
@@ -2368,12 +2399,13 @@ jobs:
             timeout -k 1s 10s docker exec warp-cli warp-cli --accept-tos "$1" || echo "WARP $1 exit=$?"
           }
           # One 60-second observation window; setup and cleanup are outside this window.
-          start_adguard quic CloudflareWARP quic-R0
+          start_adguard quic "" quic-R0
           export -f observe switch_warp
           timeout --kill-after=2s 60s bash -euo pipefail -c '
-            observe "quic-R0 protocol=quic warp=OFF binding=CloudflareWARP cold" 10 1
+            observe "quic-R0 protocol=quic warp=OFF binding=auto cold" 10 1
+            bash "$RUNNER_TEMP/adguard-stable.sh" adguardvpn-cli
             switch_warp connect
-            observe "quic-R1 protocol=quic warp=ON binding=CloudflareWARP dynamic" 5 1
+            observe "quic-R1 protocol=quic warp=ON binding=auto dynamic" 5 1
             sleep infinity
           ' || [[ $? == 124 ]]
           stop_adguard
@@ -2707,234 +2739,6 @@ jobs:
 
           echo '::group::R4-N6 N2 WARP ON'
           n2_since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
-          warp connect >/dev/null
-          wait_state Connected
-          settings="$(warp settings)"
-          if grep -qiE 'PMTUD enabled:[[:space:]]*true' <<< "$settings"; then
-            echo 'N2 PMTUD enabled=true'
-          else
-            echo '::error::N2 PMTUD enabled=true not confirmed'
-            failed=1
-          fi
-          unset settings
-          tunnel_mtu="$(mtu CloudflareWARP)" || tunnel_mtu=''
-          if [[ "$tunnel_mtu" =~ ^[0-9]+$ ]] && (( tunnel_mtu >= 1280 )); then
-            echo "N2 tunnel MTU=$tunnel_mtu"
-          else
-            echo '::error::N2 IPv6-capable tunnel MTU not confirmed'
-            failed=1
-          fi
-          [[ "$(mtu eth0)" == "$bridge_mtu" ]] || failed=1
-
-          passed4=0
-          passed6=0
-          for index in 0 1; do
-            if probe N2 4 "$index" ns; then passed4=$((passed4 + 1)); fi
-          done
-          outer_evidence=0
-          inner_evidence=0
-          if filter="$(outer_filter)" && ns ip link show dev CloudflareWARP >/dev/null 2>&1; then
-            umask 077
-            observation_dir="$(mktemp -d "$RUNNER_TEMP/r4-n6.XXXXXX")"
-            start_capture inner CloudflareWARP "ip6 and tcp and host ${ipv6[0]} and port 443"
-            inner_pid=$capture_pid
-            start_capture outer eth0 "$filter"
-            outer_pid=$capture_pid
-            if capture_ready; then
-              probe_start="$(date +%s.%N)"
-              if probe N2 6 0 ns; then passed6=$((passed6 + 1)); fi
-              probe_end="$(date +%s.%N)"
-              wait "$inner_pid" || true
-              inner_pid=''
-              wait "$outer_pid" || true
-              outer_pid=''
-              if window_has_packets inner; then inner_evidence=1; fi
-              if window_has_packets outer; then outer_evidence=1; fi
-            else
-              echo '::warning::N2 capture not ready; cannot confirm path'
-              for pid in "$inner_pid" "$outer_pid"; do
-                kill "$pid" 2>/dev/null || true
-                wait "$pid" 2>/dev/null || true
-              done
-              inner_pid=''
-              outer_pid=''
-              if probe N2 6 0 ns; then passed6=$((passed6 + 1)); fi
-            fi
-          else
-            echo '::warning::N2 native MASQUE IPv4 tuple or warp-svc socket not confirmed'
-            if probe N2 6 0 ns; then passed6=$((passed6 + 1)); fi
-          fi
-          if probe N2 6 1 ns; then passed6=$((passed6 + 1)); fi
-          echo "N2 IPv4=$passed4/2 IPv6=$passed6/2 inner_ipv6=$inner_evidence outer_ipv4_udp=$outer_evidence"
-          if (( passed4 != 2 || passed6 != 2 || inner_evidence != 1 || outer_evidence != 1 )); then
-            failed=1
-          fi
-          wait_state Connected || failed=1
-          echo '::endgroup::'
-
-          echo '::group::R4-N6 N3 WARP OFF and recovery'
-          warp disconnect >/dev/null
-          wait_state Disconnected
-          observe N3 ns
-          if (( passed4 != n1_v4 || passed6 != n1_v6 )); then failed=1; fi
-          [[ "$(mtu eth0)" == "$bridge_mtu" ]] || failed=1
-          observe N3-Runner
-          if (( passed4 != 2 || passed6 != n0_v6 )); then failed=1; fi
-          echo '::endgroup::'
-
-          if (( failed != 0 )); then
-            echo '::error::R4-N6 network or evidence criteria not satisfied'
-            exit 1
-          fi
-          echo 'R4-N6 IPv4-only Underlay -> IPv6 Overlay network criteria=PASS (cleanup pending)'
-
-      - name: (R4-B1-F1) CloudflareWARP Native Bound path diagnosis
-        id: warp_adguard_dualstack_bound_test
-        if: ${{ !cancelled() && inputs.run_legacy_diagnostics && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
-        continue-on-error: true
-        timeout-minutes: 8
-        run: |
-          set -euo pipefail
-          # Requirements: WARP ON; one fresh QUIC/Dallas AdGuard process; three SOCKS queries.
-          # Run #151 R4-B1 remains FAIL; F1 only diagnoses the successful CloudflareWARP mode.
-          # Run #161: F3 matched both snapshots but F1/F2 missed the active port.
-          # Verify scoped IPv6 parsing against F3 while retaining unique bidirectional matching.
-          # Risk: isolated real VPN sessions only; no host routes, MTU, DNS or policy changes.
-          # Verify: config, business HTTP/TLS, H3 tunnel logs, owned UDP tuple and interface.
-          # Limits: correlated metadata is not a direct fd-to-H3 mapping; ambiguous => PARTIAL.
-          # Public logs: never emit credentials, response bodies, raw sockets or packet metadata.
-          network="adguardvpn_net"
-          warp_name=warp-cli-b1
-          adguard_name=adguardvpn-cli-b1
-          network_id="${WARP_NETWORK_ID:?Missing R0 WARP bridge}"
-          warp_id=''
-          adguard_id=''
-          work_dir=''
-          capture_pids=()
-          stop_captures() {
-            local pid
-            for pid in "${capture_pids[@]}"; do
-              kill -TERM "$pid" 2>/dev/null || true
-            done
-            for pid in "${capture_pids[@]}"; do
-              wait "$pid" 2>/dev/null || true
-            done
-            capture_pids=()
-          }
-          stop_adguard() {
-            if [[ -n "$adguard_id" ]]; then
-              timeout -k 1s 15s docker rm --force --volumes "$adguard_id" >/dev/null || return 1
-              adguard_id=''
-            fi
-          }
-          cleanup() {
-            local rc=$? cleanup_rc=0 owned=0
-            trap - EXIT
-            set +e
-            [[ -n "$warp_id$adguard_id$work_dir" ]] && owned=1
-            stop_captures
-            stop_adguard || cleanup_rc=1
-            if [[ -n "$warp_id" ]]; then
-              timeout -k 1s 10s docker exec "$warp_id" warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
-              timeout -k 1s 15s docker rm --force --volumes "$warp_id" >/dev/null || cleanup_rc=1
-            fi
-            if [[ -n "$work_dir" ]]; then
-              rm -rf -- "$work_dir" || cleanup_rc=1
-            fi
-            if (( cleanup_rc )); then
-              echo '::error::R4-B1-F1 owned resources cleanup=FAIL'
-              (( rc != 0 )) || rc=1
-            elif (( owned )); then
-              echo 'R4-B1-F1 owned resources cleanup=PASS'
-            fi
-            exit "$rc"
-          }
-          trap cleanup EXIT
-          trap 'exit 130' INT
-          trap 'exit 143' TERM
-
-          for tool in curl ip ss nsenter tcpdump python3 timeout; do
-            command -v "$tool" >/dev/null
-          done
-          : "${MAC_CONTAINER:?Missing fixed MAC}"
-          : "${SOCKS_PASSWORD:?Missing existing SOCKS password}"
-          sudo test -s "$RUNNER_TEMP/mdm.xml"
-          test -s "$ADGUARD_INIT"
-          test -n "$ADGUARD_POOL_MOUNT"
-          docker image inspect local/cloudflare-warp:latest local/adguardvpn-cli:release >/dev/null
-          # R2/N6 or previous B1 may own resources. Do not adopt or remove them.
-          for name in warp-cli adguardvpn-cli warp-cli-n6 warp-gateway "$warp_name" "$adguard_name"; do
-            existing_id="$(docker container ls -aq --filter "name=^/$name$")"
-            [[ -z "$existing_id" ]] || {
-              echo '::error::R4-B1-F1 blocked by existing VPN container; left untouched'
-              exit 1
-            }
-          done
-          umask 077
-          work_dir="$(mktemp -d "$RUNNER_TEMP/r4-b1.XXXXXX")"
-          [[ "$(docker network inspect --format '{{.Name}}' "$network_id")" == "$network" ]] || {
-            echo '::error::R0 WARP network identity changed'
-            exit 1
-          }
-          [[ "$(docker network inspect --format '{{.Driver}} {{.EnableIPv6}} {{.Internal}}' "$network_id")" == 'bridge true false' ]]
-          for family in 4 6; do
-            mode="$(docker network inspect --format "{{index .Options \"com.docker.network.bridge.gateway_mode_ipv${family}\"}}" "$network_id")"
-            [[ "${mode:-nat}" == nat ]] || { echo "::error::Unexpected IPv${family} gateway mode"; exit 1; }
-          done
-          warp_id="$(docker create \
-            --name "$warp_name" --platform linux/amd64 --network "$network_id" \
-            --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
-            --publish 127.0.0.1:14665:14665/tcp --mac-address "$MAC_CONTAINER" \
-            --cap-drop ALL --security-opt no-new-privileges:true \
-            --device /dev/net/tun:/dev/net/tun --cap-add NET_ADMIN --cap-add NET_RAW \
-            --sysctl net.ipv6.conf.all.disable_ipv6=0 \
-            --sysctl net.ipv6.conf.default.disable_ipv6=0 \
-            --volume "$RUNNER_TEMP/mdm.xml:/tmp/mdm.xml:ro" --entrypoint /bin/sh \
-            local/cloudflare-warp:latest -euc '
-              umask 077
-              mkdir -p /var/lib/cloudflare-warp
-              chmod 700 /var/lib/cloudflare-warp
-              cp /tmp/mdm.xml /var/lib/cloudflare-warp/mdm.xml
-              chmod 600 /var/lib/cloudflare-warp/mdm.xml
-              exec /bin/warp-svc
-            ')"
-          docker start "$warp_id" >/dev/null
-          warp_pid="$(docker inspect --format '{{.State.Pid}}' "$warp_id")"
-          [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]]
-          ns() { sudo nsenter -t "$warp_pid" -n -- "$@"; }
-          warp() { timeout -k 1s 8s docker exec "$warp_id" warp-cli --accept-tos "$@"; }
-          wait_state() {
-            local target="$1" deadline=$((SECONDS + 45)) status
-            while (( SECONDS < deadline )); do
-              if status="$(warp status 2>/dev/null)" && grep -q "^Status update: $target$" <<< "$status"; then
-                echo "R4-B1-F1 WARP status=$target"
-                return 0
-              fi
-              sleep 1
-            done
-            echo "::error::R4-B1-F1 WARP did not reach $target"
-            return 1
-          }
-          deadline=$((SECONDS + 30))
-          until warp status >/dev/null 2>&1; do
-            (( SECONDS < deadline )) || exit 1
-            sleep 1
-          done
-          warp disconnect >/dev/null
-          wait_state Disconnected
-          warp connect >/dev/null
-          wait_state Connected
-          ns ip -o -4 addr show dev eth0 scope global | grep ' inet ' >/dev/null
-          ns ip -o -6 addr show dev eth0 scope global | grep -Ei ' inet6 f[cd][0-9a-f]{2}:' >/dev/null
-          mtu() { ns ip -o link show dev "$1" | awk '{for (i=1;i<NF;i++) if ($i=="mtu") print $(i+1)}'; }
-          bridge_mtu="$(mtu eth0)"
-          tunnel_mtu="$(mtu CloudflareWARP)"
-          [[ "$bridge_mtu" == 1500 && "$tunnel_mtu" =~ ^[0-9]+$ ]] && (( tunnel_mtu >= 1280 )) || exit 1
-          settings="$(warp settings)"
-          grep -qiE 'PMTUD enabled:[[:space:]]*true' <<< "$settings"
-          unset settings
-          echo "R4-B1-F1 bridge MTU=$bridge_mtu tunnel MTU=$tunnel_mtu PMTUD=true"
-
           start_adguard() {
             local binding="$1" config expected
             adguard_id="$(docker create \
@@ -3260,8 +3064,236 @@ jobs:
           dir="$work_dir/$binding"
           mkdir "$dir"
           echo "::group::$label protocol=quic warp=ON location=Dallas"
+          start_adguard ""
+          sleep 5
+          bash "$RUNNER_TEMP/adguard-stable.sh" "$adguard_name"
+          warp connect >/dev/null
           wait_state Connected
-          start_adguard "$binding"
+          settings="$(warp settings)"
+          if grep -qiE 'PMTUD enabled:[[:space:]]*true' <<< "$settings"; then
+            echo 'N2 PMTUD enabled=true'
+          else
+            echo '::error::N2 PMTUD enabled=true not confirmed'
+            failed=1
+          fi
+          unset settings
+          tunnel_mtu="$(mtu CloudflareWARP)" || tunnel_mtu=''
+          if [[ "$tunnel_mtu" =~ ^[0-9]+$ ]] && (( tunnel_mtu >= 1280 )); then
+            echo "N2 tunnel MTU=$tunnel_mtu"
+          else
+            echo '::error::N2 IPv6-capable tunnel MTU not confirmed'
+            failed=1
+          fi
+          [[ "$(mtu eth0)" == "$bridge_mtu" ]] || failed=1
+
+          passed4=0
+          passed6=0
+          for index in 0 1; do
+            if probe N2 4 "$index" ns; then passed4=$((passed4 + 1)); fi
+          done
+          outer_evidence=0
+          inner_evidence=0
+          if filter="$(outer_filter)" && ns ip link show dev CloudflareWARP >/dev/null 2>&1; then
+            umask 077
+            observation_dir="$(mktemp -d "$RUNNER_TEMP/r4-n6.XXXXXX")"
+            start_capture inner CloudflareWARP "ip6 and tcp and host ${ipv6[0]} and port 443"
+            inner_pid=$capture_pid
+            start_capture outer eth0 "$filter"
+            outer_pid=$capture_pid
+            if capture_ready; then
+              probe_start="$(date +%s.%N)"
+              if probe N2 6 0 ns; then passed6=$((passed6 + 1)); fi
+              probe_end="$(date +%s.%N)"
+              wait "$inner_pid" || true
+              inner_pid=''
+              wait "$outer_pid" || true
+              outer_pid=''
+              if window_has_packets inner; then inner_evidence=1; fi
+              if window_has_packets outer; then outer_evidence=1; fi
+            else
+              echo '::warning::N2 capture not ready; cannot confirm path'
+              for pid in "$inner_pid" "$outer_pid"; do
+                kill "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+              done
+              inner_pid=''
+              outer_pid=''
+              if probe N2 6 0 ns; then passed6=$((passed6 + 1)); fi
+            fi
+          else
+            echo '::warning::N2 native MASQUE IPv4 tuple or warp-svc socket not confirmed'
+            if probe N2 6 0 ns; then passed6=$((passed6 + 1)); fi
+          fi
+          if probe N2 6 1 ns; then passed6=$((passed6 + 1)); fi
+          echo "N2 IPv4=$passed4/2 IPv6=$passed6/2 inner_ipv6=$inner_evidence outer_ipv4_udp=$outer_evidence"
+          if (( passed4 != 2 || passed6 != 2 || inner_evidence != 1 || outer_evidence != 1 )); then
+            failed=1
+          fi
+          wait_state Connected || failed=1
+          echo '::endgroup::'
+
+          echo '::group::R4-N6 N3 WARP OFF and recovery'
+          warp disconnect >/dev/null
+          wait_state Disconnected
+          observe N3 ns
+          if (( passed4 != n1_v4 || passed6 != n1_v6 )); then failed=1; fi
+          [[ "$(mtu eth0)" == "$bridge_mtu" ]] || failed=1
+          observe N3-Runner
+          if (( passed4 != 2 || passed6 != n0_v6 )); then failed=1; fi
+          echo '::endgroup::'
+
+          if (( failed != 0 )); then
+            echo '::error::R4-N6 network or evidence criteria not satisfied'
+            exit 1
+          fi
+          echo 'R4-N6 IPv4-only Underlay -> IPv6 Overlay network criteria=PASS (cleanup pending)'
+
+      - name: (R4-B1-F1) CloudflareWARP post-transition path diagnosis
+        id: warp_adguard_dualstack_bound_test
+        if: ${{ !cancelled() && inputs.run_legacy_diagnostics && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp-cli_test.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          # Requirements: WARP ON; one fresh QUIC/Dallas AdGuard process; three SOCKS queries.
+          # Run #151 R4-B1 remains FAIL; F1 only diagnoses the successful CloudflareWARP mode.
+          # Run #161: F3 matched both snapshots but F1/F2 missed the active port.
+          # Verify scoped IPv6 parsing against F3 while retaining unique bidirectional matching.
+          # Risk: isolated real VPN sessions only; no host routes, MTU, DNS or policy changes.
+          # Verify: config, business HTTP/TLS, H3 tunnel logs, owned UDP tuple and interface.
+          # Limits: correlated metadata is not a direct fd-to-H3 mapping; ambiguous => PARTIAL.
+          # Public logs: never emit credentials, response bodies, raw sockets or packet metadata.
+          network="adguardvpn_net"
+          warp_name=warp-cli-b1
+          adguard_name=adguardvpn-cli-b1
+          network_id="${WARP_NETWORK_ID:?Missing R0 WARP bridge}"
+          warp_id=''
+          adguard_id=''
+          work_dir=''
+          capture_pids=()
+          stop_captures() {
+            local pid
+            for pid in "${capture_pids[@]}"; do
+              kill -TERM "$pid" 2>/dev/null || true
+            done
+            for pid in "${capture_pids[@]}"; do
+              wait "$pid" 2>/dev/null || true
+            done
+            capture_pids=()
+          }
+          stop_adguard() {
+            if [[ -n "$adguard_id" ]]; then
+              timeout -k 1s 15s docker rm --force --volumes "$adguard_id" >/dev/null || return 1
+              adguard_id=''
+            fi
+          }
+          cleanup() {
+            local rc=$? cleanup_rc=0 owned=0
+            trap - EXIT
+            set +e
+            [[ -n "$warp_id$adguard_id$work_dir" ]] && owned=1
+            stop_captures
+            stop_adguard || cleanup_rc=1
+            if [[ -n "$warp_id" ]]; then
+              timeout -k 1s 10s docker exec "$warp_id" warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+              timeout -k 1s 15s docker rm --force --volumes "$warp_id" >/dev/null || cleanup_rc=1
+            fi
+            if [[ -n "$work_dir" ]]; then
+              rm -rf -- "$work_dir" || cleanup_rc=1
+            fi
+            if (( cleanup_rc )); then
+              echo '::error::R4-B1-F1 owned resources cleanup=FAIL'
+              (( rc != 0 )) || rc=1
+            elif (( owned )); then
+              echo 'R4-B1-F1 owned resources cleanup=PASS'
+            fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          for tool in curl ip ss nsenter tcpdump python3 timeout; do
+            command -v "$tool" >/dev/null
+          done
+          : "${MAC_CONTAINER:?Missing fixed MAC}"
+          : "${SOCKS_PASSWORD:?Missing existing SOCKS password}"
+          sudo test -s "$RUNNER_TEMP/mdm.xml"
+          test -s "$ADGUARD_INIT"
+          test -n "$ADGUARD_POOL_MOUNT"
+          docker image inspect local/cloudflare-warp:latest local/adguardvpn-cli:release >/dev/null
+          # R2/N6 or previous B1 may own resources. Do not adopt or remove them.
+          for name in warp-cli adguardvpn-cli warp-cli-n6 warp-gateway "$warp_name" "$adguard_name"; do
+            existing_id="$(docker container ls -aq --filter "name=^/$name$")"
+            [[ -z "$existing_id" ]] || {
+              echo '::error::R4-B1-F1 blocked by existing VPN container; left untouched'
+              exit 1
+            }
+          done
+          umask 077
+          work_dir="$(mktemp -d "$RUNNER_TEMP/r4-b1.XXXXXX")"
+          [[ "$(docker network inspect --format '{{.Name}}' "$network_id")" == "$network" ]] || {
+            echo '::error::R0 WARP network identity changed'
+            exit 1
+          }
+          [[ "$(docker network inspect --format '{{.Driver}} {{.EnableIPv6}} {{.Internal}}' "$network_id")" == 'bridge true false' ]]
+          for family in 4 6; do
+            mode="$(docker network inspect --format "{{index .Options \"com.docker.network.bridge.gateway_mode_ipv${family}\"}}" "$network_id")"
+            [[ "${mode:-nat}" == nat ]] || { echo "::error::Unexpected IPv${family} gateway mode"; exit 1; }
+          done
+          warp_id="$(docker create \
+            --name "$warp_name" --platform linux/amd64 --network "$network_id" \
+            --dns "$WARP_GATEWAY_V4" --dns "$WARP_GATEWAY_V6" \
+            --publish 127.0.0.1:14665:14665/tcp --mac-address "$MAC_CONTAINER" \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --device /dev/net/tun:/dev/net/tun --cap-add NET_ADMIN --cap-add NET_RAW \
+            --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+            --sysctl net.ipv6.conf.default.disable_ipv6=0 \
+            --volume "$RUNNER_TEMP/mdm.xml:/tmp/mdm.xml:ro" --entrypoint /bin/sh \
+            local/cloudflare-warp:latest -euc '
+              umask 077
+              mkdir -p /var/lib/cloudflare-warp
+              chmod 700 /var/lib/cloudflare-warp
+              cp /tmp/mdm.xml /var/lib/cloudflare-warp/mdm.xml
+              chmod 600 /var/lib/cloudflare-warp/mdm.xml
+              exec /bin/warp-svc
+            ')"
+          docker start "$warp_id" >/dev/null
+          warp_pid="$(docker inspect --format '{{.State.Pid}}' "$warp_id")"
+          [[ "$warp_pid" =~ ^[1-9][0-9]*$ ]]
+          ns() { sudo nsenter -t "$warp_pid" -n -- "$@"; }
+          warp() { timeout -k 1s 8s docker exec "$warp_id" warp-cli --accept-tos "$@"; }
+          wait_state() {
+            local target="$1" deadline=$((SECONDS + 45)) status
+            while (( SECONDS < deadline )); do
+              if status="$(warp status 2>/dev/null)" && grep -q "^Status update: $target$" <<< "$status"; then
+                echo "R4-B1-F1 WARP status=$target"
+                return 0
+              fi
+              sleep 1
+            done
+            echo "::error::R4-B1-F1 WARP did not reach $target"
+            return 1
+          }
+          deadline=$((SECONDS + 30))
+          until warp status >/dev/null 2>&1; do
+            (( SECONDS < deadline )) || exit 1
+            sleep 1
+          done
+          warp disconnect >/dev/null
+          wait_state Disconnected
+          warp connect >/dev/null
+          wait_state Connected
+          ns ip -o -4 addr show dev eth0 scope global | grep ' inet ' >/dev/null
+          ns ip -o -6 addr show dev eth0 scope global | grep -Ei ' inet6 f[cd][0-9a-f]{2}:' >/dev/null
+          mtu() { ns ip -o link show dev "$1" | awk '{for (i=1;i<NF;i++) if ($i=="mtu") print $(i+1)}'; }
+          bridge_mtu="$(mtu eth0)"
+          tunnel_mtu="$(mtu CloudflareWARP)"
+          [[ "$bridge_mtu" == 1500 && "$tunnel_mtu" =~ ^[0-9]+$ ]] && (( tunnel_mtu >= 1280 )) || exit 1
+          settings="$(warp settings)"
+          grep -qiE 'PMTUD enabled:[[:space:]]*true' <<< "$settings"
+          unset settings
+          echo "R4-B1-F1 bridge MTU=$bridge_mtu tunnel MTU=$tunnel_mtu PMTUD=true"
           sleep 5
           capture_ok=1
           if ! start_captures "$dir"; then
@@ -3306,7 +3338,7 @@ jobs:
             echo '::warning::R4-B1-F1 result=PARTIAL (protocol or path not fully confirmed)'
             exit 1
           fi
-          echo 'R4-B1-F1 result=PASS (correlated static binding evidence; cleanup pending)'
+          echo 'R4-B1-F1 result=PASS (correlated interface evidence; cleanup pending)'
 
       - name: (R3) Create isolated WARP gateway
         id: warp_gateway_create
@@ -3772,6 +3804,7 @@ jobs:
             exec adguardvpn-cli connect --location Dallas --no-fork --verbose > /proc/1/fd/1 2>/proc/1/fd/2
           '
           observe_phase C0 hold-off 60
+          bash "$RUNNER_TEMP/adguard-stable.sh" adguard-gateway
           observe_phase C1 connect 60
           stop_adguard
           stamp '=== R3-E FIRST WARP TRANSITION COMPLETE (OBSERVATIONS ONLY) ==='
@@ -3953,6 +3986,8 @@ jobs:
       - *build_adguard
       - *prepare_accounts
       - *generate_accounts
+      - *adguard_standalone
+      - *build_warp_a
       - name: E2.1 · Start both holders and run real warp-svc as PID 1 via Compose
         id: tunnels
         timeout-minutes: 7
@@ -4040,11 +4075,13 @@ jobs:
           [[ "$started" == "$(docker inspect -f '{{.State.StartedAt}}' "$inner_id" "$proxy_id")" ]]
           echo '8120 controlled reconnect, same proxies and WARP trace=PASS'
 
-      - name: E4 · Release AdGuard and verify QUIC configuration, authenticated 14665 and HTTP 8119
+      - name: E4 · Verify the original AdGuard process, QUIC, authenticated 14665 and HTTP 8119
         id: branch_a
         if: "!cancelled() && steps.tunnels.outcome == 'success' && steps.adguard_accounts.outcome == 'success'"
         timeout-minutes: 4
-        run: python3 -I -u .github/scripts/warp-e.py 14665
+        run: |
+          python3 -I -u .github/scripts/warp-e.py 14665
+          python3 -I -u .github/scripts/warp-a-egress.py
       - name: E5.1 · Require nine stable services, both 18120 parent hops and DNS ownership
         id: routes
         if: "!cancelled() && steps.branch_a.outcome == 'success' && steps.branch_b.outcome == 'success'"
@@ -4100,6 +4137,8 @@ jobs:
       - *build_adguard
       - *prepare_accounts
       - *generate_accounts
+      - *adguard_standalone
+      - *build_warp_a
       - *e6_up
       - name: E6-C · Seven automatic restarts of WARP B
         if: "!cancelled() && steps.up.outcome == 'success'"
