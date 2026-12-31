@@ -3,6 +3,11 @@ name: "(warp-cli&adguardvpn-cli)test"
 'on':
   workflow_dispatch:
     inputs:
+      run_exec_lab:
+        description: 'Run only the isolated curl Exec test on main (skips VPN integration and R3)'
+        type: boolean
+        required: false
+        default: false
       run_r3:
         description: 'Run R3/R3-E isolated WARP gateway observation'
         type: boolean
@@ -59,7 +64,307 @@ env:
   DNS_ALI_IMAGE: grinch27/dnscrypt-proxy:latest
 
 jobs:
+  # Only the marked rollout push skips integration. Later runs can select E0 manually.
+  curl-exec-lab:
+    name: E0 - Official curl / Docker Exec
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.run_exec_lab) || (github.event_name == 'push' && github.event.before == '95620a9f9091badb8201abe33343e90f1caead5e' && contains(github.event.head_commit.message, '[e0-only]')))
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: E0.1 · Check hosted runner and pull official curl
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
+          [[ ( "$GITHUB_EVENT_NAME" == workflow_dispatch || "$GITHUB_EVENT_NAME" == push ) && -z "${DOCKER_HOST:-}" && -z "${DOCKER_CONTEXT:-}" ]]
+          [[ "$(docker context show)" == default && -S /var/run/docker.sock ]]
+          [[ "$(docker context inspect default -f '{{.Endpoints.docker.Host}}')" == unix:///var/run/docker.sock ]]
+          docker version --format 'Engine {{.Server.Version}} API {{.Server.APIVersion}} CLI {{.Client.Version}}'
+          docker compose version
+          uname -sr
+          umask 077
+          lab=$(mktemp -d "$RUNNER_TEMP/curl-exec.XXXXXXXX")
+          echo "LAB=$lab" >> "$GITHUB_ENV"
+          mkdir "$lab/code"
+          timeout 120 docker pull curlimages/curl:latest
+          image=$(docker image inspect --format '{{.Id}}' curlimages/curl:latest)
+          [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker image inspect -f 'Digest {{index .RepoDigests 0}}' "$image"
+          echo "IMAGE_ID=$image" >> "$GITHUB_ENV"
+          docker run --rm --pull=never --network none --cap-drop ALL --read-only --security-opt=no-new-privileges \
+            --entrypoint /bin/sh "$image" -ec '
+            id
+            curl -V
+            curl -V | grep -qw UnixSockets
+            for x in awk tr mktemp rm mkdir sleep readlink grep; do command -v "$x" >/dev/null; done
+            for x in jq python python3 docker; do
+              if command -v "$x" >/dev/null; then echo "Unexpected executable $x"; exit 1; fi
+            done'
+      - name: E0.2 · Check the bounded Exec response parser without a socket
+        run: |
+          set -euo pipefail
+          cat > "$LAB/code/state.awk" <<'AWK'
+          # Bounded subset of JSON emitted by the Engine for fixed ASCII commands.
+          function bad() { error_flag=1; exit 78 }
+          function ws() { while (substr(buf,pos,1) ~ /[ \r\n\t]/) pos++ }
+          function take(c) { ws(); if (substr(buf,pos,1)!=c) bad(); pos++ }
+          function quoted(   start,ch,j) {
+              take("\""); start=pos
+              while(pos<=length(buf)) {
+                  ch=substr(buf,pos++,1)
+                  if(ch=="\"") return substr(buf,start,pos-start-1)
+                  if(ch ~ /[[:cntrl:]]/) bad()
+                  if(ch=="\\") {
+                      ch=substr(buf,pos++,1)
+                      if(ch=="u") {
+                          for(j=0;j<4;j++) if(substr(buf,pos++,1) !~ /[0-9a-fA-F]/) bad()
+                      } else if(ch !~ /^["\\\/bfnrt]$/) bad()
+                  }
+              }
+              bad()
+          }
+          function value(depth,   ch,key,start,closechar,obj,t,str) {
+              if(depth>8) bad()
+              ws(); ch=substr(buf,pos,1)
+              if(ch=="\"") { str=quoted(); return "\"" str "\"" }
+              if(ch=="{" || ch=="[") {
+                  obj=(ch=="{"); closechar=obj?"}":"]"; pos++; ws()
+                  if(substr(buf,pos,1)==closechar) { pos++;return "#" }
+                  while(1) {
+                      if(obj) {
+                          key=quoted()
+                          if(key !~ /^[A-Za-z_][a-zA-Z0-9_]*$/) bad()
+                          take(":")
+                          if(depth==0 && (key in fields)) bad()
+                      }
+                      t=value(depth+1)
+                      if(depth==0) fields[key]=t
+                      ws()
+                      if(substr(buf,pos,1)==closechar) { pos++; return "#" }
+                      take(",")
+                  }
+              }
+              if(!match(substr(buf,pos),/^(true|false|null|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?)/)) bad()
+              start=pos;pos+=RLENGTH;return substr(buf,start,pos-start)
+          }
+          function identifier(s) {
+              if (length(s)!=66 || s !~ /^"[a-f0-9]+"$/) bad()
+              return substr(s,2,64)
+          }
+          {buf=buf $0 "\n"}
+          END {
+              if(error_flag) exit 78
+              pos=1;ws()
+              if(substr(buf,pos,1)!="{") bad()
+              value(0);ws()
+              if(pos!=length(buf)+1) bad()
+              if(mode=="create") {
+                  if("ID" in fields) bad()
+                  id=identifier(fields["Id"])
+                  print id;exit
+              }
+              if("Id" in fields) bad()
+              if(("x" identifier(fields["ID"]))!=("x" eid) || ("x" identifier(fields["ContainerID"]))!=("x" cid)) bad()
+              r=fields["Running"];e=fields["ExitCode"]
+              if(r=="true" && e=="null") print "RUNNING"
+              else if(r=="false" && e=="null") print "PENDING"
+              else if(r=="false" && e ~ /^(0|[1-9][0-9]*)$/ && length(e)<=3 && e+0<=255) print "EXIT=" e
+              else bad()
+          }
+          AWK
+          cat > "$LAB/code/client.sh" <<'SH'
+          #!/bin/sh
+          set -u
+          umask 077
+          export LC_ALL=C
+          base=http://localhost
+          cid=$1 test_case=$2
+          case "$cid" in ''|*[!a-f0-9]*) exit 78;; esac
+          [ "${#cid}" = 64 ] || exit 78
+          dir=$(mktemp -d) || exit 78
+          trap 'rm -rf "$dir"' EXIT
+          body=$dir/reply
+          eid=
+          stop_unknown() { printf 'UNKNOWN/%s\n' "$1"; exit 78; }
+          send() {
+              path=$1;shift
+              : > "$body" || return 77
+              code=$(curl -q --silent --unix-socket /var/run/docker.sock --noproxy '*' --connect-timeout 1 --max-time 3 --max-filesize 16384 \
+                --output "$body" --write-out '%{http_code}' "$@" "$base/v1.47/$path")
+          }
+          decode() {
+              tr -d '\011\012\015\040-\176' < "$body" > "$dir/other" || return 78
+              [ ! -s "$dir/other" ] || return 78
+              awk -v mode="$1" -v cid="$cid" -v eid="$eid" -f /lab/state.awk "$body"
+          }
+          # No API accepts a command from workflow inputs.
+          case "$test_case" in
+              success)     action='exit 0'; expected=EXIT=0;;
+              nonzero)     action='exit 17'; expected=EXIT=17;;
+              delayed)     action='sleep 2 && exit 0'; expected=EXIT=0;;
+              lost_ack)    action='mkdir /tmp/once || exit 66; exit 0'; expected=EXIT=0;;
+              grant)       action='mkdir /tmp/allow || exit 42'; expected=EXIT=0;;
+              replay)      action='mkdir /tmp/allow || exit 42'; expected=EXIT=42;;
+              *) exit 78;;
+          esac
+          payload=$(printf '{"AttachStdin":false,"AttachStdout":false,"AttachStderr":false,"Tty":false,"Privileged":false,"Cmd":["/bin/sh","-c","%s"]}' "$action")
+          send "containers/$cid/exec" --json "$payload" || stop_unknown create.transport
+          [ "$code" = 201 ] || stop_unknown create.http
+          eid=$(decode create) || stop_unknown create.json
+          case "$eid" in ''|*[!a-f0-9]*) stop_unknown create.id;; esac
+          [ "${#eid}" = 64 ] || stop_unknown create.id
+          inspect_exec() {
+              send "exec/$eid/json" || stop_unknown inspect.transport
+              [ "$code" = 200 ] || stop_unknown inspect.http
+              result=$(decode inspect) || stop_unknown inspect.json
+          }
+          inspect_exec
+          [ "$result" = PENDING ] || stop_unknown not.pending
+          ack=unknown
+          if [ "$test_case" = lost_ack ]; then
+              # Discard the response deliberately. Reconcile only by inspecting this Exec ID.
+              send "exec/$eid/start" --json '{"Detach":true,"Tty":false}' || :
+              code=; ack=discarded
+          elif send "exec/$eid/start" --json '{"Detach":true,"Tty":false}'; then
+              [ "$code" = 200 ] || stop_unknown start.http
+              [ ! -s "$body" ] || stop_unknown start.body
+              ack=received
+          fi
+          # Never retry Start. Late results must match both IDs.
+          n=0 seen=no
+          while [ "$n" -lt 50 ]; do
+              n=$((n+1))
+              inspect_exec
+              case "$result" in
+                  RUNNING) seen=yes;;
+                  PENDING) ;;
+                  EXIT=*)
+                      printf '%s create=201 before=PENDING start_ack=%s saw_running=%s %s\n' \
+                          "$test_case" "$ack" "$seen" "$result"
+                      [ "$expected" = "$result" ] || exit 1
+                      if [ "$test_case" = delayed ] && [ "$seen" != yes ]; then exit 1; fi
+                      exit 0;;
+                  *) stop_unknown inspect.state;;
+              esac
+              sleep 0.15
+          done
+          stop_unknown deadline
+          SH
+          cat > "$LAB/code/fixtures.sh" <<'SH'
+          set -eu
+          export LC_ALL=C
+          eid=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          cid=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+          check() {
+              actual=$(printf '%s\n' "$2" | awk -v mode=inspect -v eid="$eid" -v cid="$cid" -f /lab/state.awk) || actual=INVALID
+              [ "$actual" = "$1" ] || { echo "fixture $3 failed"; exit 1; }
+          }
+          prefix="{\"ContainerID\":\"$cid\",\"ID\":\"$eid\","
+          check PENDING "$prefix"' "Running":false, "ExitCode":null}' pending
+          check RUNNING "$prefix"' "Running":true, "ExitCode":null}' running
+          check EXIT=0 "$prefix"' "ProcessConfig":{"arguments":["x\"y","\\z","{a}"]}, "Running":false, "ExitCode":0}' valid
+          check INVALID "$prefix"' "Running":false, "ExitCode":"0"}' string
+          check INVALID "$prefix"' "Running":false, "ExitCode":9, "ExitCode":0}' duplicate
+          check INVALID "$prefix"' "Running":false, "ProcessConfig":{"ExitCode":0}}' nested
+          check INVALID "$prefix"' "Running":false, "ExitCode":0' truncated
+          check INVALID "$prefix"' "Running":true, "ExitCode":0}' inconsistent
+          check INVALID "$prefix"' "Running":false, "ExitCode":0}[]' trailing
+          check INVALID "{\"ID\":\"$cid\",\"ContainerID\":\"$cid\",\"Running\":false,\"ExitCode\":0}" wrong_exec
+          check INVALID "{\"ID\":\"$eid\",\"ContainerID\":\"$eid\",\"Running\":false,\"ExitCode\":0}" wrong_target
+          echo 'PASS 11 parser checks'
+          SH
+          # cap_drop ALL also removes DAC_OVERRIDE. The parent directory stays private.
+          chmod 755 "$LAB/code"
+          chmod 644 "$LAB/code/"*
+          docker run --rm --pull=never --network none --user 0:0 --cap-drop ALL --read-only \
+            --security-opt=no-new-privileges --mount "type=bind,src=$LAB/code,dst=/lab,readonly" \
+            --entrypoint /bin/sh "$IMAGE_ID" /lab/fixtures.sh
+      - name: E0.3 · Start a network holder and a disposable waiting target
+        run: |
+          set -euo pipefail
+          common=(--pull=never --label "lab.e0=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            --read-only --cap-drop ALL --security-opt=no-new-privileges --user 0:0
+            --pids-limit 48 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=2m,mode=1777 --entrypoint /bin/sh)
+          ctl=$(docker run -d "${common[@]}" --cidfile "$LAB/ctl" --network none \
+            --mount "type=bind,src=$LAB/code,dst=/lab,readonly" \
+            --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+            "$IMAGE_ID" -c 'exec sleep 600')
+          [[ "$ctl" =~ ^[0-9a-f]{64}$ ]]
+          docker exec "$ctl" /bin/sh -ec '
+            test "$(id -u):$(id -g)" = 0:0
+            test -S /var/run/docker.sock
+            answer=$(curl -q -fsS --max-time 4 --unix-socket /var/run/docker.sock --noproxy "*" http://localhost/_ping)
+            test "$answer" = OK
+            echo "Docker socket ping=PASS"'
+          target=$(docker run -d "${common[@]}" --cidfile "$LAB/target" --network "container:$ctl" \
+            "$IMAGE_ID" -c '
+              trap "exit 0" TERM INT
+              mkdir /tmp/waiting
+              while [ ! -d /tmp/allow ]; do sleep 0.1; done
+              exec sleep 480')
+          [[ "$target" =~ ^[0-9a-f]{64}$ && "$target" != "$ctl" ]]
+          for i in {1..30}; do
+            if docker exec "$target" /bin/sh -c 'test -d /tmp/waiting'; then break; fi
+            sleep 0.2
+          done
+          docker exec "$target" /bin/sh -ec 'test -d /tmp/waiting; test ! -S /var/run/docker.sock; test ! -d /tmp/allow'
+          [[ "$(docker exec "$ctl" readlink /proc/self/ns/net)" == "$(docker exec "$target" readlink /proc/self/ns/net)" ]]
+          docker inspect --format '{{.Id}} {{.State.Pid}} {{.State.StartedAt}} {{.RestartCount}}' "$ctl" "$target" > "$LAB/before"
+          printf 'CTL=%s\nTARGET=%s\n' "$ctl" "$target" >> "$GITHUB_ENV"
+          # Docker CLI is used only on the runner to start the test client and verify its fixtures.
+          cat > "$LAB/check" <<'BASH'
+          set -euo pipefail
+          [[ "$CTL" =~ ^[0-9a-f]{64}$ && "$TARGET" =~ ^[0-9a-f]{64}$ && "$TARGET" != "$CTL" ]]
+          [[ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$TARGET")" == "container:$CTL" ]]
+          for id in "$CTL" "$TARGET"; do
+            [[ "$(docker inspect -f '{{index .Config.Labels "lab.e0"}}' "$id")" == "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]
+          done
+          timeout 30 docker exec "$CTL" /bin/sh /lab/client.sh "$TARGET" "$1"
+          BASH
+      - name: E0.4 · Create, inspect before Start, detach and verify exit 0 or 17
+        run: |
+          set -euo pipefail
+          bash "$LAB/check" success
+          bash "$LAB/check" nonzero
+      - name: E0.5 · Observe Running and recover after discarding Start acknowledgement
+        run: |
+          set -euo pipefail
+          bash "$LAB/check" delayed
+          bash "$LAB/check" lost_ack
+          docker exec "$TARGET" /bin/sh -ec 'test -d /tmp/once; test ! -d /tmp/allow'
+      - name: E0.6 · Verify one local grant, reject a duplicate and preserve PID 1
+        run: |
+          set -euo pipefail
+          # Only a local one-shot gate. No WARP generation or tunnel validation at this layer.
+          bash "$LAB/check" grant
+          for i in {1..40}; do
+            if docker exec "$TARGET" /bin/sh -c 'tr "\000" " " < /proc/1/cmdline | grep -q "^sleep 480 "'; then break; fi
+            sleep 0.2
+          done
+          bash "$LAB/check" replay
+          docker exec "$TARGET" /bin/sh -ec 'tr "\000" " " < /proc/1/cmdline | grep -q "^sleep 480 "'
+          docker inspect --format '{{.Id}} {{.State.Pid}} {{.State.StartedAt}} {{.RestartCount}}' "$CTL" "$TARGET" > "$LAB/after"
+          cmp "$LAB/before" "$LAB/after"
+          echo 'PASS one grant, duplicate exit 42, PID 1 replaced with sleep, stable container identities'
+      - name: E0.7 · Clean up only this job’s labelled test containers
+        if: always()
+        run: |
+          set -euo pipefail
+          [[ "${LAB:-}" == "$RUNNER_TEMP"/curl-exec.* && -d "$LAB" ]] || exit 0
+          rc=0
+          for role in target ctl; do
+            [[ -s "$LAB/$role" ]] || continue
+            id=$(cat "$LAB/$role")
+            if [[ "$id" =~ ^[0-9a-f]{64}$ && "$(docker inspect -f '{{index .Config.Labels "lab.e0"}}' "$id")" == "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]; then
+              timeout 20 docker rm -f "$id" >/dev/null || rc=1
+            else
+              echo "Refusing unverified cleanup: $role"; rc=1
+            fi
+          done
+          exit "$rc"
+
   runner-image:
+    if: ((github.event_name == 'workflow_dispatch' && inputs.run_exec_lab) || (github.event_name == 'push' && github.event.before == '95620a9f9091badb8201abe33343e90f1caead5e' && contains(github.event.head_commit.message, '[e0-only]'))) == false
     name: ubuntu-latest - runner-image
     runs-on: ubuntu-latest
     outputs:
@@ -74,7 +379,7 @@ jobs:
       ${{ needs.runner-image.outputs.RUNNER_IMAGE }} -
       Integration Test
     needs: runner-image
-    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main'
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && (((github.event_name == 'workflow_dispatch' && inputs.run_exec_lab) || (github.event_name == 'push' && github.event.before == '95620a9f9091badb8201abe33343e90f1caead5e' && contains(github.event.head_commit.message, '[e0-only]'))) == false)
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     timeout-minutes: 45
     env:
