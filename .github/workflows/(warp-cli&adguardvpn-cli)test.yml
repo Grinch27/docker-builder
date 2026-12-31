@@ -1038,8 +1038,15 @@ jobs:
           source "$config_dir/test-functions.sh"
           query_dns A +notcp @"$DNS_LOOPBACK" -p "$DNS_PORT_SYSTEM"
           query_dns AAAA +notcp @"$DNS_LOOPBACK" -p "$DNS_PORT_SYSTEM"
+          # Arm cleanup before the first resolver change, even if this step fails midway.
+          state="$RUNNER_TEMP/vpn-runner-dns"
+          dropin="/run/systemd/resolved.conf.d/99-vpn-ecs-$GITHUB_RUN_ID.conf"
+          mkdir -m 700 "$state"
+          test ! -e "$dropin" && test ! -L "$dropin" || exit 1
+          sudo cp -a /etc/resolv.conf "$state/resolv.conf"
+          touch "$state/active"
           sudo install -d /run/systemd/resolved.conf.d
-          sudo tee /run/systemd/resolved.conf.d/99-vpn-ecs.conf >/dev/null <<EOF
+          sudo tee "$dropin" >/dev/null <<EOF
           [Resolve]
           DNS=
           DNS=$DNS_LOOPBACK ::1
@@ -1061,9 +1068,11 @@ jobs:
             uses_stub "$stub" || { echo "::error::No usable systemd-resolved stub config"; exit 1; }
             # Only on this disposable GitHub runner. Never overwrite a symlink target.
             if mountpoint -q --nofollow /etc/resolv.conf; then
+              findmnt -n -o ID -T /etc/resolv.conf > "$state/mount-id"
               sudo mount --bind "$stub" /etc/resolv.conf
             else
-              sudo ln -sfnT --backup=numbered "$stub" /etc/resolv.conf
+              touch "$state/replaced"
+              sudo ln -sfnT "$stub" /etc/resolv.conf
             fi
           fi
           resolvectl status
@@ -3826,9 +3835,60 @@ jobs:
           fi
           exit "$rc"
 
+      - &restore_runner_dns
+        name: T0 · Restore Runner DNS before network cleanup
+        id: restore_dns
+        if: always()
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          state="$RUNNER_TEMP/vpn-runner-dns"
+          [[ -f "$state/active" ]] || { echo "T0 Runner DNS untouched"; exit 0; }
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo rm -f -- "/run/systemd/resolved.conf.d/99-vpn-ecs-$GITHUB_RUN_ID.conf"
+          if [[ -s "$state/mount-id" ]]; then
+            original="$(cat "$state/mount-id")"
+            current="$(findmnt -n -o ID -T /etc/resolv.conf)"
+            if [[ "$current" != "$original" ]]; then
+              # Only unmount the stub added on top of the original mount.
+              test /etc/resolv.conf -ef /run/systemd/resolve/stub-resolv.conf
+              sudo umount /etc/resolv.conf
+              test "$(findmnt -n -o ID -T /etc/resolv.conf)" = "$original"
+            fi
+          elif [[ -f "$state/replaced" ]]; then
+            sudo cp -aT --remove-destination "$state/resolv.conf" /etc/resolv.conf
+          fi
+          sudo systemctl restart systemd-resolved
+          systemctl is-active --quiet systemd-resolved
+          echo "T0 restored Runner resolver path=$(readlink -f /etc/resolv.conf)"
+
+      - &verify_runner_dns
+        name: T0 · Verify Runner DNS before stopping DNSCrypt
+        id: dns_verified
+        if: always() && steps.restore_dns.outcome == 'success'
+        timeout-minutes: 1
+        run: &check_runner_dns |
+          set -euo pipefail
+          [[ -f "$RUNNER_TEMP/vpn-runner-dns/active" ]] || exit 0
+          sudo resolvectl flush-caches
+          for host in github.com api.github.com pipelines.actions.githubusercontent.com; do
+            for attempt in 1 2 3; do
+              if timeout -k 1s 4s getent ahosts "$host" >/dev/null; then
+                echo "T0 Runner DNS $host PASS attempt=$attempt"
+                break
+              fi
+              if [[ "$attempt" == 3 ]]; then
+                echo "::error::T0 Runner DNS failed for $host"
+                exit 1
+              fi
+              sleep 1
+            done
+          done
+
+      # Keep DNSCrypt and its bridges available on the disposable runner if restore fails.
       - &release_bridges
         name: (R0) Release both VPN bridges
-        if: ${{ always() }}
+        if: always() && steps.dns_verified.outcome == 'success'
         timeout-minutes: 1
         run: |
           set -euo pipefail
@@ -3842,12 +3902,18 @@ jobs:
 
       - &dns_down
         name: E6 · Release the six DNSCrypt instances
-        if: always()
+        if: always() && steps.dns_verified.outcome == 'success'
         run: |
           set -euo pipefail
           if [[ -f "$RUNNER_TEMP/vpn-ecs/docker-compose.yml" ]]; then
             docker compose -f "$RUNNER_TEMP/vpn-ecs/docker-compose.yml" down --volumes
           fi
+
+      - &verify_dns_after
+        name: T0 · Verify Runner DNS after DNSCrypt cleanup
+        if: always() && steps.dns_verified.outcome == 'success'
+        timeout-minutes: 1
+        run: *check_runner_dns
 
   route-e:
     name: E2–E5 · Live Compose on two curl network holders
@@ -4006,14 +4072,11 @@ jobs:
             test -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$project")"
           fi
       - *remove_accounts
+      - *restore_runner_dns
+      - *verify_runner_dns
       - *release_bridges
-      - name: E cleanup · Stop this job's DNSCrypt project
-        if: always()
-        run: |
-          set -euo pipefail
-          if [[ -f "$RUNNER_TEMP/vpn-ecs/docker-compose.yml" ]]; then
-            docker compose -f "$RUNNER_TEMP/vpn-ecs/docker-compose.yml" down --volumes
-          fi
+      - *dns_down
+      - *verify_dns_after
 
   route-e6:
     name: E6 · Socket holder and container recovery
@@ -4064,5 +4127,8 @@ jobs:
           python3 -I -u .github/scripts/warp-e6.py recreate 14665
       - *e6_down
       - *remove_accounts
+      - *restore_runner_dns
+      - *verify_runner_dns
       - *release_bridges
       - *dns_down
+      - *verify_dns_after
