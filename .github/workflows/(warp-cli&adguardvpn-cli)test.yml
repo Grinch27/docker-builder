@@ -3,6 +3,11 @@ name: "(warp-cli&adguardvpn-cli)test"
 'on':
   workflow_dispatch:
     inputs:
+      run_e6_recovery:
+        description: 'Only E6 container recovery with Docker Socket, on a hosted runner'
+        type: boolean
+        required: false
+        default: false
       run_e_compose:
         description: 'Only E2–E5 on a hosted runner (real accounts, both tunnels, nine services)'
         type: boolean
@@ -79,7 +84,7 @@ jobs:
     name: ${{ ((github.event_name == 'workflow_dispatch' && inputs.run_lifecycle_lab) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]'))) && 'E1 - curl network lifecycle' || 'E0 - Official curl / Docker Exec' }}
     env:
       LIFECYCLE: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_lifecycle_lab) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]')) }}
-    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && (inputs.run_exec_lab || inputs.run_lifecycle_lab)) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]'))) && ((github.event_name == 'workflow_dispatch' && inputs.run_e_compose) || (github.event_name == 'push' && github.event.before == '751b12a14a3b185ade0bfb0d2e8642b68339e1ee' && contains(github.event.head_commit.message, '[e-compose-only]'))) == false
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && (inputs.run_exec_lab || inputs.run_lifecycle_lab)) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]'))) && ((github.event_name == 'workflow_dispatch' && inputs.run_e_compose) || (github.event_name == 'push' && github.event.before == '751b12a14a3b185ade0bfb0d2e8642b68339e1ee' && contains(github.event.head_commit.message, '[e-compose-only]'))) == false && ((github.event_name == 'workflow_dispatch' && inputs.run_e6_recovery) || (github.event_name == 'push' && github.event.before == '822d16ffee96d49312b99f4aeacca873b3456d6e' && contains(github.event.head_commit.message, '[e6-only]'))) == false
     permissions: {}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -640,7 +645,7 @@ jobs:
           exit "$rc"
 
   runner-image:
-    if: ((github.event_name == 'workflow_dispatch' && (inputs.run_exec_lab || inputs.run_lifecycle_lab)) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]'))) == false && ((github.event_name == 'workflow_dispatch' && inputs.run_e_compose) || (github.event_name == 'push' && github.event.before == '751b12a14a3b185ade0bfb0d2e8642b68339e1ee' && contains(github.event.head_commit.message, '[e-compose-only]'))) == false
+    if: ((github.event_name == 'workflow_dispatch' && (inputs.run_exec_lab || inputs.run_lifecycle_lab)) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]'))) == false && ((github.event_name == 'workflow_dispatch' && inputs.run_e_compose) || (github.event_name == 'push' && github.event.before == '751b12a14a3b185ade0bfb0d2e8642b68339e1ee' && contains(github.event.head_commit.message, '[e-compose-only]'))) == false && ((github.event_name == 'workflow_dispatch' && inputs.run_e6_recovery) || (github.event_name == 'push' && github.event.before == '822d16ffee96d49312b99f4aeacca873b3456d6e' && contains(github.event.head_commit.message, '[e6-only]'))) == false
     name: ubuntu-latest - runner-image
     runs-on: ubuntu-latest
     outputs:
@@ -655,7 +660,7 @@ jobs:
       ${{ needs.runner-image.outputs.RUNNER_IMAGE }} -
       Integration Test
     needs: runner-image
-    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && (((github.event_name == 'workflow_dispatch' && (inputs.run_exec_lab || inputs.run_lifecycle_lab)) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]'))) == false) && ((github.event_name == 'workflow_dispatch' && inputs.run_e_compose) || (github.event_name == 'push' && github.event.before == '751b12a14a3b185ade0bfb0d2e8642b68339e1ee' && contains(github.event.head_commit.message, '[e-compose-only]'))) == false
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && (((github.event_name == 'workflow_dispatch' && (inputs.run_exec_lab || inputs.run_lifecycle_lab)) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]'))) == false) && ((github.event_name == 'workflow_dispatch' && inputs.run_e_compose) || (github.event_name == 'push' && github.event.before == '751b12a14a3b185ade0bfb0d2e8642b68339e1ee' && contains(github.event.head_commit.message, '[e-compose-only]'))) == false && ((github.event_name == 'workflow_dispatch' && inputs.run_e6_recovery) || (github.event_name == 'push' && github.event.before == '822d16ffee96d49312b99f4aeacca873b3456d6e' && contains(github.event.head_commit.message, '[e6-only]'))) == false
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     timeout-minutes: 45
     env: &integration_env
@@ -4180,7 +4185,7 @@ jobs:
 
   route-e:
     name: E2–E5 · Live Compose on two curl network holders
-    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.run_e_compose) || (github.event_name == 'push' && github.event.before == '751b12a14a3b185ade0bfb0d2e8642b68339e1ee' && contains(github.event.head_commit.message, '[e-compose-only]')))
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.run_e_compose) || (github.event_name == 'push' && github.event.before == '751b12a14a3b185ade0bfb0d2e8642b68339e1ee' && contains(github.event.head_commit.message, '[e-compose-only]'))) && ((github.event_name == 'workflow_dispatch' && inputs.run_e6_recovery) || (github.event_name == 'push' && github.event.before == '822d16ffee96d49312b99f4aeacca873b3456d6e' && contains(github.event.head_commit.message, '[e6-only]'))) == false
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -4336,6 +4341,110 @@ jobs:
       - *remove_accounts
       - *release_bridges
       - name: E cleanup · Stop this job's DNSCrypt project
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -f "$RUNNER_TEMP/vpn-ecs/docker-compose.yml" ]]; then
+            docker compose -f "$RUNNER_TEMP/vpn-ecs/docker-compose.yml" down --volumes
+          fi
+
+  route-e6:
+    name: E6 · Socket holder and container recovery
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.run_e6_recovery) || (github.event_name == 'push' && github.event.before == '822d16ffee96d49312b99f4aeacca873b3456d6e' && contains(github.event.head_commit.message, '[e6-only]')))
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env: *integration_env
+    steps:
+      - name: Checkout the experiment
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - *curl_preflight
+      - name: E6-A · Validate two Socket holders and nine services without startup grants
+        id: source_checkout
+        run: |
+          set -euo pipefail
+          test -c /dev/net/tun
+          command -v nsenter
+          command -v ss
+          docker pull --platform linux/amd64 3proxy/3proxy:busybox
+          docker compose -p "route-e-$GITHUB_RUN_ID" -f .github/fixtures/warp-e6.yml config --format json |
+            python3 -I -c '
+          import json, sys
+          model = json.load(sys.stdin)
+          services = model["services"]
+          assert len(services) == 9 and len(model["volumes"]) == 2
+          for name, service in services.items():
+              socket = any(m["target"] == "/var/run/docker.sock" and not m.get("read_only")
+                           for m in service.get("volumes", []))
+              assert socket == name.startswith("curl_")
+              assert service["restart"] == "unless-stopped" and not service.get("privileged")
+              assert "/gate/" not in str(service) and "warp_start" not in str(service)
+          print("two Docker Socket holders, nine services, no grants")'
+          python3 -I -m py_compile .github/scripts/warp-e6.py
+      - *build_dns
+      - *deploy_dns
+      - *test_dns
+      - *build_warp
+      - *build_adguard
+      - *prepare_accounts
+      - *generate_accounts
+      - name: E6-B · Single Compose up and local readiness
+        id: up
+        timeout-minutes: 5
+        env: &e6_warp_env
+          APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
+          APP_WARP_CLI_CLIENT_ID: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
+          APP_WARP_CLI_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          docker tag local/cloudflare-warp:latest grinch27/cloudflare-warp:latest
+          docker tag local/adguardvpn-cli:release grinch27/adguardvpn-cli:release
+          python3 -I -u .github/scripts/warp-e6.py up
+      - name: E6-C · Seven automatic restarts of WARP B
+        if: "!cancelled() && steps.up.outcome == 'success'"
+        timeout-minutes: 20
+        run: python3 -I -u .github/scripts/warp-e6.py warp 14666
+      - name: E6-C · Seven automatic restarts of WARP A
+        if: "!cancelled() && steps.up.outcome == 'success'"
+        timeout-minutes: 20
+        run: python3 -I -u .github/scripts/warp-e6.py warp 14665
+      - name: E6-D · Restart holder B and observe Socket recovery
+        if: "!cancelled() && steps.up.outcome == 'success'"
+        timeout-minutes: 5
+        run: python3 -I -u .github/scripts/warp-e6.py holder 14666
+      - name: E6-D · Restart holder A and observe Socket recovery
+        if: "!cancelled() && steps.up.outcome == 'success'"
+        timeout-minutes: 5
+        run: python3 -I -u .github/scripts/warp-e6.py holder 14665
+      - name: E6-D · Recreate each holder with its own two members
+        if: "!cancelled() && steps.up.outcome == 'success'"
+        env: *e6_warp_env
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          python3 -I -u .github/scripts/warp-e6.py recreate 14666
+          python3 -I -u .github/scripts/warp-e6.py recreate 14665
+      - name: E6 · Report only recovery events and remove this test project
+        if: always()
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          project="route-e-$GITHUB_RUN_ID"
+          if [[ -f .github/fixtures/warp-e6.yml ]]; then
+            docker ps -a --filter "label=com.docker.compose.project=$project" --format '{{.Names}} {{.Status}}'
+            for service in curl_14665 curl_14666; do
+              docker logs "$service" 2>&1 | grep -E '^(netns split:|[a-z0-9_]+ (netns aligned|not running|not verified|references another holder))' || :
+            done
+            docker compose -p "$project" -f .github/fixtures/warp-e6.yml down -t 5 --volumes
+            test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$project")"
+            test -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$project")"
+          fi
+      - *remove_accounts
+      - *release_bridges
+      - name: E6 · Release the six DNSCrypt instances
         if: always()
         run: |
           set -euo pipefail
