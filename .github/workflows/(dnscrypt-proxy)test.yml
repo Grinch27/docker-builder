@@ -18,6 +18,7 @@ name: "(dnscrypt-proxy)test"
       - '.github/scripts/dns-acceptance.sh'
       - '.github/scripts/dns_endpoints.py'
       - 'deploy/dnscrypt-proxy/compose.yml'
+      - 'application/dnscrypt-proxy/latest.Dockerfile'
 
 run-name: >-
   DNSCrypt Proxy -
