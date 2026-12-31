@@ -1,4 +1,4 @@
-"""Hosted-only recovery tests. No external probes, disconnects or CI-assisted reconnects."""
+"""Hosted recovery tests. Measure local readiness and proxy HTTP separately, without forcing reconnects."""
 import os
 
 import subprocess
@@ -37,9 +37,21 @@ signal.pidfd_send_signal(fd, signal.SIGKILL)
 """, row[2], row[0], process], check=True)
 
 
-def wait_for_lane(port, start, previous=None, target=None):
+def proxy_ready(port):
+    # Existing host proxies only. No control action follows a failed probe.
+    via_warp = port == "14666"
+    proxy = "8120" if via_warp else "8119"
+    host = "www.cloudflare.com" if via_warp else "connectivity.cloudflareclient.com"
+    reply = output("curl", "-q", "-sS", "--noproxy", "", "--proxy", "http://127.0.0.1:" + proxy,
+                   "--connect-timeout", "3", "--max-time", "7", "-w", r"\n%{http_code}",
+                   "https://" + host + "/cdn-cgi/trace")
+    body, _, code = reply.rpartition("\n")
+    return code == "200" and (not via_warp or "warp=off" not in body.splitlines())
+
+
+def wait_for_lane(port, start, previous=None, target=None, *, probe=False):
     holder, warp, peer = "curl_" + port, "warp_" + port, PEERS[port]
-    restarted = None
+    restarted = local_ready = None
     reason = "start"
     while time.monotonic() - start < 150:
         try:
@@ -71,8 +83,15 @@ def wait_for_lane(port, start, previous=None, target=None):
                 continue
             if now != states():
                 continue
+            if local_ready is None:
+                local_ready = time.monotonic() - start
+            if probe:
+                reason = "proxy HTTP 200" if port == "14665" else "proxy HTTP 200 without warp=off"
+                if not proxy_ready(port) or now != states():
+                    continue
             elapsed = time.monotonic() - start
-            print(f"lane={port} ns={ns[0]} restart_s={restarted or 0:.2f} ready_s={elapsed:.2f} listener=ok")
+            business = f" http=200 business_s={elapsed:.2f}" if probe else ""
+            print(f"lane={port} ns={ns[0]} restart_s={restarted or 0:.2f} ready_s={local_ready:.2f} listener=ok{business}")
             return now, ns[0]
         except subprocess.SubprocessError:
             pass
@@ -100,13 +119,13 @@ def main():
     if phase == "recreate":
         before = states()
     else:
-        before, ns = wait_for_lane(port, time.monotonic())
+        before, ns = wait_for_lane(port, time.monotonic(), probe=True)
     if phase == "warp":
         for n in range(1, 8):
             print(f"{port} fault={n}/7", flush=True)
             start = time.monotonic()
             inject(before[warp], "warp-svc")
-            after, current_ns = wait_for_lane(port, start, before, warp)
+            after, current_ns = wait_for_lane(port, start, before, warp, probe=True)
             assert current_ns == ns and all(after[k] == before[k] for k in SERVICES if k != warp)
             print(f"{port} round={n} count={after[warp][4]} others_unchanged=8 PASS")
             before = after
@@ -114,13 +133,13 @@ def main():
     start = time.monotonic()
     if phase == "holder":
         inject(before[holder], "tail")
-        after, current_ns = wait_for_lane(port, start, before, holder)
+        after, current_ns = wait_for_lane(port, start, before, holder, probe=True)
         assert all(after[k][0] == before[k][0] for k in group)
         changed = [k for k in (warp, peer) if before[k][3] != after[k][3]]
         print(f"{port} holder restarted ns_changed={ns != current_ns} members_restarted={changed}")
     elif phase == "recreate":
         subprocess.run(DC + ["up", "-d", "--pull", "never", "--force-recreate", *group], check=True)
-        after, _ = wait_for_lane(port, start)
+        after, _ = wait_for_lane(port, start, probe=True)
         assert all(after[k][0] != before[k][0] for k in group)
         print(f"{port} holder and two members recreated")
     else:

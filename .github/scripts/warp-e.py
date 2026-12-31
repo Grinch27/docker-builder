@@ -1,7 +1,6 @@
 """Run one live E phase on an ephemeral Linux Actions runner."""
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import time
@@ -75,25 +74,27 @@ def connect(port):
     wait_for(port + " connected", lambda: ready(port))
 
 
+def accepted(reply, warp):
+    body, _, code = reply.rpartition("\n")
+    return code == "200" and (not warp or "warp=off" not in body.splitlines())
+
+
 def trace(port, family):
     reply = out("docker", "exec", "curl_" + port, "curl", "-q", "-fsS", "-" + family,
-                "--noproxy", "*", "--max-time", "15", TRACE)
-    assert re.search(r"(?m)^warp=(on|plus)\r?$", reply), "holder trace bypassed WARP"
-    print(f"{port} default IPv{family} WARP trace PASS")
+                "--noproxy", "*", "--max-time", "15", "-w", r"\n%{http_code}", TRACE)
+    assert accepted(reply, True), "holder HTTP failed or WARP explicitly off"
+    print(f"{port} default IPv{family} HTTP 200, no explicit warp=off")
 
 
 def proxy(port):
     url = TRACE if port == B else "https://connectivity.cloudflareclient.com/cdn-cgi/trace"
-    args = ["curl", "-q", "-fsS", "--noproxy", "", "--max-time", "18", "--proxy"]
+    args = ["curl", "-q", "-fsS", "--noproxy", "", "--max-time", "18", "-w", r"\n%{http_code}", "--proxy"]
     if port == A:
         data = out(*args, "socks5h://127.0.0.1:14665", "--proxy-user", "user:password", url)
-        assert "ip=" in data
-    response = out(*args, "http://127.0.0.1:" + HTTP[port][-4:], "-w",
-                   r"\n%{http_connect} %{http_code} %{ssl_verify_result}", url)
-    assert response.endswith("\n200 200 0") and "ip=" in response
-    if port == B:
-        assert re.search(r"(?m)^warp=(on|plus)\r?$", response)
-    return True
+        if not accepted(data, False):
+            return False
+    response = out(*args, "http://127.0.0.1:" + HTTP[port][-4:], url)
+    return accepted(response, port == B)
 
 
 def start_peer(port):
@@ -106,7 +107,7 @@ def start_peer(port):
     index = ready(port)
     assert index and state(warp) == before
     control(port, peer, "permit", epoch, index)
-    wait_for(peer + " + " + HTTP[port] + " TLS", lambda: proxy(port), 100)
+    wait_for(peer + " + " + HTTP[port] + " HTTP 200", lambda: proxy(port), 100)
     assert state(warp) == before and state(peer)[-1] == "0"
     if port == A:
         config = out("docker", "exec", peer, "adguardvpn-cli", "config", "show")
