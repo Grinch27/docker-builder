@@ -3,6 +3,11 @@ name: "(warp-cli&adguardvpn-cli)test"
 'on':
   workflow_dispatch:
     inputs:
+      run_e_compose:
+        description: 'Only E2–E5 on a hosted runner (real accounts, both tunnels, nine services)'
+        type: boolean
+        required: false
+        default: false
       run_lifecycle_lab:
         description: 'Run only E1 on main (seven mock WARP exits and stale grants, overrides E0 and R3)'
         type: boolean
@@ -74,12 +79,13 @@ jobs:
     name: ${{ ((github.event_name == 'workflow_dispatch' && inputs.run_lifecycle_lab) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]'))) && 'E1 - curl network lifecycle' || 'E0 - Official curl / Docker Exec' }}
     env:
       LIFECYCLE: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_lifecycle_lab) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]')) }}
-    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && (inputs.run_exec_lab || inputs.run_lifecycle_lab)) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]')))
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && (inputs.run_exec_lab || inputs.run_lifecycle_lab)) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]'))) && ((github.event_name == 'workflow_dispatch' && inputs.run_e_compose) || (github.event_name == 'push' && github.event.before == '751b12a14a3b185ade0bfb0d2e8642b68339e1ee' && contains(github.event.head_commit.message, '[e-compose-only]'))) == false
     permissions: {}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
-      - name: Lab · Check hosted runner and pull official curl
+      - &curl_preflight
+        name: Lab · Check hosted runner and pull official curl
         run: |
           set -euo pipefail
           [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
@@ -107,7 +113,8 @@ jobs:
             for x in jq python python3 docker; do
               if command -v "$x" >/dev/null; then echo "Unexpected executable $x"; exit 1; fi
             done'
-      - name: Lab · Check the bounded Exec response parser without a socket
+      - &exec_parser
+        name: Lab · Check the bounded Exec response parser without a socket
         run: |
           set -euo pipefail
           cat > "$LAB/code/state.awk" <<'AWK'
@@ -633,7 +640,7 @@ jobs:
           exit "$rc"
 
   runner-image:
-    if: ((github.event_name == 'workflow_dispatch' && (inputs.run_exec_lab || inputs.run_lifecycle_lab)) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]'))) == false
+    if: ((github.event_name == 'workflow_dispatch' && (inputs.run_exec_lab || inputs.run_lifecycle_lab)) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]'))) == false && ((github.event_name == 'workflow_dispatch' && inputs.run_e_compose) || (github.event_name == 'push' && github.event.before == '751b12a14a3b185ade0bfb0d2e8642b68339e1ee' && contains(github.event.head_commit.message, '[e-compose-only]'))) == false
     name: ubuntu-latest - runner-image
     runs-on: ubuntu-latest
     outputs:
@@ -648,10 +655,10 @@ jobs:
       ${{ needs.runner-image.outputs.RUNNER_IMAGE }} -
       Integration Test
     needs: runner-image
-    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && (((github.event_name == 'workflow_dispatch' && (inputs.run_exec_lab || inputs.run_lifecycle_lab)) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]'))) == false)
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && (((github.event_name == 'workflow_dispatch' && (inputs.run_exec_lab || inputs.run_lifecycle_lab)) || (github.event_name == 'push' && github.event.before == 'a34125fbae5118de85ea3b61d29c05efee42d720' && contains(github.event.head_commit.message, '[e1-only]'))) == false) && ((github.event_name == 'workflow_dispatch' && inputs.run_e_compose) || (github.event_name == 'push' && github.event.before == '751b12a14a3b185ade0bfb0d2e8642b68339e1ee' && contains(github.event.head_commit.message, '[e-compose-only]'))) == false
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     timeout-minutes: 45
-    env:
+    env: &integration_env
       SOCKS_USERNAME: "user"
       SOCKS_PASSWORD: "password"
       MAC_CONTAINER: "02:00:00:00:81:19"
@@ -691,7 +698,8 @@ jobs:
             echo 'run=true' >> "$GITHUB_OUTPUT"
           fi
 
-      - name: (R0) Build DNSCrypt Proxy image
+      - &build_dns
+        name: (R0) Build DNSCrypt Proxy image
         id: ecs_build
         if: ${{ !cancelled() && steps.source_checkout.outcome == 'success' }}
         timeout-minutes: 8
@@ -707,7 +715,8 @@ jobs:
             --tag local/dnscrypt-proxy:latest application/dnscrypt-proxy
           docker run --rm local/dnscrypt-proxy:latest --version
 
-      - name: (R0) Deploy DNSCrypt Proxy via Compose before WARP and AdGuard
+      - &deploy_dns
+        name: (R0) Deploy DNSCrypt Proxy via Compose before WARP and AdGuard
         id: ecs_deploy
         if: ${{ !cancelled() && steps.ecs_build.outcome == 'success' }}
         timeout-minutes: 9
@@ -1279,7 +1288,8 @@ jobs:
           echo 'ecs_ready=true' >> "$GITHUB_OUTPUT"
           docker compose -f "$compose_file" ps
 
-      - name: (R0) Runner, Docker and BuildKit DNS via ECS
+      - &test_dns
+        name: (R0) Runner, Docker and BuildKit DNS via ECS
         id: ecs_ready
         if: ${{ !cancelled() && steps.ecs_deploy.outcome == 'success' }}
         timeout-minutes: 4
@@ -1440,7 +1450,8 @@ jobs:
           docker pull --platform linux/amd64 3proxy/3proxy:busybox
           python3 -I .github/scripts/router-18120-isolated.py
 
-      - name: (R0) Build AdGuard VPN CLI image
+      - &build_adguard
+        name: (R0) Build AdGuard VPN CLI image
         id: adguardvpn-cli_build
         if: ${{ !cancelled() && steps.ecs_ready.outcome == 'success' }}
         run: |
@@ -1471,7 +1482,8 @@ jobs:
             --tag local/adguardvpn-cli:release \
             application/adguardvpn-cli
 
-      - name: (R0) Prepare the AdGuard Python runtime and shared account selector
+      - &prepare_accounts
+        name: (R0) Prepare the AdGuard Python runtime and shared account selector
         id: adguard_generator
         if: ${{ !cancelled() && steps.adguardvpn-cli_build.outcome == 'success' }}
         timeout-minutes: 10
@@ -1562,7 +1574,8 @@ jobs:
           PY
           CHECK
 
-      - name: (R0.2) Generate AdGuard VPN account configs via Compose
+      - &generate_accounts
+        name: (R0.2) Generate AdGuard VPN account configs via Compose
         id: adguard_accounts
         if: ${{ !cancelled() && steps.adguard_generator.outcome == 'success' }}
         env:
@@ -1683,7 +1696,8 @@ jobs:
             --write-out '\ntrace_http=%{http_code} tls=%{ssl_verify_result} total_s=%{time_total}\n' \
             https://connectivity.cloudflareclient.com/cdn-cgi/trace
 
-      - name: (R0) Build Cloudflare WARP image
+      - &build_warp
+        name: (R0) Build Cloudflare WARP image
         id: warp-cli_build
         if: ${{ !cancelled() && steps.ecs_ready.outcome == 'success' }}
         run: |
@@ -4124,7 +4138,8 @@ jobs:
             fi
           done
 
-      - name: (R0.2) Remove generated account configs
+      - &remove_accounts
+        name: (R0.2) Remove generated account configs
         if: ${{ always() }}
         run: |
           set -euo pipefail
@@ -4149,7 +4164,8 @@ jobs:
           fi
           exit "$rc"
 
-      - name: (R0) Release both VPN bridges
+      - &release_bridges
+        name: (R0) Release both VPN bridges
         if: ${{ always() }}
         timeout-minutes: 1
         run: |
@@ -4161,3 +4177,168 @@ jobs:
             fi
           done
           exit "$rc"
+
+  route-e:
+    name: E2–E5 · Live Compose on two curl network holders
+    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.run_e_compose) || (github.event_name == 'push' && github.event.before == '751b12a14a3b185ade0bfb0d2e8642b68339e1ee' && contains(github.event.head_commit.message, '[e-compose-only]')))
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env: *integration_env
+    steps:
+      - name: Checkout exact experiment revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - *curl_preflight
+      - *exec_parser
+      - name: E2.0 · Check local commands and render the nine-service Compose model without credentials
+        id: source_checkout
+        run: |
+          set -euo pipefail
+          test -c /dev/net/tun
+          test -s deploy/warp-adguardvpn/compose.yml
+          if ! command -v tcpdump; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends tcpdump
+          fi
+          command -v nsenter
+          docker pull --platform linux/amd64 3proxy/3proxy:busybox
+          python3 -I .github/scripts/warp-e-compose.py
+          sh -n "$LAB/code/live.sh"
+          sh -n "$LAB/code/permit"
+          python3 -I -m py_compile .github/scripts/warp-e.py
+      - *build_dns
+      - *deploy_dns
+      - *test_dns
+      - *build_warp
+      - *build_adguard
+      - *prepare_accounts
+      - *generate_accounts
+      - name: E2.1 · Start both holders and run real warp-svc as PID 1 via Compose
+        id: tunnels
+        timeout-minutes: 7
+        env:
+          APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
+          APP_WARP_CLI_CLIENT_ID: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
+          APP_WARP_CLI_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
+        run: python3 -I -u .github/scripts/warp-e.py tunnels
+      - name: E2.2 · Require both default IPv4 and IPv6 WARP exits from both curl holders
+        id: dual
+        timeout-minutes: 2
+        run: python3 -I -u .github/scripts/warp-e.py dual
+      - name: E3.1 · Release 14666 and verify 8120 HTTPS over WARP
+        id: branch_b
+        if: "!cancelled() && steps.tunnels.outcome == 'success'"
+        timeout-minutes: 4
+        run: python3 -I -u .github/scripts/warp-e.py 14666
+      - name: E3.2 · Disconnect B, capture pinned IPv4 egress and reconnect without restarting proxies
+        id: loss
+        if: "!cancelled() && steps.branch_b.outcome == 'success'"
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          root="$LAB"
+          compose() { docker compose -f "$LAB/compose.json" "$@"; }
+          warp_id="$(compose ps -q warp_14666)"
+          warp_pid="$(docker inspect -f '{{.State.Pid}}' "$warp_id")"
+          inner_id="$(compose ps -q 3proxy_14666)"
+          proxy_id="$(compose ps -q 3proxy_8120)"
+          # One controlled loss of the tunnel in the disposable 8120 namespace.
+          # Hold the destination constant even if DNS is unavailable after disconnect.
+          source "$GITHUB_WORKSPACE/.github/scripts/dns-acceptance.sh"
+          target="$(checked_dig +notcp NOERROR A @"$DNS_ECS_IP" -p "$DNS_PORT_SYSTEM" www.cloudflare.com A |
+            awk '$3 == "IN" && $4 == "A" && !ip {ip=$5} END {print ip}')"
+          [[ "$target" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+          request=(curl --disable --silent --fail --noproxy '' --proxy http://127.0.0.1:8120
+            --connect-to "www.cloudflare.com:443:$target:443" --connect-timeout 4 --max-time 6
+            https://www.cloudflare.com/cdn-cgi/trace)
+          trace() {
+            "${request[@]}" --write-out '\n%{http_connect} %{http_code} %{ssl_verify_result}\n' |
+              awk '/^warp=(on|plus)$/ {warp=1} /^200 200 0$/ {ok=1} END {exit !(warp && ok)}'
+          }
+          switch_8120() {
+            timeout 30 docker exec curl_14666 sh /lab/live.sh "$warp_id" "$1"
+            timeout 60s docker exec "$warp_id" sh -ec '
+              until warp-cli --accept-tos status | grep -Fxq "Status update: $1"; do sleep 1; done' sh "$2"
+          }
+          started="$(docker inspect -f '{{.State.StartedAt}}' "$inner_id" "$proxy_id")"
+          trace
+          echo 'E3 8120 A pinned IPv4 CONNECT via WARP=PASS'
+          switch_8120 disconnect Disconnected
+          ns=(sudo nsenter -t "$warp_pid" -n --)
+          "${ns[@]}" ip -4 route get "$target" | grep -q 'dev eth0 '
+          "${ns[@]}" ss -H -4 -ltn 'sport = :14666' | grep -Eq '[[:space:]]0[.]0[.]0[.]0:14666[[:space:]]'
+          # Count only client traffic to SOCKS and possible direct egress to this destination.
+          sudo timeout -s INT -k 2s 10s nsenter -t "$warp_pid" -n -- \
+            tcpdump -p -i eth0 -nn -l -s 96 "tcp and (dst port 14666 or (dst host $target and dst port 443))" \
+            > "$root/packets" 2> "$root/capture.log" &
+          capture=$!
+          for i in {1..30}; do
+            grep -q 'listening on eth0' "$root/capture.log" && break
+            sleep 0.1
+          done
+          grep -q 'listening on eth0' "$root/capture.log"
+          since="$(date -u +%FT%T.%NZ)"
+          rc=0
+          code="$("${request[@]}" --output /dev/null --write-out '%{http_connect}')" || rc=$?
+          kill -0 "$capture"
+          capture_rc=0
+          wait "$capture" || capture_rc=$?
+          [[ "$capture_rc" == 124 ]]
+          grep -q '^0 packets dropped by kernel' "$root/capture.log"
+          read -r socks direct < <(awk '/[.]14666:/ {s++} /[.]443:/ {d++} END {print s+0,d+0}' "$root/packets")
+          echo "E3 8120 B curl=$rc connect=$code socks_packets=$socks direct_packets=$direct"
+          (( socks > 0 && direct == 0 && rc != 0 )) && [[ "$code" != 200 ]] || exit 1
+          docker logs --since "$since" "$inner_id" 2>&1 | awk '
+            /result:[0-9]+ / && !/result:00000 / && /port:443$/ {failed=1}
+            END {exit !failed}'
+          compose exec -T warp_14666 warp-cli --accept-tos status | grep -Fx 'Status update: Disconnected'
+          echo 'E3 8120 B tunnel down, SOCKS request rejected, no direct IPv4 packets=PASS'
+          # Explicit disconnect requires an explicit connect. Neither proxy may restart.
+          switch_8120 connect Connected
+          trace
+          [[ "$started" == "$(docker inspect -f '{{.State.StartedAt}}' "$inner_id" "$proxy_id")" ]]
+          echo '8120 controlled reconnect, same proxies and WARP trace=PASS'
+
+      - name: E4 · Release AdGuard and verify QUIC configuration, authenticated 14665 and HTTP 8119
+        id: branch_a
+        if: "!cancelled() && steps.tunnels.outcome == 'success' && steps.adguard_accounts.outcome == 'success'"
+        timeout-minutes: 4
+        run: python3 -I -u .github/scripts/warp-e.py 14665
+      - name: E5.1 · Require nine stable services, both 18120 parent hops and DNS ownership
+        id: routes
+        if: "!cancelled() && steps.branch_a.outcome == 'success' && steps.branch_b.outcome == 'success'"
+        timeout-minutes: 4
+        run: python3 -I -u .github/scripts/warp-e.py routes
+      - name: E5.2 · Crash WARP B once, measure Docker, tunnel and 8120 recovery
+        id: crash_b
+        if: "!cancelled() && steps.routes.outcome == 'success'"
+        timeout-minutes: 6
+        run: python3 -I -u .github/scripts/warp-e.py crash-b
+      - name: E5.3 · Crash WARP A once, measure Docker, tunnel and 8119 recovery
+        if: "!cancelled() && steps.routes.outcome == 'success'"
+        timeout-minutes: 6
+        run: python3 -I -u .github/scripts/warp-e.py crash-a
+      - name: E5 · Report state only and remove the disposable E project
+        if: always()
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          if [[ -n "${LAB:-}" && "$LAB" == "$RUNNER_TEMP"/curl-exec.???????? && -f "$LAB/compose.json" ]]; then
+            project="route-e-$GITHUB_RUN_ID"
+            docker ps -a --filter "label=com.docker.compose.project=$project" --format '{{.Names}} {{.Status}}'
+            docker compose -p "$project" -f "$LAB/compose.json" down -t 4 --volumes
+            test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$project")"
+            test -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$project")"
+          fi
+      - *remove_accounts
+      - *release_bridges
+      - name: E cleanup · Stop this job's DNSCrypt project
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -f "$RUNNER_TEMP/vpn-ecs/docker-compose.yml" ]]; then
+            docker compose -f "$RUNNER_TEMP/vpn-ecs/docker-compose.yml" down --volumes
+          fi
