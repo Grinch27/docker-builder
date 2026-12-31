@@ -15,9 +15,9 @@ EXACT = "cdn.openaimerge.com challenges.cloudflare.com workos.imgix.net js.strip
 
 
 def run_router():
-    compose = ["docker", "compose", "-f", "deploy/warp-adguardvpn/compose.yml"]
+    compose = ["docker", "compose", "-f", ".github/fixtures/warp-e6.yml"]
     service = json.loads(subprocess.check_output(compose + ["config", "--format", "json"]))["services"]["3proxy_18120"]
-    assert service["network_mode"] == "host" and not service.get("depends_on")
+    assert service["network_mode"] == "host" and set(service["depends_on"]) == {"3proxy_8119", "3proxy_8120"}
     assert service["platform"] == "linux/amd64" and service["pull_policy"] == "never"
     assert service["container_name"] == "3proxy_18120"
     cmd = service["command"]

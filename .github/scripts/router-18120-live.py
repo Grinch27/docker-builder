@@ -1,4 +1,4 @@
-"""Sequential live probes on the existing seven-service CI deployment. No request retries."""
+"""Sequential live probes on the existing nine-service CI deployment. No request retries."""
 import re
 import subprocess
 import sys
@@ -10,13 +10,14 @@ def output(*cmd):
 
 
 def snapshot():
-    services = ("warp_14665", "adguardvpn_14665", "3proxy_8119", "warp_14666", "3proxy_14666", "3proxy_8120", "3proxy_18120")
+    services = ("curl_14665", "warp_14665", "adguardvpn_14665", "3proxy_8119",
+                "curl_14666", "warp_14666", "3proxy_14666", "3proxy_8120", "3proxy_18120")
     cmd = ["docker", "compose", "-f", sys.argv[1], "ps", "-q"]
     ids = {s: output(*cmd, s) for s in services}
-    assert len(set(ids.values())) == 7 and all(ids.values()), "Missing Compose services"
+    assert len(set(ids.values())) == len(services) and all(ids.values()), "Missing Compose services"
     fmt = "{{.State.Status}} {{.RestartCount}} {{.State.StartedAt}}"
     states = output("docker", "inspect", "-f", fmt, *ids.values()).splitlines()
-    assert len(states) == 7 and all(s.startswith("running 0 ") for s in states), "Service stopped or restarted"
+    assert len(states) == len(services) and all(s.startswith("running 0 ") for s in states), "Service stopped or restarted"
     for name in ("warp_14665", "warp_14666"):
         status = output("docker", "exec", ids[name], "warp-cli", "--accept-tos", "status")
         assert "Status update: Connected" in status.splitlines(), name
@@ -81,4 +82,4 @@ if __name__ == "__main__":
     check(before[0], "js.stripe.com", "/v3/", 8119)
     check(before[0], "speed.cloudflare.com", "/cdn-cgi/trace", 8120)
     assert snapshot() == before, "Service identity or start time changed"
-    print("18120 both routes, seven unchanged services PASS")
+    print("18120 both routes, nine unchanged services PASS")
