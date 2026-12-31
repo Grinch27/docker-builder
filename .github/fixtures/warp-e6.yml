@@ -724,7 +724,7 @@ services:
         } </dev/null >/dev/null
 
         echo "AdGuard starting QUIC bound to CloudflareWARP"
-        exec adguardvpn-cli connect --location Dallas --no-fork --verbose
+        exec adguardvpn-cli connect --location Dallas --no-fork --verbose --boot
 
   # 入口仍按客户端来源 IP 放行，父代理认证由 3proxy 完成。
   3proxy_8119:
