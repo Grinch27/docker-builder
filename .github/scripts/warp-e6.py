@@ -1,8 +1,9 @@
 """Hosted recovery tests. Measure local readiness and proxy HTTP separately, without forcing reconnects."""
 import os
-
+import re
 import subprocess
 import sys
+import tempfile
 import time
 
 PROJECT = "route-e-" + os.environ["GITHUB_RUN_ID"]
@@ -17,11 +18,129 @@ def output(*cmd):
     return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=10).strip()
 
 
-def states():
+def states(*, details=False):
     fmt = '{{index .Config.Labels "com.docker.compose.project"}} {{.Id}} {{.State.Status}} {{.State.Pid}} {{.State.StartedAt}} {{.RestartCount}}'
+    if details:
+        fmt += ' {{.State.FinishedAt}} {{.State.ExitCode}} {{.State.OOMKilled}} {{if .State.Error}}present{{else}}none{{end}}'
     rows = output("docker", "inspect", "-f", fmt, *SERVICES).splitlines()
     assert len(rows) == len(SERVICES) and all(r.startswith(PROJECT + " ") for r in rows)
     return {name: row.split()[1:] for name, row in zip(SERVICES, rows)}
+
+
+# Keep the original startup attempt even if Docker has already reset the live exit state.
+def watch_startup(since, stream):
+    fmt = ('{{.TimeNano}}|{{.Action}}|{{index .Actor.Attributes "com.docker.compose.service"}}'
+           '|{{index .Actor.Attributes "exitCode"}}|{{index .Actor.Attributes "signal"}}')
+    cmd = ["docker", "events", "--since", since, "--format", fmt, "--filter", "type=container",
+           "--filter", "label=com.docker.compose.project=" + PROJECT]
+    for event in ("start", "die", "restart", "kill", "oom", "stop"):
+        cmd.extend(["--filter", "event=" + event])
+    return subprocess.Popen(cmd, stdout=stream, stderr=subprocess.DEVNULL)
+
+
+def report_events(stream, failed):
+    stream.seek(0)
+    starts = set()
+    for line in stream:
+        match = re.fullmatch(rb"(\d{19})\|(start|die|restart|kill|oom|stop)\|(\w+)\|(-?\d*)\|(\d*)\n", line)
+        if not match:
+            continue
+        ns, event, name, code, signal = (field.decode("ascii") for field in match.groups())
+        if name not in SERVICES:
+            continue
+        if event == "start":
+            starts.add(name)
+        if failed:
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(int(ns[:-9])))
+            print(f"E6-B {stamp}.{ns[-9:]}Z {name} event={event} exit={code or '-'} signal={signal or '-'}")
+    print(f"E6-B observed service starts={len(starts)}/{len(SERVICES)}")
+
+
+# Only emit fixed categories. Never print the original messages, labels or config.
+def report_stages(snapshot, since):
+    markers = {
+        "warp_14665": {"startup connect requested": "connect-request", "WARP state=Connected": "connected"},
+        "adguardvpn_14665": {
+            "shared network MAC=PASS": "interface-mac-ok",
+            "No usable AdGuard account configuration": "no-config",
+            "AdGuard read-only file copied equality=PASS": "copy-ok",
+            "AdGuard starting QUIC bound to CloudflareWARP": "config-ok-before-exec",
+            "Successfully connected to": "connected", "Failed to connect": "connect-failed",
+            "Connection failed": "connection-failed", "Failed to start": "startup-failed",
+            "Connection lost": "connection-lost", "Reconnecting": "reconnecting",
+            "Connection refused": "refused", "Connection reset by peer": "reset",
+            "Network is unreachable": "unreachable", "timed out": "timeout",
+            "Authentication failed": "auth-failed", "Permission denied": "permission-denied",
+        },
+    }
+    for name, patterns in markers.items():
+        try:
+            logs = subprocess.check_output(["docker", "logs", "--timestamps", "--since", since,
+                                            snapshot[name][0]], stderr=subprocess.STDOUT, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            print(f"E6-B {name} logs unavailable")
+            continue
+        hits = 0
+        for line in logs.decode(errors="replace").splitlines():
+            stamp, _, message = line.partition(" ")
+            if not re.fullmatch(r"[0-9T:.\-]+Z", stamp):
+                continue
+            stage = next((label for key, label in patterns.items() if key.lower() in message.lower()), None)
+            if name == "adguardvpn_14665" and "Handshake completed" in message:
+                if "H3_UPSTREAM" in message:
+                    stage = "H3-handshake"
+                elif "H2_UPSTREAM" in message:
+                    stage = "H2-handshake"
+            if stage:
+                print(f"E6-B {stamp} {name} marker={stage}")
+                hits += 1
+                if hits == 60:
+                    print(f"E6-B {name} markers truncated")
+                    break
+        if not hits:
+            print(f"E6-B {name} no matching markers")
+
+
+def compose_up():
+    since = str(int(time.time()))
+    stream = watcher = snapshot = None
+    try:
+        stream = tempfile.TemporaryFile()
+        watcher = watch_startup(since, stream)
+    except OSError:
+        print("E6-B event capture unavailable")
+    try:
+        start = time.monotonic()
+        subprocess.run(DC + ["up", "-d", "--pull", "never"], check=True)
+        for port in PEERS:
+            wait_for_lane(port, start)
+        snapshot = states(details=True)
+        assert all(r[1] == "running" and r[4] == "0" for r in snapshot.values())
+        print(f"E6-B running={len(snapshot)} zero_restarts=PASS")
+    finally:
+        failed = sys.exc_info()[0] is not None
+        try:
+            if watcher is not None:
+                if watcher.poll() is None:
+                    watcher.kill()
+                    watcher.wait(timeout=2)
+                else:
+                    print("E6-B lifecycle watcher ended early")
+                report_events(stream, failed)
+            if failed:
+                if snapshot is None:
+                    snapshot = states(details=True)
+                for name, row in snapshot.items():
+                    _, status, _, started, restarts, finished, code, oom, error = row
+                    if status != "running" or restarts != "0":
+                        print(f"E6-B {name} status={status} RestartCount={restarts} StartedAt={started} "
+                              f"FinishedAt={finished} ExitCode={code} OOMKilled={oom} Error={error}")
+                report_stages(snapshot, since)
+        except Exception as exc:
+            print(f"E6-B incomplete diagnostics: {type(exc).__name__}")
+        finally:
+            if stream is not None:
+                stream.close()
 
 
 def inject(row, process):
@@ -106,11 +225,7 @@ def main():
     assert os.environ["GITHUB_REF"] == "refs/heads/main" and not os.getenv("DOCKER_HOST")
     phase = sys.argv[1]
     if phase == "up":
-        start = time.monotonic()
-        subprocess.run(DC + ["up", "-d", "--pull", "never"], check=True)
-        for port in PEERS:
-            wait_for_lane(port, start)
-        assert all(r[1] == "running" and r[4] == "0" for r in states().values())
+        compose_up()
         return
 
     port = sys.argv[2]
