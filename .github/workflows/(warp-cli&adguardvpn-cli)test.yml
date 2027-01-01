@@ -57,6 +57,7 @@ name: "(warp-cli&adguardvpn-cli)test"
       - '.github/scripts/warp-recovery.py'
       - '.github/scripts/warp-adguard-restart.py'
       - '.github/scripts/warp-fast-handover.py'
+      - '.github/scripts/warp-bound-rebind.py'
       - 'application/cloudflare-warp/latest.Dockerfile'
       - 'application/adguardvpn-cli/release.Dockerfile'
       - 'application/adguardvpn-cli/release-python.Dockerfile'
@@ -682,6 +683,7 @@ jobs:
       contents: read
     timeout-minutes: 45
     env: &integration_env
+      B12: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[b12-bound-a]') }}
       SOCKS_USERNAME: "user"
       SOCKS_PASSWORD: "password"
       MAC_CONTAINER: "02:00:00:00:81:19"
@@ -1870,7 +1872,7 @@ jobs:
           docker run --rm --network none --entrypoint curl local/warp-adguard-a:latest --version
 
       - &e6_up
-        name: E6-B · Single Compose up and local readiness
+        name: E6-B · Single Compose up and local readiness (B1.2 on marked push)
         id: up
         if: "!cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp_a_image.outcome == 'success'"
         timeout-minutes: 9
@@ -1883,6 +1885,22 @@ jobs:
           set -euo pipefail
           docker tag local/cloudflare-warp:latest grinch27/cloudflare-warp:latest
           docker tag local/adguardvpn-cli:release grinch27/adguardvpn-cli:release
+          if [[ "$B12" == true ]]; then
+            [[ "$S21" != true && "$RUNNER_ENVIRONMENT" == github-hosted && -z "${DOCKER_HOST:-}" ]]
+            # Only the disposable runner's copy changes. Keep the three-second gate in the fixture.
+            model=.github/fixtures/warp-e6.yml
+            cp "$model" "$RUNNER_TEMP/b12-original.yml"
+            trap 'cp "$RUNNER_TEMP/b12-original.yml" "$model"' EXIT
+            [[ "$(grep -Fc 'adguardvpn-cli config set-bound-if-override ""' "$model")" == 1 ]]
+            sed -i 's/adguardvpn-cli config set-bound-if-override ""/adguardvpn-cli config set-bound-if-override CloudflareWARP/;s/AdGuard starting QUIC with automatic routing/AdGuard starting QUIC with CloudflareWARP override/' "$model"
+            echo "B1.2 preset=CloudflareWARP direct stability gate unchanged"
+            python3 -I -u .github/scripts/warp-e6.py up || {
+              echo "::error::B1.2 final=UNKNOWN E6 startup failed before the replacement test"
+              exit 1
+            }
+            python3 -I -u .github/scripts/warp-bound-rebind.py
+            exit 0
+          fi
           python3 -I -u .github/scripts/warp-e6.py up
           if [[ "$S21" == true ]]; then
             python3 -I -u .github/scripts/warp-fast-handover.py
@@ -1961,15 +1979,18 @@ jobs:
             for service in curl_14665 warp_14665 adguardvpn_14665 3proxy_8119; do
               grep -Fx "$service" <<< "$running"
             done
+            local expected="not set"
+            if [[ "$B12" == true ]]; then expected=CloudflareWARP; fi
             if ! timeout -k 1s 8s docker compose -f "$compose_file" exec -T adguardvpn_14665 adguardvpn-cli config show 2>&1 |
-              awk '
+              awk -v expected="$expected" '
                 /^[[:space:]]*Protocol: quic[[:space:]]*$/ {protocol=1}
-                /^[[:space:]]*Outbound interface override: not set[[:space:]]*$/ {bound=1}
+                {sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "")}
+                $0 == "Outbound interface override: " expected {bound=1}
                 END {exit !(protocol && bound)}'; then
-              echo "::error::$phase could not verify QUIC and automatic routing"
+              echo "::error::$phase could not verify QUIC and Bound=$expected"
               exit 1
             fi
-            echo "$phase AdGuard QUIC automatic routing configured"
+            echo "$phase AdGuard QUIC Bound=$expected configured"
             trace_rc=0
             host_start="$(probe_time)"
             curl --disable --fail --silent --show-error \
