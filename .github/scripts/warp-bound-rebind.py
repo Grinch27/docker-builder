@@ -132,17 +132,18 @@ def inspect_a(pid, listener, probe=False):
     return identity, set(map(tuple, before)), set(map(tuple, after)), seen, result
 
 
-def correlate(since, rows, seen):
+def correlate(since, rows, seen, *, static=False):
+    label = "B1.3" if static else "B1.2"
     # Match the SOCKS request to the endpoint tunnel, not a control connection.
     logs = subprocess.check_output(["docker", "logs", "--since", f"{since:.6f}", rec["AD"]],
                                    stderr=subprocess.STDOUT, timeout=8).decode(errors="replace")
     tunnels = re.findall(r"TUNNEL upstream_handler: \[\d+\] \[L:\d+-R:(\d+)\] Successfully made tunnel \(endpoint upstream\)", logs)
     if len(tunnels) != 1 or not re.search(r"SOCKS5_LISTENER .*Connection succeeded", logs):
-        print(f"B1.2 inconclusive=tunnel_or_socks tunnels={len(tunnels)}")
+        print(f"{label} inconclusive=tunnel_or_socks tunnels={len(tunnels)}")
         return None
     closed = set(re.findall(r"H([23])_UPSTREAM close_tcp_connection: \[(\d+)\] \[R:" + tunnels[0] + r"\] Closing", logs))
     if len(closed) != 1:
-        print(f"B1.2 inconclusive=upstream_close count={len(closed)}")
+        print(f"{label} inconclusive=upstream_close count={len(closed)}")
         return None
     version, upstream = closed.pop()
     proto = 17 if version == "3" else 6
@@ -166,15 +167,22 @@ def correlate(since, rows, seen):
             key = (cookie, index, src, sport, dst, dport)
             matches.setdefault(key, set()).add((iface, tx))
     if len(matches) != 1:
-        print(f"B1.2 inconclusive=flow H{version} sockets={len(rows)} directions={len(seen)} "
+        print(f"{label} inconclusive=flow H{version} sockets={len(rows)} directions={len(seen)} "
               f"peers={len(peers)} matches={len(matches)}")
         return None
-    (cookie, index, *_), paths = matches.popitem()
+    (cookie, index, src, *_), paths = matches.popitem()
+    if static:
+        # B1.3 needs positive bidirectional evidence on either device.
+        for interface in (DEV, "eth0"):
+            if paths == {(interface, True), (interface, False)}:
+                return version, cookie, index, interface, src
+        print(f"{label} inconclusive=mixed_or_one_way H{version} idiag_if={index}")
+        return None
     if ("eth0", True) in paths:
         return version, cookie, index, "direct"
     if paths == {(DEV, True), (DEV, False)}:
         return version, cookie, index, "warp"
-    print(f"B1.2 inconclusive=one_way H{version} idiag_if={index}")
+    print(f"{label} inconclusive=one_way H{version} idiag_if={index}")
     return None
 
 
