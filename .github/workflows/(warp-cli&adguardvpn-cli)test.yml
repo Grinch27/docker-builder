@@ -56,6 +56,7 @@ name: "(warp-cli&adguardvpn-cli)test"
       - '.github/scripts/warp-a-egress.py'
       - '.github/scripts/warp-recovery.py'
       - '.github/scripts/warp-adguard-restart.py'
+      - '.github/scripts/warp-fast-handover.py'
       - 'application/cloudflare-warp/latest.Dockerfile'
       - 'application/adguardvpn-cli/release.Dockerfile'
       - 'application/adguardvpn-cli/release-python.Dockerfile'
@@ -1872,8 +1873,9 @@ jobs:
         name: E6-B · Single Compose up and local readiness
         id: up
         if: "!cancelled() && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp_a_image.outcome == 'success'"
-        timeout-minutes: 5
+        timeout-minutes: 9
         env: &e6_warp_env
+          S21: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[s21-fast-a]') }}
           APP_WARP_CLI_ORGANIZATION: ${{ secrets.APP_WARP_CLI_ORGANIZATION }}
           APP_WARP_CLI_CLIENT_ID: ${{ secrets.APP_WARP_CLI_CLIENT_ID }}
           APP_WARP_CLI_CLIENT_SECRET: ${{ secrets.APP_WARP_CLI_CLIENT_SECRET }}
@@ -1882,7 +1884,11 @@ jobs:
           docker tag local/cloudflare-warp:latest grinch27/cloudflare-warp:latest
           docker tag local/adguardvpn-cli:release grinch27/adguardvpn-cli:release
           python3 -I -u .github/scripts/warp-e6.py up
-          python3 -I -u .github/scripts/warp-a-egress.py
+          if [[ "$S21" == true ]]; then
+            python3 -I -u .github/scripts/warp-fast-handover.py
+          else
+            python3 -I -u .github/scripts/warp-a-egress.py
+          fi
 
       - name: (R1.5 / E6) AdGuard QUIC, authenticated SOCKS5 14665 and HTTP 8119
         id: warp-cli_and_adguardvpn-cli_compose_test

@@ -34,7 +34,7 @@ def ports(pid, listener):
     return result
 
 
-def observe(pid, listener, host):
+def observe(pid, listener, host, mode=None):
     # Read only L3/L4 headers in A's own namespace. Never save packets, peers or trace bodies.
     config = sys.stdin.buffer.read()
     origin = time.monotonic()
@@ -90,6 +90,8 @@ def observe(pid, listener, host):
         print(f"A timing attempt={attempt} curl={rc} http={code} start_s={started-origin:.3f} "
               f"request_s={finished-started:.3f} elapsed_s={finished-origin:.3f}", flush=True)
         if "eth0" in via:
+            if mode == "--single":
+                raise SystemExit(22)
             raise SystemExit("A: direct AdGuard egress observed after WARP connected")
         if ok and via == {"CloudflareWARP"}:
             if first_failed is not None:
@@ -97,11 +99,15 @@ def observe(pid, listener, host):
                 print(f"A first_failed_start_to_verified_200_s={elapsed:.3f} within_3s={elapsed <= 3}")
             print("A authenticated SOCKS5h HTTP 200 + AdGuard traffic on CloudflareWARP PASS")
             return
+        if mode == "--single":
+            # A failed request triggers immediate withdrawal. Missing packet
+            # evidence is a separate inconclusive test, never a business failure.
+            raise SystemExit(21 if ok else 20)
         due = started + 0.25
     raise SystemExit("A: no conclusive AdGuard-over-WARP business evidence")
 
 
-def verify():
+def verify(*, single=False):
     def read(*args):
         return subprocess.check_output(args, timeout=10, stderr=subprocess.DEVNULL).decode().strip()
 
@@ -126,7 +132,7 @@ def verify():
         if phase == "before":
             config = 'proxy-user = "{}:{}"\n'.format(os.environ["SOCKS_USERNAME"], os.environ["SOCKS_PASSWORD"])
             subprocess.run(["sudo", "nsenter", "-t", pid, "-n", "--", "python3", "-I",
-                            str(Path(__file__).resolve()), pid, listeners[-1], host],
+                            str(Path(__file__).resolve()), pid, listeners[-1], host, *(["--single"] if single else [])],
                            input=config.encode(), timeout=45, check=True)
 
 

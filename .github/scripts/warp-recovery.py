@@ -56,14 +56,14 @@ def switch(action, origin):
     raise RuntimeError("A did not reach " + wanted)
 
 
-def probe(port):
+def probe(port, url=URL):
     socks = port == 14665
     proxy = "socks5h://127.0.0.1:14665" if socks else "http://127.0.0.1:8119"
     config = 'proxy-user = "{}:{}"\n'.format(os.environ["SOCKS_USERNAME"], os.environ["SOCKS_PASSWORD"]) if socks else ""
     start = clock()
     p = subprocess.run(["curl", "-q", "-s", "--config", "-", "--noproxy", "", "--proxy", proxy,
                         "--connect-timeout", "2", "--max-time", "3", "-o", "/dev/null",
-                        "-w", "%{http_code}", URL], input=config, text=True, timeout=5,
+                        "-w", "%{http_code}", url], input=config, text=True, timeout=5,
                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     return start, clock(), p.returncode, p.stdout.strip()
 
