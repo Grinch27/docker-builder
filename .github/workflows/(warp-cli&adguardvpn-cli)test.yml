@@ -59,6 +59,7 @@ name: "(warp-cli&adguardvpn-cli)test"
       - '.github/scripts/warp-fast-handover.py'
       - '.github/scripts/warp-bound-rebind.py'
       - '.github/scripts/warp-bound-static.py'
+      - '.github/scripts/warp-bound-recreate.py'
       - 'application/cloudflare-warp/latest.Dockerfile'
       - 'application/adguardvpn-cli/release.Dockerfile'
       - 'application/adguardvpn-cli/release-python.Dockerfile'
@@ -684,6 +685,7 @@ jobs:
       contents: read
     timeout-minutes: 45
     env: &integration_env
+      B14: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[b14-rebind-a]') }}
       B13: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[b13-static-a]') }}
       B12: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[b12-bound-a]') }}
       SOCKS_USERNAME: "user"
@@ -1876,7 +1878,7 @@ jobs:
       - &e6_up
         name: E6-B · Single Compose up and local readiness (B1.2 on marked push)
         id: up
-        if: "!cancelled() && env.B13 != 'true' && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp_a_image.outcome == 'success'"
+        if: "!cancelled() && env.B13 != 'true' && env.B14 != 'true' && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp_a_image.outcome == 'success'"
         timeout-minutes: 9
         env: &e6_warp_env
           S21: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[s21-fast-a]') }}
@@ -1912,7 +1914,7 @@ jobs:
 
       - name: B1.3 · Static Bound with WARP A already connected (CloudflareWARP / Auto / eth0)
         if: >-
-          success() && env.B13 == 'true' && steps.adguardvpn-cli_test.outcome == 'success' &&
+          success() && env.B13 == 'true' && env.B14 != 'true' && steps.adguardvpn-cli_test.outcome == 'success' &&
           steps.warp-cli_test.outcome == 'success' && steps.warp_a_image.outcome == 'success'
         timeout-minutes: 9
         env: *e6_warp_env
@@ -1920,6 +1922,17 @@ jobs:
           set -euo pipefail
           docker tag local/adguardvpn-cli:release grinch27/adguardvpn-cli:release
           python3 -I -u .github/scripts/warp-bound-static.py
+
+      - name: B1.4 · Recreate the WARP A interface under one verified H3 binding
+        if: >-
+          success() && env.B14 == 'true' && steps.adguardvpn-cli_test.outcome == 'success' &&
+          steps.warp-cli_test.outcome == 'success' && steps.warp_a_image.outcome == 'success'
+        timeout-minutes: 9
+        env: *e6_warp_env
+        run: |
+          set -euo pipefail
+          docker tag local/adguardvpn-cli:release grinch27/adguardvpn-cli:release
+          python3 -I -u .github/scripts/warp-bound-recreate.py
 
       - name: (R1.5 / E6) AdGuard QUIC, authenticated SOCKS5 14665 and HTTP 8119
         id: warp-cli_and_adguardvpn-cli_compose_test
