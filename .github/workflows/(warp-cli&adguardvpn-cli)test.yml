@@ -679,7 +679,10 @@ jobs:
       ${{ needs.runner-image.outputs.RUNNER_IMAGE }} -
       Integration Test (E6 Docker Socket)
     needs: runner-image
-    if: github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || !(inputs.run_e6_recovery || inputs.run_e_compose || inputs.run_exec_lab || inputs.run_lifecycle_lab))
+    if: >-
+      github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' &&
+      !(github.event_name == 'push' && contains(github.event.head_commit.message, '[b15-protocol]')) &&
+      (github.event_name == 'push' || !(inputs.run_e6_recovery || inputs.run_e_compose || inputs.run_exec_lab || inputs.run_lifecycle_lab))
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     permissions:
       contents: read
@@ -1529,7 +1532,8 @@ jobs:
           echo "R5-E7-A5 help failures=$failures/3"
           exit "$failures"
 
-      - name: (R0) Test WARP standalone (60s)
+      - &warp_standalone
+        name: (R0) Test WARP standalone (60s)
         id: warp-cli_test
         if: ${{ !cancelled() && steps.warp-cli_build.outcome == 'success' }}
         timeout-minutes: 5
@@ -4027,6 +4031,62 @@ jobs:
         if: always() && steps.dns_verified.outcome == 'success'
         timeout-minutes: 1
         run: *check_runner_dns
+
+  bound-protocol:
+    name: B1.5-${{ matrix.case }} · ${{ matrix.protocol }} with static CloudflareWARP
+    needs: runner-image
+    if: >-
+      github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'push' && contains(github.event.head_commit.message, '[b15-protocol]')
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    # Each leg gets its own hosted VM. Serialize logins and never cancel the other control on failure.
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - case: A
+            protocol: quic
+          - case: B
+            protocol: http2
+    env: *integration_env
+    steps:
+      - name: Checkout exact push revision
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - *curl_preflight
+      - *e6_model
+      - *build_dns
+      - *deploy_dns
+      - *test_dns
+      - *build_adguard
+      - *prepare_accounts
+      - *generate_accounts
+      - *adguard_standalone
+      - *build_warp
+      - *warp_standalone
+      - *build_warp_a
+      - name: B1.5 · Verify the actual upstream protocol, socket binding and bidirectional path
+        if: >-
+          success() && steps.adguardvpn-cli_test.outcome == 'success' &&
+          steps.warp-cli_test.outcome == 'success' && steps.warp_a_image.outcome == 'success'
+        timeout-minutes: 7
+        env: *e6_warp_env
+        run: |
+          set -euo pipefail
+          docker tag local/adguardvpn-cli:release grinch27/adguardvpn-cli:release
+          B15_PROTOCOL="${{ matrix.protocol }}" python3 -I -u .github/scripts/warp-bound-static.py
+      - *e6_down
+      - *remove_accounts
+      - *restore_runner_dns
+      - *verify_runner_dns
+      - *release_bridges
+      - *dns_down
+      - *verify_dns_after
 
   route-e:
     name: E2–E5 · Live Compose on two curl network holders

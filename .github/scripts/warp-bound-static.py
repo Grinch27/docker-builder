@@ -1,4 +1,4 @@
-"""B1.3. Disposable hosted A lane. Hold WARP fixed and vary only AdGuard Bound."""
+"""Hosted static binding controls: B1.3 varies Bound, B1.5 varies the upstream protocol."""
 import json
 import os
 from pathlib import Path
@@ -69,14 +69,14 @@ def network():
     return warp, holder, ns, indices, links
 
 
-def ready():
+def ready(label="B1.3"):
     deadline = clock() + 80
     while clock() < deadline:
         try:
             net = network()
             response = read("docker", "exec", WARP, "curl", "-q", "-fsS", "--noproxy", "*", "--max-time", "5", TRACE)
             if any(line in ("warp=on", "warp=plus") for line in response.splitlines()):
-                print(f"B1.3 WARP A ready before AdGuard netns={net[2]} ifindex={net[3]}")
+                print(f"{label} WARP A ready before AdGuard netns={net[2]} ifindex={net[3]}")
                 return net[:4]
         except (RuntimeError, subprocess.SubprocessError):
             pass
@@ -84,15 +84,16 @@ def ready():
     raise RuntimeError("no verified WARP A baseline")
 
 
-def config(bound):
+def config(bound, protocol="quic"):
     data = subprocess.check_output(["docker", "exec", AD, "adguardvpn-cli", "config", "show"],
                                    stderr=subprocess.STDOUT, timeout=8).decode(errors="replace")
     lines = {line.strip() for line in data.splitlines()}
-    if not {"Protocol: quic", "Outbound interface override: " + (bound or "not set")} <= lines:
+    if not {f"Protocol: {protocol}", "Outbound interface override: " + (bound or "not set")} <= lines:
         raise RuntimeError("unexpected CLI configuration")
 
 
-def measure(case, bound, base, image):
+def measure(case, bound, base, image, *, protocol="quic", series="B1.3"):
+    label = f"{series}-{case}"
     deadline = clock() + 60
     original = state(AD)
     if original[3] != image:
@@ -108,8 +109,8 @@ def measure(case, bound, base, image):
         time.sleep(0.5)
     else:
         raise RuntimeError("no SOCKS listener")
-    config(bound)
-    print(f"B1.3-{case} pid={pid} listener={listener} configured={bound or 'Auto'}")
+    config(bound, protocol)
+    print(f"{label} pid={pid} listener={listener} configured={bound or 'Auto'}")
     previous = None
     identity = None
     while clock() < deadline:
@@ -119,7 +120,7 @@ def measure(case, bound, base, image):
         if current != identity or f"net:[{current[1]}]" != base[2] or current[2] != base[3][DEV]:
             raise RuntimeError("process, namespace or WARP interface changed")
         candidates = sorted({r[2] for r in before | after if r[7] in (0, 443)})
-        print(f"B1.3-{case} 14665 curl={row[2]} http={row[3]} candidate_indices={candidates}")
+        print(f"{label} 14665 curl={row[2]} http={row[3]} candidate_indices={candidates}")
         evidence = None
         if rec["ok"](row):
             time.sleep(0.3)
@@ -136,11 +137,11 @@ def measure(case, bound, base, image):
                    if addr.get("local") == src and link["ifname"] in ("eth0", DEV)}
         source = next(iter(sources)) if len(sources) == 1 else "unknown"
         proxy = rec["probe"](8119, TRACE)
-        print(f"B1.3-{case} H{version} idiag_if={index} src_dev={source} path={path} "
+        print(f"{label} H{version} idiag_if={index} src_dev={source} path={path} "
               f"8119 curl={proxy[2]} http={proxy[3]}")
         observation = (version, index, path, source)
         if rec["ok"](proxy) and previous == observation:
-            config(bound)
+            config(bound, protocol)
             return observation
         previous = observation if rec["ok"](proxy) else None
         time.sleep(1)
@@ -198,20 +199,106 @@ def experiment(model):
     print(f"B1.3 matrix=COMPLETE same_protocol={same} (compare only like protocols)")
 
 
+def executable_digest(image, command):
+    # Public executables only. Neither the account pool nor the WARP volume is mounted.
+    raw = read("docker", "run", "--rm", "--pull", "never", "--network", "none",
+               "--cap-drop", "ALL", "--entrypoint", "/bin/sh", image,
+               "-ec", 'sha256sum "$(command -v "$1")"', "digest", command)
+    digest = raw.split()[0]
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise RuntimeError("invalid executable digest")
+    return digest
+
+
+def protocol_model(source, run_id, protocol):
+    # Same sorted account slot on both runners, with independently generated sessions.
+    raw = fixture(source, int(run_id) % 2, DEV)
+    raw = replace_once(raw, "B1.3 starting QUIC", "B1.5 starting AdGuard")
+    return replace_once(raw, "adguardvpn-cli config set-protocol quic",
+                        "adguardvpn-cli config set-protocol " + protocol)
+
+
+def protocol_verdict(expected, actual, index, path, device):
+    if actual != expected:
+        return "PROTOCOL_MISMATCH"
+    if path != DEV:
+        return "DIRECT_EGRESS"
+    if index == 0:
+        return "ROUTED_ONLY"
+    return "BOUND_CONFIRMED" if index == device else "BOUND_MISMATCH"
+
+
+def protocol_experiment(model, protocol):
+    case, expected = {"quic": ("A", "3"), "http2": ("B", "2")}[protocol]
+    label = "B1.5-" + case
+    run_id = os.environ["GITHUB_RUN_ID"]
+    source = (HERE.parent / "fixtures" / "warp-e6.yml").read_text()
+    model.write_text(protocol_model(source, run_id, protocol))
+    up = ["docker", "compose", "-p", "route-e-" + run_id, "-f", str(model),
+          "up", "-d", "--no-build", "--pull", "never", "--no-recreate"]
+    ad_image = "grinch27/adguardvpn-cli:release"
+    image = read("docker", "image", "inspect", "-f", "{{.Id}}", ad_image)
+    ad_digest = executable_digest(ad_image, "adguardvpn-cli")
+    warp_digest = executable_digest("local/warp-adguard-a:latest", "/bin/warp-svc")
+    print(f"{label} configured={protocol} expected=H{expected} Bound={DEV} "
+          f"adguard_sha256={ad_digest} warp_sha256={warp_digest}")
+    subprocess.run(up + [HOLDER, WARP], check=True, timeout=40)
+    base = ready(label)
+    device = base[3][DEV]
+    wall = time.time()
+    try:
+        subprocess.run(up + [HOLDER, AD, "3proxy_8119"], check=True, timeout=35)
+        actual, index, path, src = measure(case, DEV, base, image, protocol=protocol, series="B1.5")
+    except (RuntimeError, subprocess.SubprocessError):
+        print(f"{label} final=UNKNOWN")
+        # Report only fixed phase names if startup stalled before the SOCKS listener.
+        try:
+            log = subprocess.check_output(["docker", "logs", AD], stderr=subprocess.STDOUT, timeout=6)
+            print(f"{label} mac_ok={b'shared network MAC=PASS' in log} "
+                  f"copied={b'AdGuard read-only file copied equality=PASS' in log} "
+                  f"config_done={b'B1.5 starting AdGuard' in log}")
+        except subprocess.SubprocessError:
+            print(f"{label} startup markers unavailable")
+        raise
+    finally:
+        try:
+            rec["native"](wall, time.time(), label)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            print(f"{label} native markers unavailable")
+    result = protocol_verdict(expected, actual, index, path, device)
+    print(f"{label} final={result} configured={protocol} actual=H{actual} "
+          f"ifindex={device} idiag_if={index} src_dev={src} path={path}")
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as report:
+        report.write(f"### {label} · {result}\n\n"
+                     "| 配置 | 实际协议 | WARP 索引 | 套接字绑定索引 | 源地址所属网卡 | 双向路径 |\n"
+                     "|---|---|---|---|---|---|\n"
+                     f"| {protocol} | H{actual} | {device} | {index} | {src} | {path} |\n\n"
+                     f"- AdGuard SHA-256 `{ad_digest}`\n- WARP SHA-256 `{warp_digest}`\n")
+    # A measured zero is useful evidence. A fallback does not count as an H3 control.
+    if result not in ("BOUND_CONFIRMED", "ROUTED_ONLY"):
+        raise SystemExit(1)
+
+
 def main():
+    protocol = os.getenv("B15_PROTOCOL")
     if (os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or os.getenv("DOCKER_HOST")
             or os.getenv("GITHUB_REPOSITORY") != "Grinch27/docker-builder"
-            or os.getenv("GITHUB_REF") != "refs/heads/main" or os.getenv("B13") != "true"
+            or os.getenv("GITHUB_REF") != "refs/heads/main"
+            or (os.getenv("B13") != "true" and protocol not in ("quic", "http2"))
             or os.getenv("GITHUB_EVENT_NAME") != "push" or not os.environ["GITHUB_RUN_ID"].isdecimal()):
-        raise RuntimeError("B1.3 requires the marked hosted main push")
+        raise RuntimeError("static controls require the marked hosted main push")
     root = Path(os.environ["ADGUARD_ACCOUNT_ROOT"])
     try:
         with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
-            experiment(Path(temp) / "static.yml")
+            model = Path(temp) / "static.yml"
+            if protocol:
+                protocol_experiment(model, protocol)
+            else:
+                experiment(model)
     finally:
         if subprocess.check_output(["bash", str(root / "check-pool.sh")], timeout=30) != (root / "pool.before").read_bytes():
             raise RuntimeError("account pool changed")
-        print("B1.3 account pool unchanged")
+        print("Static binding account pool unchanged")
 
 
 if __name__ == "__main__":
