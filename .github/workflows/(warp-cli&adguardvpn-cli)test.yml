@@ -55,6 +55,7 @@ name: "(warp-cli&adguardvpn-cli)test"
       - '.github/scripts/warp-e6.py'
       - '.github/scripts/warp-a-egress.py'
       - '.github/scripts/warp-recovery.py'
+      - '.github/scripts/warp-adguard-restart.py'
       - 'application/cloudflare-warp/latest.Dockerfile'
       - 'application/adguardvpn-cli/release.Dockerfile'
       - 'application/adguardvpn-cli/release-python.Dockerfile'
@@ -2142,6 +2143,17 @@ jobs:
             /result:00000 / && /port:443$/ {ok=1}
             END {exit !ok}'
           echo '8120 ECS, parent, inner SOCKS, HTTP 200 and no explicit warp=off PASS'
+
+      - name: S2 · AdGuard-only crash and recovery while WARP A stays connected
+        if: >-
+          success() && steps.up.outcome == 'success' &&
+          steps.warp-cli_and_adguardvpn-cli_compose_test.outcome == 'success' &&
+          steps.warp_8120_compose.outcome == 'success' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          contains(github.event.head_commit.message, '[s2-adguard]') &&
+          !contains(github.event.head_commit.message, '[measure-warp-a]')
+        timeout-minutes: 5
+        run: python3 -I -u .github/scripts/warp-adguard-restart.py
 
       - name: Measure WARP A idle and active handover (250 ms target, 3 s objective)
         if: >-
