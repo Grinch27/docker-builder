@@ -1,4 +1,4 @@
-"""B1.4: one WARP A outage after a verified B1.3-A binding. Hosted CI only."""
+"""One WARP A outage after verified H3 (B1.4) or fixed H2 (B1.6) binding. Hosted CI only."""
 import os
 from pathlib import Path
 import runpy
@@ -12,6 +12,10 @@ lab = runpy.run_path(str(HERE / "warp-bound-static.py"))
 obs, rec = lab["observer"], lab["rec"]
 AD, DEV, HOLDER, WARP = (lab[k] for k in ("AD", "DEV", "HOLDER", "WARP"))
 state, read, clock = lab["state"], lab["read"], time.monotonic
+HTTP2_ONLY = os.getenv("B16") == "true"
+LABEL = "B1.6" if HTTP2_ONLY else "B1.4"
+PROTOCOL = "http2" if HTTP2_ONLY else "quic"
+B15_CONTROL_RUN_ID = "53125678599"  # Same sorted account slot as #218-B, independent credentials/session.
 
 
 def classify(old, new, bound, path, fresh):
@@ -41,6 +45,7 @@ class Trial:
         self.identity = None
         self.prior = set()
         self.labels = {}
+        self.initial_sockets = set()
         while clock() - self.origin < 60:
             if state(AD) != self.ad:
                 raise RuntimeError("AdGuard changed during startup")
@@ -53,7 +58,7 @@ class Trial:
         raise RuntimeError("no unique SOCKS listener")
 
     def log(self, message):
-        print(f"B1.4 t={clock()-self.origin:.3f} {message}", flush=True)
+        print(f"{LABEL} t={clock()-self.origin:.3f} {message}", flush=True)
 
     def sample(self, phase, index, probe=False):
         identity, before, after, flows, row = obs["inspect_a"](self.pid, self.listener, probe)
@@ -67,6 +72,10 @@ class Trial:
             self.prior.update(r[1] for r in before | after)
         indices = sorted({r[2] for r in before | after if r[7] in (0, 443)})
         detail = f" 14665 curl={row[2]} http={row[3]} request_s={row[1]-row[0]:.3f}" if probe else ""
+        if HTTP2_ONLY and phase != "before":
+            # Track the actual baseline business sockets separately from unrelated candidates.
+            retained = sorted((self.labels[r[1]], r[2]) for r in after if r[1] in self.initial_sockets)
+            detail += f" baseline_socket_and_ifindex={retained}"
         self.log(f"{phase} device={current} candidates={indices}{detail}")
         return before & after, flows, row
 
@@ -79,7 +88,7 @@ class Trial:
                 raise RuntimeError("unexpected network change")
         elif "Status update: Disconnected" not in rec["warp"]("status").splitlines():
             raise RuntimeError("WARP did not stay disconnected")
-        lab["config"](DEV)  # config show only
+        lab["config"](DEV, PROTOCOL)  # config show only
         self.sample(phase, index)
         self.log(f"{phase} identities=unchanged Bound={DEV} ifindex={index}")
 
@@ -107,8 +116,17 @@ class Trial:
             tag = self.labels.setdefault(cookie, len(self.labels) + 1)
             proxy = rec["probe"](8119, lab["TRACE"])
             fresh = cookie not in self.prior
-            verdict = classify(self.old, index, bound, path, fresh) if not initial else (
-                "INITIAL_BOUND" if proto == "3" and bound == index and path == DEV else "INITIAL_UNPROVEN")
+            if HTTP2_ONLY and proto != "2":
+                self.log(f"{phase} expected=H2 actual=H{proto} socket=S{tag} idiag_if={bound} path={path}")
+                return "PROTOCOL_MISMATCH"
+            if initial:
+                expected = "2" if HTTP2_ONLY else "3"
+                verified = proto == expected and bound == index and path == DEV
+                verdict = "INITIAL_BOUND" if verified else "INITIAL_UNPROVEN"
+                if verified:
+                    self.initial_sockets.add(cookie)
+            else:
+                verdict = classify(self.old, index, bound, path, fresh)
             self.log(f"{phase} H{proto} socket=S{tag} idiag_if={bound} path={path} "
                      f"8119 curl={proxy[2]} http={proxy[3]} evidence={verdict}")
             if not rec["ok"](proxy) or verdict == "INITIAL_UNPROVEN":
@@ -162,33 +180,40 @@ def experiment(model):
     up = ["docker", "compose", "-p", project, "-f", str(model),
           "up", "-d", "--no-build", "--pull", "never", "--no-recreate"]
     raw = (HERE.parent / "fixtures" / "warp-e6.yml").read_text()
-    model.write_text(lab["fixture"](raw, secrets.randbelow(2), DEV))
+    if HTTP2_ONLY:
+        model.write_text(lab["protocol_model"](raw, B15_CONTROL_RUN_ID, PROTOCOL))
+        ad_digest = lab["executable_digest"]("grinch27/adguardvpn-cli:release", "adguardvpn-cli")
+        warp_digest = lab["executable_digest"]("local/warp-adguard-a:latest", "/bin/warp-svc")
+        print(f"{LABEL} fixed=H2 Bound={DEV} adguard_sha256={ad_digest} warp_sha256={warp_digest}")
+    else:
+        model.write_text(lab["fixture"](raw, secrets.randbelow(2), DEV))
     subprocess.run(up + [HOLDER, WARP], check=True, timeout=40)
-    base = lab["ready"]()
+    base = lab["ready"](LABEL)
     wall = time.time()
     try:
         subprocess.run(up + [HOLDER, AD, "3proxy_8119"], check=True, timeout=35)
         return Trial(base).run()
     finally:
         try:
-            rec["native"](wall, time.time(), "B1.4")
+            rec["native"](wall, time.time(), LABEL)
         except (ValueError, OSError, subprocess.SubprocessError):
-            print("B1.4 native markers unavailable")
+            print(f"{LABEL} native markers unavailable")
 
 
 def main():
     if (os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or os.getenv("DOCKER_HOST")
             or os.getenv("GITHUB_REPOSITORY") != "Grinch27/docker-builder"
-            or os.getenv("GITHUB_REF") != "refs/heads/main" or os.getenv("B14") != "true"
+            or os.getenv("GITHUB_REF") != "refs/heads/main"
+            or (os.getenv("B14") == "true") == HTTP2_ONLY
             or os.getenv("GITHUB_EVENT_NAME") != "push" or not os.environ["GITHUB_RUN_ID"].isdecimal()):
-        raise RuntimeError("B1.4 requires the marked hosted main push")
+        raise RuntimeError("exactly one interface replacement experiment must be marked on hosted main")
     try:
         with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
             result = experiment(Path(temp) / "recreate.yml")
     except Exception:
-        print("B1.4 final=UNKNOWN check last checkpoint")
+        print(f"{LABEL} final=UNKNOWN check last checkpoint")
         raise
-    print(f"B1.4 final={result}")
+    print(f"{LABEL} final={result}")
     if result != "BOUND_RESTORED":
         raise SystemExit(1)
 

@@ -688,6 +688,7 @@ jobs:
       contents: read
     timeout-minutes: 45
     env: &integration_env
+      B16: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[b16-h2-rebind]') }}
       B14: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[b14-rebind-a]') }}
       B13: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[b13-static-a]') }}
       B12: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[b12-bound-a]') }}
@@ -1882,7 +1883,7 @@ jobs:
       - &e6_up
         name: E6-B · Single Compose up and local readiness (B1.2 on marked push)
         id: up
-        if: "!cancelled() && env.B13 != 'true' && env.B14 != 'true' && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp_a_image.outcome == 'success'"
+        if: "!cancelled() && env.B13 != 'true' && env.B14 != 'true' && env.B16 != 'true' && steps.adguardvpn-cli_test.outcome == 'success' && steps.warp_a_image.outcome == 'success'"
         timeout-minutes: 9
         env: &e6_warp_env
           S21: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[s21-fast-a]') }}
@@ -1918,7 +1919,7 @@ jobs:
 
       - name: B1.3 · Static Bound with WARP A already connected (CloudflareWARP / Auto / eth0)
         if: >-
-          success() && env.B13 == 'true' && env.B14 != 'true' && steps.adguardvpn-cli_test.outcome == 'success' &&
+          success() && env.B13 == 'true' && env.B14 != 'true' && env.B16 != 'true' && steps.adguardvpn-cli_test.outcome == 'success' &&
           steps.warp-cli_test.outcome == 'success' && steps.warp_a_image.outcome == 'success'
         timeout-minutes: 9
         env: *e6_warp_env
@@ -1927,9 +1928,12 @@ jobs:
           docker tag local/adguardvpn-cli:release grinch27/adguardvpn-cli:release
           python3 -I -u .github/scripts/warp-bound-static.py
 
-      - name: B1.4 · Recreate the WARP A interface under one verified H3 binding
+      - name: >-
+          ${{ env.B16 == 'true' && 'B1.6 · HTTP/2 binding across WARP A interface replacement'
+              || 'B1.4 · Recreate the WARP A interface under one verified H3 binding' }}
         if: >-
-          success() && env.B14 == 'true' && steps.adguardvpn-cli_test.outcome == 'success' &&
+          success() && (env.B14 == 'true' || env.B16 == 'true') &&
+          steps.adguardvpn-cli_test.outcome == 'success' &&
           steps.warp-cli_test.outcome == 'success' && steps.warp_a_image.outcome == 'success'
         timeout-minutes: 9
         env: *e6_warp_env
