@@ -60,6 +60,8 @@ name: "(warp-cli&adguardvpn-cli)test"
       - '.github/scripts/warp-bound-rebind.py'
       - '.github/scripts/warp-bound-static.py'
       - '.github/scripts/warp-bound-recreate.py'
+      - '.github/scripts/warp-bound-controls.py'
+      - '.github/scripts/warp-bound-netns.py'
       - 'application/cloudflare-warp/latest.Dockerfile'
       - 'application/adguardvpn-cli/release.Dockerfile'
       - 'application/adguardvpn-cli/release-python.Dockerfile'
@@ -682,6 +684,7 @@ jobs:
     if: >-
       github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' &&
       !(github.event_name == 'push' && contains(github.event.head_commit.message, '[b15-protocol]')) &&
+      !(github.event_name == 'push' && contains(github.event.head_commit.message, '[b17-b18-bound]')) &&
       (github.event_name == 'push' || !(inputs.run_e6_recovery || inputs.run_e_compose || inputs.run_exec_lab || inputs.run_lifecycle_lab))
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
     permissions:
@@ -1544,6 +1547,11 @@ jobs:
                github.event.before == 'c3a17fd5fc0be1414e211f01d4efc5e0eda3402f' &&
                startsWith(github.event.head_commit.message, 'ci(warp): R5-E7-A6 compare MTU 1398 and PMTUD once in the R0 container') }}
         run: |
+          # Keep the standalone check and exit status, suppress daemon output on the two binding legs.
+          if [[ "$GITHUB_JOB" == bound-restart-and-flap ]]; then
+            echo "WARP standalone · daemon and endpoint details suppressed"
+            exec >/dev/null 2>&1
+          fi
           docker run --detach \
             --name warp-cli \
             --platform linux/amd64 \
@@ -4084,6 +4092,69 @@ jobs:
           set -euo pipefail
           docker tag local/adguardvpn-cli:release grinch27/adguardvpn-cli:release
           B15_PROTOCOL="${{ matrix.protocol }}" python3 -I -u .github/scripts/warp-bound-static.py
+      - *e6_down
+      - *remove_accounts
+      - *restore_runner_dns
+      - *verify_runner_dns
+      - *release_bridges
+      - *dns_down
+      - *verify_dns_after
+
+  bound-restart-and-flap:
+    name: ${{ matrix.leg }} · ${{ matrix.test }} (HTTP/2)
+    needs: runner-image
+    if: >-
+      github.repository == 'Grinch27/docker-builder' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'push' && contains(github.event.head_commit.message, '[b17-b18-bound]')
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    # Each leg gets its own hosted VM. Serialize logins and never cancel the other control on failure.
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - leg: B1.7
+            test: AdGuard restart after device replacement
+          - leg: B1.8
+            test: Eight-second uplink interruption
+    env: *integration_env
+    steps:
+      - name: Checkout exact push revision
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - *curl_preflight
+      - *e6_model
+      - *build_dns
+      - *deploy_dns
+      - *test_dns
+      - *build_adguard
+      - *prepare_accounts
+      - *generate_accounts
+      - *adguard_standalone
+      - *build_warp
+      - *warp_standalone
+      - *build_warp_a
+      - name: Verify HTTP/2 binding and recovery in an isolated A lane
+        id: control
+        if: >-
+          success() && steps.adguardvpn-cli_test.outcome == 'success' &&
+          steps.warp-cli_test.outcome == 'success' && steps.warp_a_image.outcome == 'success'
+        timeout-minutes: 12
+        env: *e6_warp_env
+        run: |
+          set -euo pipefail
+          python3 -I -m py_compile .github/scripts/warp-bound-{controls,netns}.py
+          docker tag local/adguardvpn-cli:release grinch27/adguardvpn-cli:release
+          python3 -I -u .github/scripts/warp-bound-controls.py "${{ matrix.leg }}"
+      - name: Record an incomplete control when prerequisites fail
+        if: always() && steps.control.outcome == 'skipped'
+        run: |
+          echo '### ${{ matrix.leg }} · NOT_RUN (prerequisite failed)' >> "$GITHUB_STEP_SUMMARY"
+          exit 1
       - *e6_down
       - *remove_accounts
       - *restore_runner_dns
